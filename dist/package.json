@@ -1,0 +1,40 @@
+{
+  "name": "logseq-reading-sync",
+  "version": "0.2.0",
+  "title": "Reading Sync",
+  "description": "Universal, non-destructive reading highlights and notes sync for Logseq DB and Markdown graphs. Supports Kindle, Libby, KOReader, Kobo, Readest, Moon+ Reader, Grimmory/Booklore, and CSV exports out of the box.",
+  "author": "theThirdBeach",
+  "main": "index.html",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/theThirdBeach/logseq-reading-sync.git"
+  },
+  "homepage": "https://github.com/theThirdBeach/logseq-reading-sync#readme",
+  "bugs": {
+    "url": "https://github.com/theThirdBeach/logseq-reading-sync/issues"
+  },
+  "keywords": [
+    "logseq",
+    "logseq-plugin",
+    "logseq-db",
+    "reading",
+    "kindle",
+    "libby",
+    "koreader",
+    "kobo",
+    "readest",
+    "moonreader",
+    "grimmory",
+    "booklore",
+    "csv",
+    "highlights",
+    "books"
+  ],
+  "logseq": {
+    "id": "logseq-reading-sync",
+    "icon": "./icon.svg",
+    "supportsDB": true,
+    "effect": false
+  }
+}
