@@ -13,6 +13,7 @@
    *   id: string,                               // Unique adapter ID, e.g. "grimmory"
    *   name: string,                             // Human display name, e.g. "Grimmory"
    *   kind: "remote" | "file",                  // Scheduled HTTP sync vs user-imported file
+   *   authType?: "login-refresh" | "api-token" | "oauth-password" | "webdav", // Optional remote auth strategy
    *   shortDescription?: string,                // One-line summary for setup/settings UI
    *   fileAccept?: string,                      // e.g. ".json,.csv" when kind === "file"
    *   multipleFiles?: boolean,                  // Allow selecting multiple files when kind === "file"
@@ -21,13 +22,25 @@
    *   exportGuide?: string,                     // Short instructions for exporting from a file source
    *   quickSetup?: {                            // Optional inline sign-in drawer descriptor for remote adapters
    *     title: string,
-   *     urlPlaceholder: string,
-   *     usernamePlaceholder: string,
-   *     passwordPlaceholder: string,
-   *     note: string,
-   *     fields?: Array<object>
+   *     urlPlaceholder?: string,
+   *     usernamePlaceholder?: string,
+   *     passwordPlaceholder?: string,
+   *     note?: string,
+   *     defaultKeepSignedIn?: boolean,          // Default state of the "Keep me signed in" toggle
+   *     trustNote?: string,                     // Plain-language credential storage explanation
+   *     fields?: Array<{                        // Declarative form field definitions
+   *       id: string,
+   *       label: string,
+   *       type: string,
+   *       placeholder?: string,
+   *       required?: boolean,
+   *       secret?: boolean,
+   *       helpText?: string
+   *     }>
    *   },
-   *   isConfigured(settings): boolean,          // Whether required settings are present
+   *   isConfigured(settings, session?): boolean, // Whether required settings or auth session are present
+   *   signIn?(ctx): Promise<{ ok: boolean, session?: object, info?: object, error?: string }>, // Optional interactive sign-in
+   *   signOut?(ctx): Promise<void> | void,      // Optional sign-out cleanup hook
    *   fetch(ctx): Promise<SyncPayload[] | { payloads: SyncPayload[], nextCursor?: string }>, // Returns [{ book, entries }] or envelope when ctx.returnEnvelope === true
    *   testConnection?(ctx): Promise<object>,    // Optional connectivity check for remote adapters
    *   getSecurityWarnings?(settings): string | string[] | null, // Optional transport/security warning(s)
@@ -37,11 +50,13 @@
    * }
    *
    * ctx for remote adapters:
-   *   { settings, fetchFn?, logger?, signal?, cursor?, since?, fullResync?, returnEnvelope? }
-   *   - cursor / since: Optional ISO timestamp for incremental sync (when !fullResync)
-   *   - fullResync:     Optional boolean; when true, ignore cursor/since filtering
-   *   - returnEnvelope: Optional boolean; when true, adapters may return { payloads, nextCursor }
-   *                     instead of a plain SyncPayload[] array (plain array remains supported)
+   *   { settings, session?, onSessionUpdated?, fetchFn?, logger?, signal?, cursor?, since?, fullResync?, returnEnvelope? }
+   *   - session:          Optional auth session loaded from ReadingSyncAuthStore
+   *   - onSessionUpdated: Optional callback invoked with nextSession whenever tokens rotate/refresh
+   *   - cursor / since:   Optional ISO timestamp for incremental sync (when !fullResync)
+   *   - fullResync:       Optional boolean; when true, ignore cursor/since filtering
+   *   - returnEnvelope:   Optional boolean; when true, adapters may return { payloads, nextCursor }
+   *                       instead of a plain SyncPayload[] array (plain array remains supported)
    * ctx for file adapters:   { settings, fileName, fileText, logger? }
    */
   const adapters = new Map();

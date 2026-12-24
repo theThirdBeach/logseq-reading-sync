@@ -5,7 +5,7 @@
  * Logseq DB and Markdown graphs.
  */
 
-/* global logseq, ReadingSyncRegistry, ReadingSyncEngine, ReadingSyncUI, ReadingSyncModel */
+/* global logseq, ReadingSyncRegistry, ReadingSyncEngine, ReadingSyncUI, ReadingSyncModel, ReadingSyncAuthStore */
 
 const MAX_IMPORT_FILE_BYTES = 25 * 1024 * 1024; // 25 MB safety cap per file
 const MAX_IMPORT_BATCH_BYTES = 50 * 1024 * 1024; // 50 MB safety cap per import batch
@@ -15,6 +15,11 @@ const STARTUP_JITTER_MIN_MS = 8000;
 const STARTUP_JITTER_MAX_MS = 15000;
 const SETTINGS_DEBOUNCE_MS = 500;
 const STORAGE_KEY_PREFIX = "logseq-reading-sync:state:";
+const ACTIVE_TAB_STORAGE_KEY = "logseq-reading-sync:ui:v1:activeTab";
+const SESSION_ONLY_TRUST_NOTE =
+  "Session-only: nothing is saved to disk. You'll sign in again after restarting Logseq.";
+const DEFAULT_PERSIST_TRUST_NOTE =
+  "Saved locally on this computer in Logseq's plugin settings.";
 const AUTO_DETECT_ORDER = [
   "kindle",
   "koreader",
@@ -24,18 +29,40 @@ const AUTO_DETECT_ORDER = [
   "libby",
   "readwise-csv"
 ];
+const NON_HIGHLIGHT_EXTENSIONS = new Set([
+  ".epub",
+  ".pdf",
+  ".mobi",
+  ".azw3",
+  ".azw",
+  ".fb2",
+  ".cbz",
+  ".cbr",
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".gif",
+  ".svg",
+  ".webp",
+  ".css",
+  ".js",
+  ".ttf",
+  ".otf",
+  ".woff",
+  ".woff2",
+  ".opf",
+  ".ncx",
+  ".ds_store",
+  ".zip",
+  ".mp3",
+  ".m4b"
+]);
 const MAX_TOMBSTONES = 50000;
 const MAX_SYNC_HISTORY = 10;
 const UNIFIED_DEFAULT_ACCEPT = ".txt,.html,.htm,.csv,.json,.lua,.annot,.xml,.md,.markdown,.mrexpt";
+const SECRET_FIELD_KEY_RE = /password|token|apikey|api_key|clientsecret|client_secret|secret/i;
 
 const FALLBACK_CONNECTION_SCHEMA = [
-  {
-    key: "grimmoryHeading",
-    type: "heading",
-    title: "Grimmory Server",
-    default: null,
-    description: "Connect to your self-hosted Grimmory server (e.g., https://books.example.com)."
-  },
   {
     key: "grimmoryEnabled",
     type: "boolean",
@@ -58,14 +85,6 @@ const FALLBACK_CONNECTION_SCHEMA = [
     description: "The username you use to sign in to Grimmory in a web browser (not your OPDS e-reader download login)."
   },
   {
-    key: "grimmoryPassword",
-    type: "string",
-    default: "",
-    title: "Grimmory password",
-    description:
-      "Tip: instead of typing it here, use 'Set Up Grimmory' (or 'Update Login') in the Reading Sync toolbar panel so your password stays hidden while you type. Saved unencrypted on this computer in Logseq's plugin settings."
-  },
-  {
     key: "grimmoryIncludeBookmarks",
     type: "boolean",
     default: false,
@@ -86,9 +105,10 @@ function buildAutoSyncSafetySchema() {
     {
       key: "autoSyncSafetyHeading",
       type: "heading",
-      title: "Automatic Sync & Safety",
+      title: "Automatic Sync & Safety (Library Servers Only)",
       default: null,
-      description: "Choose when background syncing runs and how your existing notes and connections are protected."
+      description:
+        "Background auto-sync applies only to connected Library Servers. Offline file imports are always manual and previewed first."
     },
     {
       key: "autoSyncOnStartup",
@@ -353,7 +373,14 @@ function buildPropertyMappingSchema() {
   ];
 }
 
-function collectAdapterSchemaItems(adapters, seenKeys) {
+function isSecretSchemaItem(item) {
+  if (!item || !item.key) return false;
+  return SECRET_FIELD_KEY_RE.test(String(item.key));
+}
+
+function collectAdapterSchemaItems(adapters, seenKeys, opts = {}) {
+  const skipHeadings = Boolean(opts.skipHeadings);
+  const normalizeFileBookmarkTitle = Boolean(opts.normalizeFileBookmarkTitle);
   const collected = [];
   for (const adapter of adapters) {
     if (!adapter || typeof adapter.getSettingsSchema !== "function") continue;
@@ -364,8 +391,23 @@ function collectAdapterSchemaItems(adapters, seenKeys) {
       items = null;
     }
     if (!Array.isArray(items)) continue;
-    for (const item of items) {
-      if (!item || !item.key || seenKeys.has(item.key)) continue;
+    for (const rawItem of items) {
+      if (!rawItem || !rawItem.key || seenKeys.has(rawItem.key)) continue;
+      if (isSecretSchemaItem(rawItem)) continue;
+      if (skipHeadings && rawItem.type === "heading") continue;
+      let item = rawItem;
+      if (normalizeFileBookmarkTitle && /IncludeBookmarks$/i.test(String(rawItem.key))) {
+        const readerLabel = String(adapter.name || "")
+          .replace(/\s*\([^)]*\)\s*/g, " ")
+          .replace(/\s+Import$/i, "")
+          .trim();
+        if (readerLabel) {
+          item = {
+            ...rawItem,
+            title: `Include bookmarks: ${readerLabel}`
+          };
+        }
+      }
       seenKeys.add(item.key);
       collected.push(item);
     }
@@ -387,16 +429,17 @@ function buildSettingsSchema(registry) {
   const remoteSectionHeading = {
     key: "remoteConnectionsHeading",
     type: "heading",
-    title: "Remote Server Connections",
+    title: "Library Server Sync (Automatic)",
     default: null,
-    description: "Connect online or self-hosted reading servers that sync automatically."
+    description:
+      "Non-secret preferences for connected library servers. Sign in and manage tokens from the Reading Sync toolbar panel — passwords and API keys are never stored in Logseq settings."
   };
   seenKeys.add(remoteSectionHeading.key);
-  let remoteSchema = collectAdapterSchemaItems(remoteAdapters, seenKeys);
+  let remoteSchema = collectAdapterSchemaItems(remoteAdapters, seenKeys, { skipHeadings: true });
   if (remoteSchema.length === 0) {
     remoteSchema = [];
     for (const item of FALLBACK_CONNECTION_SCHEMA) {
-      if (!seenKeys.has(item.key)) {
+      if (!seenKeys.has(item.key) && !isSecretSchemaItem(item) && item.type !== "heading") {
         seenKeys.add(item.key);
         remoteSchema.push(item);
       }
@@ -406,12 +449,15 @@ function buildSettingsSchema(registry) {
   const fileSectionHeading = {
     key: "fileSourcesHeading",
     type: "heading",
-    title: "File Import Sources",
+    title: "Offline File Imports (No Server Needed)",
     default: null,
-    description: "Configure highlight and note imports from exported files."
+    description: "Choose whether plain bookmarks are included when importing exported files from each reader."
   };
   seenKeys.add(fileSectionHeading.key);
-  const fileSchema = collectAdapterSchemaItems(fileAdapters, seenKeys);
+  const fileSchema = collectAdapterSchemaItems(fileAdapters, seenKeys, {
+    skipHeadings: true,
+    normalizeFileBookmarkTitle: true
+  });
 
   return [
     remoteSectionHeading,
@@ -449,6 +495,132 @@ function getModelHelper() {
     }
   }
   return null;
+}
+
+function getDefaultAuthStore() {
+  if (typeof ReadingSyncAuthStore !== "undefined" && ReadingSyncAuthStore) {
+    return ReadingSyncAuthStore;
+  }
+  if (typeof globalThis !== "undefined" && globalThis.ReadingSyncAuthStore) {
+    return globalThis.ReadingSyncAuthStore;
+  }
+  if (typeof require === "function") {
+    try {
+      return require("./src/auth-store");
+    } catch (_) {
+      return null;
+    }
+  }
+  return null;
+}
+
+function isNonHighlightFileName(fileName) {
+  const lower = String(fileName || "").trim().toLowerCase();
+  if (!lower) return false;
+  if (lower === ".ds_store" || lower.endsWith("/.ds_store") || lower.endsWith("\\.ds_store")) {
+    return true;
+  }
+  const base = lower.split(/[\\/]/).pop() || lower;
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx === -1) return false;
+  const ext = base.slice(dotIdx);
+  return NON_HIGHLIGHT_EXTENSIONS.has(ext);
+}
+
+function filterFolderFiles(files) {
+  const list = Array.from(files || []).filter(Boolean);
+  const kept = [];
+  let skippedCount = 0;
+  for (const file of list) {
+    const name = (file && (file.webkitRelativePath || file.name)) || "";
+    if (isNonHighlightFileName(name)) {
+      skippedCount++;
+    } else {
+      kept.push(file);
+    }
+  }
+  return { kept, skippedCount };
+}
+
+function extractConnectionLabel(adapter, settings, session) {
+  if (!adapter) return "";
+  if (adapter.id === "readwise") return "readwise.io";
+  const urlProp = `${adapter.id}Url`;
+  const rawUrl =
+    (session && session.baseUrl) ||
+    (settings && settings[urlProp]) ||
+    "";
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
+    return parsed.host || trimmed;
+  } catch (_) {
+    return trimmed.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  }
+}
+
+function formatConfirmActionLabel(sourceType, noteCount, bookCount) {
+  const verb = sourceType === "file" ? "Import" : "Sync";
+  const n = Math.max(0, Number(noteCount) || 0);
+  const m = Math.max(0, Number(bookCount) || 0);
+  return `${verb} ${n} ${n === 1 ? "Note" : "Notes"} (${m} ${m === 1 ? "Book" : "Books"})`;
+}
+
+function computeAutoSyncNotice(settings) {
+  const s = settings || {};
+  const minutes = Number(s.autoSyncIntervalMinutes);
+  const hasInterval = Number.isFinite(minutes) && minutes > 0;
+  const onStartup = s.autoSyncOnStartup === true;
+  if (onStartup && hasInterval) {
+    return `Background auto-sync is on (startup + every ${minutes} min)`;
+  }
+  if (hasInterval) {
+    return `Background auto-sync is on (every ${minutes} min)`;
+  }
+  if (onStartup) {
+    return "Startup auto-sync is on";
+  }
+  return "";
+}
+
+function buildNonSecretSettingsPatch(adapterId, values) {
+  const v = values && typeof values === "object" ? values : {};
+  const id = String(adapterId || "").trim();
+  const patch = {};
+  if (id === "grimmory") {
+    patch.grimmoryEnabled = true;
+    if (v.url) patch.grimmoryUrl = String(v.url);
+    if (v.username) patch.grimmoryUsername = String(v.username);
+  } else if (id === "readwise") {
+    patch.readwiseEnabled = true;
+  } else if (id === "kavita") {
+    patch.kavitaEnabled = true;
+    if (v.url) patch.kavitaUrl = String(v.url);
+  } else if (id === "wallabag") {
+    patch.wallabagEnabled = true;
+    if (v.url) patch.wallabagUrl = String(v.url);
+  } else if (id === "karakeep") {
+    patch.karakeepEnabled = true;
+    if (v.url) patch.karakeepUrl = String(v.url);
+  } else if (id === "webdav") {
+    patch.webdavEnabled = true;
+    if (v.url) patch.webdavUrl = String(v.url);
+  } else if (id) {
+    patch[`${id}Enabled`] = true;
+    if (v.url) patch[`${id}Url`] = String(v.url);
+    if (v.username) patch[`${id}Username`] = String(v.username);
+  }
+  for (const key of Object.keys(patch)) {
+    if (SECRET_FIELD_KEY_RE.test(key)) {
+      delete patch[key];
+    }
+  }
+  return patch;
+}
+
+function isSessionExpiredError(err) {
+  return Boolean(err && (err.code === "SESSION_EXPIRED" || err.sessionExpired === true));
 }
 
 function getUtf8ByteLength(str) {
@@ -609,6 +781,55 @@ function createRuntime(deps) {
   const engine = deps.engine;
   const ui = deps.ui;
   const fetchFn = deps.fetchFn;
+  const authStore =
+    deps && Object.prototype.hasOwnProperty.call(deps, "authStore")
+      ? deps.authStore
+      : getDefaultAuthStore();
+
+  function getAuthSession(adapterId) {
+    if (!authStore || typeof authStore.getSession !== "function" || !adapterId) return null;
+    try {
+      return authStore.getSession(adapterId) || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function setAuthSession(adapterId, session, opts) {
+    if (!authStore || typeof authStore.setSession !== "function" || !adapterId) return null;
+    try {
+      return authStore.setSession(adapterId, session, opts);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function updateAuthSessionTokens(adapterId, next) {
+    if (!authStore || typeof authStore.updateSessionTokens !== "function" || !adapterId) return null;
+    try {
+      return authStore.updateSessionTokens(adapterId, next);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function clearAuthSession(adapterId) {
+    if (!authStore || typeof authStore.clearSession !== "function" || !adapterId) return;
+    try {
+      authStore.clearSession(adapterId);
+    } catch (_) {
+      // Ignore cleanup errors
+    }
+  }
+
+  function clearAllAuthMemory() {
+    if (!authStore || typeof authStore.clearAllMemory !== "function") return;
+    try {
+      authStore.clearAllMemory();
+    } catch (_) {
+      // Ignore cleanup errors
+    }
+  }
 
   let syncInProgress = false;
   let graphEpoch = 0;
@@ -623,15 +844,20 @@ function createRuntime(deps) {
   let selectedBookIds = new Set();
   let ignoredBooks = [];
   let adapterCursors = {};
+  let sessionExpiredMap = {};
+  let legacyMigrationPromise = null;
   let tombstoneSyncIds = [];
   let syncHistory = [];
   let panelOpen = false;
   let keydownBound = false;
   let currentGraphName = "";
+  let activeTabInitialized = false;
   const disposers = [];
 
   let uiState = {
     busy: false,
+    activeTab: "files",
+    selectedServerId: "",
     statusText: "Ready to sync.",
     statusLevel: "info",
     lastSummary: "",
@@ -647,8 +873,12 @@ function createRuntime(deps) {
     skipDeletedEntries: false,
     tombstoneCount: 0,
     syncHistory: [],
+    autoSyncNotice: "",
     showQuickSetup: false,
+    quickSetupAdapterId: "",
     quickSetupValues: { url: "", username: "" },
+    quickSetupKeepSignedIn: true,
+    keepSignedIn: true,
     quickSetupError: "",
     quickSetupTargetName: "",
     quickSetup: null,
@@ -819,15 +1049,77 @@ function createRuntime(deps) {
     return currentGraphName;
   }
 
+  function getRemoteAdapterById(id) {
+    const target = String(id || "").trim();
+    if (!target || !registry || typeof registry.getRemoteAdapters !== "function") return null;
+    return registry.getRemoteAdapters().find((a) => a && a.id === target) || null;
+  }
+
   function getPreferredRemoteAdapter() {
     const remotes =
       registry && typeof registry.getRemoteAdapters === "function" ? registry.getRemoteAdapters() : [];
     return (
-      remotes.find((a) => a && a.quickSetup) ||
+      getRemoteAdapterById(uiState.quickSetupAdapterId) ||
       remotes.find((a) => a && a.id === "grimmory") ||
+      remotes.find((a) => a && a.quickSetup) ||
       remotes[0] ||
       null
     );
+  }
+
+  function loadPersistedActiveTab() {
+    try {
+      const ls = getSafeLocalStorage();
+      if (!ls) return "";
+      const raw = ls.getItem(ACTIVE_TAB_STORAGE_KEY);
+      if (raw === "files" || raw === "server") return raw;
+    } catch (_) {
+      // Ignore storage errors
+    }
+    return "";
+  }
+
+  function persistActiveTab(tab) {
+    try {
+      const ls = getSafeLocalStorage();
+      if (!ls) return;
+      ls.setItem(ACTIVE_TAB_STORAGE_KEY, tab === "server" ? "server" : "files");
+    } catch (_) {
+      // Ignore storage errors
+    }
+  }
+
+  function setActiveTab(tab, opts = {}) {
+    const next = tab === "server" ? "server" : "files";
+    uiState.activeTab = next;
+    activeTabInitialized = true;
+    persistActiveTab(next);
+    if (opts.render !== false) {
+      renderPanel();
+    }
+  }
+
+  function isAdapterConfigured(adapter, settings) {
+    if (!adapter || typeof adapter.isConfigured !== "function") return false;
+    const session = getAuthSession(adapter.id);
+    try {
+      return Boolean(adapter.isConfigured(settings, session));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function formatAuthStatusLabel(adapter, configured, session, sessionExpired, settings) {
+    if (sessionExpired) return "Session expired — sign in again";
+    if (!configured) return "Not connected";
+    if (session) {
+      if (adapter && adapter.authType === "api-token") return "API key saved";
+      return "Signed in";
+    }
+    if (adapter && adapter.id === "grimmory" && settings && settings.grimmoryPassword) {
+      return "Old saved login — will update automatically";
+    }
+    return "Connected";
   }
 
   function refreshAdapterDescriptors() {
@@ -835,16 +1127,25 @@ function createRuntime(deps) {
     const remotes =
       registry && typeof registry.getRemoteAdapters === "function" ? registry.getRemoteAdapters() : [];
     const files = getOrderedFileAdapters(registry);
-    const preferred = getPreferredRemoteAdapter();
 
-    uiState.remoteAdapters = remotes.map((a) => ({
-      id: a.id,
-      name: a.name,
-      shortDescription: a.shortDescription || "",
-      configured: Boolean(typeof a.isConfigured === "function" && a.isConfigured(settings)),
-      emptyHint: a.emptyHint || "",
-      quickSetup: a.quickSetup || null
-    }));
+    uiState.remoteAdapters = remotes.map((a) => {
+      const session = getAuthSession(a.id);
+      const configured = isAdapterConfigured(a, settings);
+      const expired = Boolean(sessionExpiredMap[a.id]);
+      return {
+        id: a.id,
+        name: a.name,
+        shortDescription: a.shortDescription || "",
+        configured,
+        emptyHint: a.emptyHint || "",
+        quickSetup: a.quickSetup || null,
+        authType: a.authType || "",
+        connectionLabel: extractConnectionLabel(a, settings, session),
+        authStatusLabel: formatAuthStatusLabel(a, configured, session, expired, settings),
+        sessionExpired: expired,
+        hasCursor: Boolean(adapterCursors[a.id])
+      };
+    });
     uiState.fileAdapters = files.map((a) => ({
       id: a.id,
       name: a.name,
@@ -853,10 +1154,41 @@ function createRuntime(deps) {
       multipleFiles: Boolean(a.multipleFiles),
       exportGuide: a.exportGuide || ""
     }));
-    uiState.quickSetupTargetName = (preferred && preferred.name) || "Remote Source";
-    uiState.quickSetup = (preferred && preferred.quickSetup) || null;
+
+    if (!activeTabInitialized) {
+      const savedTab = loadPersistedActiveTab();
+      if (savedTab === "files" || savedTab === "server") {
+        uiState.activeTab = savedTab;
+      } else {
+        uiState.activeTab = uiState.remoteAdapters.some((r) => r.configured) ? "server" : "files";
+      }
+      activeTabInitialized = true;
+    }
+
+    if (
+      !uiState.selectedServerId ||
+      !remotes.some((a) => a && a.id === uiState.selectedServerId)
+    ) {
+      const firstUnconfigured = uiState.remoteAdapters.find((r) => !r.configured);
+      uiState.selectedServerId =
+        (firstUnconfigured && firstUnconfigured.id) ||
+        (remotes[0] && remotes[0].id) ||
+        "";
+    }
+
+    const activeSetupAdapter =
+      getRemoteAdapterById(uiState.quickSetupAdapterId) || getPreferredRemoteAdapter();
+    uiState.quickSetupTargetName = (activeSetupAdapter && activeSetupAdapter.name) || "Remote Source";
+    uiState.quickSetup = (activeSetupAdapter && activeSetupAdapter.quickSetup) || null;
     uiState.hasCompletedManualSync = Boolean(hasCompletedManualSync);
-    uiState.hasSavedPassword = Boolean(settings.grimmoryPassword);
+    const hasLegacyGrimmoryPassword = Boolean(
+      activeSetupAdapter && activeSetupAdapter.id === "grimmory" && settings.grimmoryPassword
+    );
+    uiState.hasSavedPassword = Boolean(
+      hasLegacyGrimmoryPassword || getAuthSession(activeSetupAdapter && activeSetupAdapter.id)
+    );
+    uiState.keepSignedIn = uiState.quickSetupKeepSignedIn !== false;
+    uiState.autoSyncNotice = computeAutoSyncNotice(settings);
     uiState.ignoredBooks = ignoredBooks.slice();
     uiState.hasCursor = hasAnyCursor();
     uiState.skipDeletedEntries = settings.skipDeletedEntries === true;
@@ -934,7 +1266,7 @@ function createRuntime(deps) {
       parts.push(`${stats.skippedLocalEdit} local edits kept`);
     }
     if (stats.skippedDeleted > 0) {
-      parts.push(`${stats.skippedDeleted} deleted skipped`);
+      parts.push(`${stats.skippedDeleted} deleted notes skipped`);
     }
     const base = `${label}: ${parts.join(", ")}`;
     return stats.errors && stats.errors.length > 0
@@ -1076,10 +1408,17 @@ function createRuntime(deps) {
   }
 
   function focusPrimaryPanelControl() {
-    if (uiState.showQuickSetup && focusElementById("lrs-setup-url")) return;
-    if (focusElementById("lrs-confirm-sync-btn")) return;
-    if (focusElementById("lrs-sync-btn")) return;
-    if (focusElementById("lrs-open-setup-btn")) return;
+    if (uiState.showQuickSetup) {
+      const adapter = getRemoteAdapterById(uiState.quickSetupAdapterId) || getPreferredRemoteAdapter();
+      const firstField =
+        adapter && adapter.quickSetup && Array.isArray(adapter.quickSetup.fields)
+          ? adapter.quickSetup.fields[0]
+          : null;
+      if (firstField && firstField.id && focusElementById(`lrs-setup-field-${firstField.id}`)) return;
+      if (focusElementById("lrs-setup-url")) return;
+    }
+    if (focusElementById(`lrs-tab-${uiState.activeTab || "files"}`)) return;
+    if (focusElementById("lrs-close-btn")) return;
     if (typeof document === "undefined") return;
     const panel = document.getElementById("lrs-panel");
     const focusables = getFocusableElements(panel);
@@ -1099,6 +1438,7 @@ function createRuntime(deps) {
     let selectedAdded = 0;
     let selectedUpdated = 0;
     let selectedCount = 0;
+    let selectedChangedBookCount = 0;
     for (const b of books) {
       const bAdd = Number(b && b.added) || 0;
       const bUpd = Number(b && b.updated) || 0;
@@ -1111,6 +1451,7 @@ function createRuntime(deps) {
         selectedAdded += bAdd;
         selectedUpdated += bUpd;
         selectedCount++;
+        if (bAdd + bUpd > 0) selectedChangedBookCount++;
       }
     }
     preview.booksProcessed = books.length;
@@ -1122,6 +1463,7 @@ function createRuntime(deps) {
     preview.totalAdded = selectedAdded;
     preview.totalUpdated = selectedUpdated;
     preview.selectedCount = selectedCount;
+    preview.selectedChangedBookCount = selectedChangedBookCount;
   }
 
   function formatPreviewTotalsText(preview) {
@@ -1147,7 +1489,7 @@ function createRuntime(deps) {
     if (totalUpdated > 0) parts.push(`${totalUpdated} updated`);
     parts.push(`${totalUnchanged} already synced`);
     if (totalSkipped > 0) parts.push(`${totalSkipped} local kept`);
-    if (totalSkippedDeleted > 0) parts.push(`${totalSkippedDeleted} deleted skipped`);
+    if (totalSkippedDeleted > 0) parts.push(`${totalSkippedDeleted} deleted notes skipped`);
     return parts.join(" · ");
   }
 
@@ -1159,34 +1501,62 @@ function createRuntime(deps) {
         ? document.querySelector(".lrs-preview-totals")
         : null;
     if (totalsEl) {
-      totalsEl.textContent = formatPreviewTotalsText(uiState.preview);
+      totalsEl.textContent =
+        typeof ui.formatPreviewImpactSummary === "function"
+          ? ui.formatPreviewImpactSummary(uiState.preview)
+          : formatPreviewTotalsText(uiState.preview);
+    }
+    const selectAllEl = document.getElementById("lrs-preview-select-all");
+    if (selectAllEl) {
+      const allBooks = Array.isArray(uiState.preview.syncedBooks) ? uiState.preview.syncedBooks : [];
+      const selectableBooks = allBooks.filter((b) => Boolean(b && b.externalBookId));
+      const selCount = selectableBooks.filter((b) => b.selected !== false).length;
+      const totalSelectable = selectableBooks.length;
+      selectAllEl.checked = totalSelectable > 0 && selCount === totalSelectable;
+      selectAllEl.indeterminate = selCount > 0 && selCount < totalSelectable;
+      const labelText = `Select all (${selCount} of ${totalSelectable})`;
+      if (
+        selectAllEl.parentElement &&
+        typeof selectAllEl.parentElement.querySelector === "function"
+      ) {
+        const spanEl = selectAllEl.parentElement.querySelector("span");
+        if (spanEl) spanEl.textContent = labelText;
+      } else if (typeof document.querySelector === "function") {
+        const spanEl = document.querySelector(".lrs-preview-select-all-row span");
+        if (spanEl) spanEl.textContent = labelText;
+      }
     }
     const confirmBtn = document.getElementById("lrs-confirm-sync-btn");
     if (!confirmBtn) return;
-    const books = Array.isArray(uiState.preview.syncedBooks) ? uiState.preview.syncedBooks : [];
-    const totalCount = books.length;
     const selectedCount = Number(uiState.preview.selectedCount) || 0;
-    const hasSelectedChanges =
-      (Number(uiState.preview.totalAdded) || 0) + (Number(uiState.preview.totalUpdated) || 0) > 0;
-    const baseLabel =
-      uiState.preview.confirmLabel ||
-      (uiState.preview.sourceType === "file" ? "Confirm & Import" : "Confirm & Sync");
+    const noteCount =
+      (Number(uiState.preview.totalAdded) || 0) + (Number(uiState.preview.totalUpdated) || 0);
+    const changedBooks = Number(uiState.preview.selectedChangedBookCount) || 0;
+    const hasSelectedChanges = noteCount > 0;
     confirmBtn.disabled = Boolean(uiState.busy || selectedCount === 0 || !hasSelectedChanges);
     if (selectedCount === 0) {
       confirmBtn.textContent = "No books selected";
-    } else if (totalCount > 0 && selectedCount < totalCount) {
-      confirmBtn.textContent = `${baseLabel} (${selectedCount}/${totalCount})`;
+    } else if (!hasSelectedChanges) {
+      confirmBtn.textContent = "No changes selected";
     } else {
-      confirmBtn.textContent = baseLabel;
+      confirmBtn.textContent = formatConfirmActionLabel(
+        uiState.preview.sourceType,
+        noteCount,
+        changedBooks || selectedCount
+      );
     }
   }
 
   function buildPreviewState(stats, extras = {}) {
     const rawBooks = Array.isArray(stats && stats.syncedBooks) ? stats.syncedBooks : [];
     selectedBookIds = new Set();
+    let changedBookCount = 0;
     const syncedBooks = rawBooks.map((book) => {
       const extId = normalizeBookId(book && book.externalBookId);
       if (extId) selectedBookIds.add(extId);
+      if ((Number(book && book.added) || 0) + (Number(book && book.updated) || 0) > 0) {
+        changedBookCount++;
+      }
       return {
         ...book,
         selected: true
@@ -1194,12 +1564,23 @@ function createRuntime(deps) {
     });
     const added = Number(stats && stats.added) || 0;
     const updated = Number(stats && stats.updated) || 0;
+    const noteCount = added + updated;
+    const sourceType = extras.sourceType || "remote";
+    const defaultConfirmLabel = formatConfirmActionLabel(
+      sourceType,
+      noteCount,
+      changedBookCount || syncedBooks.length
+    );
     return {
       ...(stats || {}),
       syncedBooks,
       totalAdded: added,
       totalUpdated: updated,
       selectedCount: syncedBooks.length,
+      selectedChangedBookCount: changedBookCount,
+      graphName: currentGraphName || "",
+      sampleNotes: Array.isArray(stats && stats.sampleNotes) ? stats.sampleNotes : [],
+      confirmLabel: extras.confirmLabel || defaultConfirmLabel,
       ...extras
     };
   }
@@ -1210,13 +1591,200 @@ function createRuntime(deps) {
   }
 
   function captureQuickSetupInputs() {
-    if (typeof document === "undefined" || !uiState.showQuickSetup) return { password: "" };
+    if (typeof document === "undefined" || !uiState.showQuickSetup) return { secrets: {} };
+    const adapter = getRemoteAdapterById(uiState.quickSetupAdapterId) || getPreferredRemoteAdapter();
+    const fields =
+      adapter && adapter.quickSetup && Array.isArray(adapter.quickSetup.fields)
+        ? adapter.quickSetup.fields
+        : null;
+    const secrets = {};
+    if (fields) {
+      for (const field of fields) {
+        if (!field || !field.id) continue;
+        const el =
+          document.getElementById(`lrs-setup-field-${field.id}`) ||
+          (typeof document.querySelector === "function"
+            ? document.querySelector(`[data-setup-field="${field.id}"]`)
+            : null);
+        if (!el) continue;
+        if (field.secret || field.type === "password" || SECRET_FIELD_KEY_RE.test(field.id)) {
+          secrets[field.id] = el.value || "";
+        } else {
+          uiState.quickSetupValues[field.id] = el.value || "";
+        }
+      }
+    }
     const urlInput = document.getElementById("lrs-setup-url");
     const userInput = document.getElementById("lrs-setup-username");
     const passInput = document.getElementById("lrs-setup-password");
     if (urlInput) uiState.quickSetupValues.url = urlInput.value;
     if (userInput) uiState.quickSetupValues.username = userInput.value;
-    return { password: passInput ? passInput.value : "" };
+    if (passInput && !secrets.password) secrets.password = passInput.value || "";
+    const keepEl = document.getElementById("lrs-setup-keep-signed-in");
+    if (keepEl && typeof keepEl.checked === "boolean") {
+      uiState.quickSetupKeepSignedIn = keepEl.checked;
+      uiState.keepSignedIn = keepEl.checked;
+    }
+    return { secrets, password: secrets.password || "" };
+  }
+
+  function readQuickSetupFormValues(adapter) {
+    const values = {};
+    const fields =
+      adapter && adapter.quickSetup && Array.isArray(adapter.quickSetup.fields)
+        ? adapter.quickSetup.fields
+        : [];
+    if (typeof document !== "undefined") {
+      for (const field of fields) {
+        if (!field || !field.id) continue;
+        const el =
+          document.getElementById(`lrs-setup-field-${field.id}`) ||
+          (typeof document.querySelector === "function"
+            ? document.querySelector(`[data-setup-field="${field.id}"]`)
+            : null);
+        if (el) {
+          values[field.id] = el.value != null ? String(el.value) : "";
+        }
+      }
+      const urlInput = document.getElementById("lrs-setup-url");
+      const userInput = document.getElementById("lrs-setup-username");
+      const passInput = document.getElementById("lrs-setup-password");
+      if (urlInput && values.url === undefined) values.url = urlInput.value || "";
+      if (userInput && values.username === undefined) values.username = userInput.value || "";
+      if (passInput && values.password === undefined) values.password = passInput.value || "";
+    }
+    const keepEl =
+      typeof document !== "undefined" ? document.getElementById("lrs-setup-keep-signed-in") : null;
+    const defaultKeep =
+      adapter && adapter.quickSetup && typeof adapter.quickSetup.defaultKeepSignedIn === "boolean"
+        ? adapter.quickSetup.defaultKeepSignedIn
+        : true;
+    const keepSignedIn =
+      keepEl && typeof keepEl.checked === "boolean" ? keepEl.checked : defaultKeep;
+    return { values, keepSignedIn };
+  }
+
+  function openSetupForAdapter(adapterId) {
+    const settings = getSettings();
+    const adapter =
+      getRemoteAdapterById(adapterId) ||
+      getRemoteAdapterById(uiState.selectedServerId) ||
+      getPreferredRemoteAdapter();
+    if (!adapter) return;
+    const isSameOpen = uiState.showQuickSetup && uiState.quickSetupAdapterId === adapter.id;
+    uiState.showQuickSetup = !isSameOpen;
+    uiState.quickSetupAdapterId = adapter.id;
+    uiState.selectedServerId = adapter.id;
+    uiState.quickSetupError = "";
+    const urlProp = `${adapter.id}Url`;
+    const userProp = `${adapter.id}Username`;
+    uiState.quickSetupValues = {
+      url: (settings && settings[urlProp]) || "",
+      username: (settings && settings[userProp]) || ""
+    };
+    uiState.quickSetupKeepSignedIn =
+      adapter.quickSetup && typeof adapter.quickSetup.defaultKeepSignedIn === "boolean"
+        ? adapter.quickSetup.defaultKeepSignedIn
+        : true;
+    uiState.keepSignedIn = uiState.quickSetupKeepSignedIn;
+    uiState.hasSavedPassword = Boolean(
+      getAuthSession(adapter.id) || (adapter.id === "grimmory" && settings.grimmoryPassword)
+    );
+    renderPanel();
+    if (uiState.showQuickSetup) {
+      focusPrimaryPanelControl();
+    } else {
+      focusElementById("lrs-open-setup-btn");
+    }
+  }
+
+  async function readEntryFilesRecursive(entry, out) {
+    if (!entry) return;
+    if (entry.isFile && typeof entry.file === "function") {
+      await new Promise((resolve) => {
+        entry.file(
+          (file) => {
+            if (file) out.push(file);
+            resolve();
+          },
+          () => resolve()
+        );
+      });
+      return;
+    }
+    if (entry.isDirectory && typeof entry.createReader === "function") {
+      const reader = entry.createReader();
+      let batch;
+      do {
+        batch = await new Promise((resolve) => {
+          reader.readEntries(
+            (entries) => resolve(Array.isArray(entries) ? entries : []),
+            () => resolve([])
+          );
+        });
+        for (const child of batch) {
+          await readEntryFilesRecursive(child, out);
+        }
+      } while (batch.length > 0);
+    }
+  }
+
+  async function extractFilesFromDataTransfer(dt) {
+    if (!dt) return { files: [], hasDirectory: false };
+    const items = dt.items ? Array.from(dt.items) : [];
+    const entries = items
+      .map((item) => (item && typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null))
+      .filter(Boolean);
+    if (entries.length > 0) {
+      const hasDirectory = entries.some((e) => Boolean(e && e.isDirectory));
+      const collected = [];
+      for (const entry of entries) {
+        await readEntryFilesRecursive(entry, collected);
+      }
+      return { files: collected, hasDirectory };
+    }
+    return { files: Array.from(dt.files || []).filter(Boolean), hasDirectory: false };
+  }
+
+  async function handleFolderOrDropImport(files, opts = {}) {
+    const rawFiles = Array.from(files || []).filter(Boolean);
+    if (rawFiles.length === 0) return null;
+    const shouldFilter = Boolean(opts.fromFolder || opts.filterNoise);
+    let targetFiles = rawFiles;
+    let skippedCount = 0;
+    if (shouldFilter) {
+      const filtered = filterFolderFiles(rawFiles);
+      targetFiles = filtered.kept;
+      skippedCount = filtered.skippedCount;
+      if (targetFiles.length === 0) {
+        const msg =
+          skippedCount > 0
+            ? `No supported highlight files found in folder (skipped ${skippedCount} non-highlight file${skippedCount === 1 ? "" : "s"}).`
+            : "No highlight files found in folder.";
+        uiState.statusText = msg;
+        uiState.statusLevel = "info";
+        renderPanel();
+        return {
+          booksProcessed: 0,
+          added: 0,
+          updated: 0,
+          unchanged: 0,
+          skippedLocalEdit: 0,
+          skippedDeleted: 0,
+          skippedNoiseFiles: skippedCount,
+          errors: []
+        };
+      }
+    }
+    const selected = String(uiState.selectedFileSource || "auto").trim() || "auto";
+    const result =
+      selected !== "auto"
+        ? await importFilesWithAdapter(selected, targetFiles, { dryRun: true, fromPanel: true })
+        : await autoDetectAndImportFiles(targetFiles, { dryRun: true, fromPanel: true });
+    if (result && typeof result === "object" && skippedCount > 0) {
+      result.skippedNoiseFiles = skippedCount;
+    }
+    return result;
   }
 
   function applyTheme(mode) {
@@ -1255,25 +1823,74 @@ function createRuntime(deps) {
     if (closeBtn) closeBtn.addEventListener("click", () => closePanel());
     if (cancelBtn) cancelBtn.addEventListener("click", () => cancelActiveSync());
 
-    if (openSetupBtn) {
-      openSetupBtn.addEventListener("click", () => {
-        const settings = getSettings();
-        const wasOpen = uiState.showQuickSetup;
-        uiState.showQuickSetup = !wasOpen;
-        uiState.quickSetupError = "";
-        uiState.quickSetupValues = {
-          url: settings.grimmoryUrl || "",
-          username: settings.grimmoryUsername || ""
-        };
-        uiState.hasSavedPassword = Boolean(settings.grimmoryPassword);
-        renderPanel();
-        if (uiState.showQuickSetup) {
-          focusElementById("lrs-setup-url");
-        } else {
-          focusElementById("lrs-open-setup-btn");
+    const tabFilesBtn = document.getElementById("lrs-tab-files");
+    const tabServerBtn = document.getElementById("lrs-tab-server");
+    const onTabKeyDown = (e) => {
+      if (!e) return;
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        const nextTab = uiState.activeTab === "files" ? "server" : "files";
+        setActiveTab(nextTab);
+        focusElementById(`lrs-tab-${nextTab}`);
+      }
+    };
+    if (tabFilesBtn) {
+      tabFilesBtn.addEventListener("click", () => setActiveTab("files"));
+      tabFilesBtn.addEventListener("keydown", onTabKeyDown);
+    }
+    if (tabServerBtn) {
+      tabServerBtn.addEventListener("click", () => setActiveTab("server"));
+      tabServerBtn.addEventListener("keydown", onTabKeyDown);
+    }
+
+    const serverPicker = document.getElementById("lrs-server-picker");
+    if (serverPicker) {
+      serverPicker.addEventListener("change", () => {
+        const nextId = String(serverPicker.value || "").trim();
+        uiState.selectedServerId = nextId;
+        const selected = uiState.remoteAdapters.find((a) => a && a.id === nextId);
+        const descEl = document.getElementById("lrs-server-picker-desc");
+        if (descEl && selected) {
+          descEl.textContent = selected.shortDescription || "";
+        }
+        const setupBtn = document.getElementById("lrs-open-setup-btn");
+        if (setupBtn && selected) {
+          setupBtn.textContent = `Connect ${selected.name}`;
+          if (typeof setupBtn.setAttribute === "function") {
+            setupBtn.setAttribute("data-setup-adapter-id", selected.id);
+          }
         }
       });
     }
+
+    if (openSetupBtn) {
+      openSetupBtn.addEventListener("click", () => {
+        const attrAdapterId =
+          typeof openSetupBtn.getAttribute === "function"
+            ? openSetupBtn.getAttribute("data-setup-adapter-id") || ""
+            : "";
+        openSetupForAdapter(attrAdapterId || uiState.selectedServerId);
+      });
+    }
+
+    const setupAdapterButtons = document.querySelectorAll("[data-setup-adapter-id]");
+    setupAdapterButtons.forEach((btn) => {
+      if (btn === openSetupBtn) return;
+      btn.addEventListener("click", () => {
+        const adapterId = btn.getAttribute("data-setup-adapter-id") || "";
+        if (adapterId) openSetupForAdapter(adapterId);
+      });
+    });
+
+    const signOutButtons = document.querySelectorAll("[data-signout-adapter-id]");
+    signOutButtons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const adapterId = btn.getAttribute("data-signout-adapter-id") || "";
+        if (adapterId) {
+          signOutAdapter(adapterId).catch((e) => console.error("[Reading Sync]", e));
+        }
+      });
+    });
 
     if (setupCancelBtn) {
       setupCancelBtn.addEventListener("click", () => {
@@ -1284,15 +1901,36 @@ function createRuntime(deps) {
       });
     }
 
+    const setupKeepEl = document.getElementById("lrs-setup-keep-signed-in");
+    if (setupKeepEl) {
+      setupKeepEl.addEventListener("change", () => {
+        const checked = Boolean(setupKeepEl.checked);
+        uiState.quickSetupKeepSignedIn = checked;
+        uiState.keepSignedIn = checked;
+        const trustNoteEl = document.getElementById("lrs-setup-trust-note");
+        if (trustNoteEl) {
+          const activeAdapter =
+            getRemoteAdapterById(uiState.quickSetupAdapterId) ||
+            getRemoteAdapterById(uiState.selectedServerId) ||
+            getPreferredRemoteAdapter();
+          const qs = (activeAdapter && activeAdapter.quickSetup) || uiState.quickSetup || {};
+          trustNoteEl.textContent = checked
+            ? qs.trustNote || qs.note || DEFAULT_PERSIST_TRUST_NOTE
+            : SESSION_ONLY_TRUST_NOTE;
+        }
+      });
+    }
+
     const triggerQuickSetupSave = () => {
-      const urlInput = document.getElementById("lrs-setup-url");
-      const userInput = document.getElementById("lrs-setup-username");
-      const passInput = document.getElementById("lrs-setup-password");
-      saveQuickSetup({
-        url: urlInput ? urlInput.value : "",
-        username: userInput ? userInput.value : "",
-        password: passInput ? passInput.value : ""
-      }).catch((e) => console.error("[Reading Sync]", e));
+      const activeAdapter =
+        getRemoteAdapterById(uiState.quickSetupAdapterId) ||
+        getRemoteAdapterById(uiState.selectedServerId) ||
+        getPreferredRemoteAdapter();
+      const adapterId = activeAdapter ? activeAdapter.id : "grimmory";
+      const { values, keepSignedIn } = readQuickSetupFormValues(activeAdapter);
+      saveQuickSetup(adapterId, values, keepSignedIn).catch((e) =>
+        console.error("[Reading Sync]", e)
+      );
     };
 
     const setupForm = document.getElementById("lrs-setup-form");
@@ -1341,6 +1979,16 @@ function createRuntime(deps) {
       });
     });
 
+    const previewButtons = document.querySelectorAll("[data-remote-preview-id]");
+    previewButtons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const adapterId = btn.getAttribute("data-remote-preview-id") || undefined;
+        runRemoteSync({ silent: false, dryRun: true, adapterId, fromPanel: true }).catch((e) =>
+          console.error("[Reading Sync]", e)
+        );
+      });
+    });
+
     if (previewBtn) {
       previewBtn.addEventListener("click", () => {
         runRemoteSync({ silent: false, dryRun: true, fromPanel: true }).catch((e) =>
@@ -1354,6 +2002,8 @@ function createRuntime(deps) {
         uiState.preview = null;
         pendingFilePayloads = null;
         selectedBookIds = new Set();
+        uiState.statusText = "Preview discarded — no changes were made to Logseq.";
+        uiState.statusLevel = "info";
         renderPanel();
       });
     }
@@ -1361,6 +2011,25 @@ function createRuntime(deps) {
     if (confirmSyncBtn) {
       confirmSyncBtn.addEventListener("click", () => {
         confirmPendingPreview({ fromPanel: true }).catch((e) => console.error("[Reading Sync]", e));
+      });
+    }
+
+    const selectAllCheckbox = document.getElementById("lrs-preview-select-all");
+    if (selectAllCheckbox) {
+      selectAllCheckbox.addEventListener("change", () => {
+        if (!uiState.preview || !Array.isArray(uiState.preview.syncedBooks)) return;
+        const checked = Boolean(selectAllCheckbox.checked);
+        selectedBookIds = new Set();
+        for (const book of uiState.preview.syncedBooks) {
+          book.selected = checked;
+          const id = normalizeBookId(book && book.externalBookId);
+          if (checked && id) selectedBookIds.add(id);
+        }
+        const rowBoxes = document.querySelectorAll(".lrs-preview-checkbox");
+        rowBoxes.forEach((box) => {
+          box.checked = checked;
+        });
+        updateConfirmButtonInPlace();
       });
     }
 
@@ -1447,6 +2116,16 @@ function createRuntime(deps) {
       });
     }
 
+    const fullResyncButtons = document.querySelectorAll("[data-full-resync-id]");
+    fullResyncButtons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const adapterId = btn.getAttribute("data-full-resync-id") || undefined;
+        runRemoteSync({ silent: false, fullResync: true, adapterId, fromPanel: true }).catch((e) =>
+          console.error("[Reading Sync]", e)
+        );
+      });
+    });
+
     const fullResyncBtn = document.getElementById("lrs-full-resync-btn");
     if (fullResyncBtn) {
       fullResyncBtn.addEventListener("click", () => {
@@ -1490,6 +2169,69 @@ function createRuntime(deps) {
         triggerUnifiedFilePicker();
       });
     }
+
+    const importFolderBtn = document.getElementById("lrs-import-folder-btn");
+    const folderInput = document.getElementById("lrs-folder-input-unified");
+    if (importFolderBtn && folderInput) {
+      importFolderBtn.addEventListener("click", () => {
+        folderInput.value = "";
+        folderInput.onchange = async () => {
+          const files = Array.from(folderInput.files || []);
+          if (files.length === 0) return;
+          try {
+            await handleFolderOrDropImport(files, { fromFolder: true });
+          } catch (err) {
+            console.error("[Reading Sync] Folder import failed:", err);
+          }
+        };
+        folderInput.click();
+      });
+    }
+
+    const dropzone = document.getElementById("lrs-dropzone");
+    if (dropzone) {
+      const setDragOver = (active) => {
+        if (dropzone.classList && typeof dropzone.classList.toggle === "function") {
+          dropzone.classList.toggle("lrs-dropzone-active", active);
+        }
+        if (typeof dropzone.setAttribute === "function") {
+          dropzone.setAttribute("data-dragover", active ? "true" : "false");
+        }
+      };
+      dropzone.addEventListener("dragenter", (e) => {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        setDragOver(true);
+      });
+      dropzone.addEventListener("dragover", (e) => {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        setDragOver(true);
+      });
+      dropzone.addEventListener("dragleave", (e) => {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        setDragOver(false);
+      });
+      dropzone.addEventListener("drop", (e) => {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        setDragOver(false);
+        const dt = e && e.dataTransfer ? e.dataTransfer : null;
+        extractFilesFromDataTransfer(dt)
+          .then(({ files, hasDirectory }) => {
+            if (files.length === 0) return;
+            return handleFolderOrDropImport(files, { fromFolder: hasDirectory || files.length > 1 });
+          })
+          .catch((err) => console.error("[Reading Sync] Drop import failed:", err));
+      });
+    }
+
+    const remoteTestButtons = document.querySelectorAll("[data-remote-test-id]");
+    remoteTestButtons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const adapterId = btn.getAttribute("data-remote-test-id") || undefined;
+        testRemoteConnection({ adapterId, fromPanel: true }).catch((e) =>
+          console.error("[Reading Sync]", e)
+        );
+      });
+    });
 
     if (testBtn) {
       testBtn.addEventListener("click", () => {
@@ -1540,6 +2282,23 @@ function createRuntime(deps) {
     announceStatus(uiState.statusText);
 
     if (uiState.showQuickSetup) {
+      const activeAdapter =
+        getRemoteAdapterById(uiState.quickSetupAdapterId) || getPreferredRemoteAdapter();
+      const fields =
+        activeAdapter && activeAdapter.quickSetup && Array.isArray(activeAdapter.quickSetup.fields)
+          ? activeAdapter.quickSetup.fields
+          : [];
+      for (const field of fields) {
+        if (!field || !field.id) continue;
+        const secretVal = saved.secrets && saved.secrets[field.id];
+        if (!secretVal) continue;
+        const el =
+          document.getElementById(`lrs-setup-field-${field.id}`) ||
+          (typeof document.querySelector === "function"
+            ? document.querySelector(`[data-setup-field="${field.id}"]`)
+            : null);
+        if (el) el.value = secretVal;
+      }
       const passInput = document.getElementById("lrs-setup-password");
       if (passInput && saved.password) {
         passInput.value = saved.password;
@@ -1843,7 +2602,158 @@ function createRuntime(deps) {
     return null;
   }
 
-  async function saveQuickSetup(creds) {
+  function getSessionExpiredFallbackMsg(adapter) {
+    const name = (adapter && adapter.name) || "your server";
+    return `Your ${name} session expired. Sign in again from the Library Server tab.`;
+  }
+
+  function needsLegacyGrimmoryMigration() {
+    const settings = getSettings();
+    const legacyPassword =
+      settings && typeof settings.grimmoryPassword === "string" ? settings.grimmoryPassword : "";
+    const url = settings && settings.grimmoryUrl ? String(settings.grimmoryUrl).trim() : "";
+    const username =
+      settings && settings.grimmoryUsername ? String(settings.grimmoryUsername).trim() : "";
+    if (!legacyPassword || !url || !username) return false;
+    const grimmory =
+      registry && typeof registry.getAdapter === "function"
+        ? registry.getAdapter("grimmory")
+        : null;
+    if (!grimmory || typeof grimmory.signIn !== "function") return false;
+    if (getAuthSession("grimmory")) return false;
+    return true;
+  }
+
+  async function maybeMigrateLegacyGrimmoryPassword() {
+    if (legacyMigrationPromise) {
+      return legacyMigrationPromise;
+    }
+    if (!needsLegacyGrimmoryMigration()) {
+      return { migrated: false };
+    }
+    const settings = getSettings();
+    const legacyPassword = String(settings.grimmoryPassword);
+    const url = String(settings.grimmoryUrl).trim();
+    const username = String(settings.grimmoryUsername).trim();
+    const grimmory = registry.getAdapter("grimmory");
+
+    legacyMigrationPromise = (async () => {
+      try {
+        const res = await grimmory.signIn({
+          url,
+          username,
+          password: legacyPassword,
+          settings,
+          fetchFn
+        });
+        if (!res || res.ok === false || !res.session) {
+          return { migrated: false };
+        }
+        setAuthSession("grimmory", res.session, {
+          persist: true,
+          allowBasicSecret: false
+        });
+        delete sessionExpiredMap.grimmory;
+        const scrubPatch = { grimmoryPassword: "" };
+        pendingSettingsPatch = { ...(pendingSettingsPatch || {}), ...scrubPatch };
+        selfSettingsUpdateUntil = Date.now() + 2000;
+        if (api && typeof api.updateSettings === "function") {
+          await api.updateSettings(scrubPatch);
+        } else if (api) {
+          api.settings = { ...(api.settings || {}), ...scrubPatch };
+        }
+        return { migrated: true };
+      } catch (err) {
+        if (typeof console !== "undefined" && typeof console.warn === "function") {
+          console.warn(
+            "[Reading Sync] Legacy Grimmory password migration deferred:",
+            err && err.message ? err.message : String(err)
+          );
+        }
+        return { migrated: false };
+      } finally {
+        legacyMigrationPromise = null;
+      }
+    })();
+
+    return legacyMigrationPromise;
+  }
+
+  async function signOutAdapter(adapterId) {
+    const id = String(adapterId || "").trim();
+    if (!id) return false;
+    const adapter =
+      registry && typeof registry.getAdapter === "function" ? registry.getAdapter(id) : null;
+    const adapterName = (adapter && adapter.name) || id;
+    if (adapter && typeof adapter.signOut === "function") {
+      try {
+        await adapter.signOut({
+          settings: getSettings(),
+          session: getAuthSession(id),
+          fetchFn
+        });
+      } catch (_) {
+        // Non-fatal sign-out hook error
+      }
+    }
+    clearAuthSession(id);
+    delete sessionExpiredMap[id];
+    if (uiState.showQuickSetup && uiState.quickSetupAdapterId === id) {
+      uiState.showQuickSetup = false;
+      uiState.quickSetupError = "";
+    }
+    uiState.statusText = `Signed out of ${adapterName}.`;
+    uiState.statusLevel = "info";
+    renderPanel();
+    return true;
+  }
+
+  async function saveQuickSetup(adapterIdOrValues, maybeValues, keepSignedInArg) {
+    let adapterId = "";
+    let rawValues = {};
+    let keepSignedInOverride;
+
+    if (typeof adapterIdOrValues === "string") {
+      adapterId = adapterIdOrValues.trim();
+      rawValues = maybeValues && typeof maybeValues === "object" ? { ...maybeValues } : {};
+      if (typeof keepSignedInArg === "boolean") {
+        keepSignedInOverride = keepSignedInArg;
+      } else if (typeof rawValues.keepSignedIn === "boolean") {
+        keepSignedInOverride = rawValues.keepSignedIn;
+      }
+    } else if (adapterIdOrValues && typeof adapterIdOrValues === "object") {
+      rawValues = { ...adapterIdOrValues };
+      adapterId = String(rawValues.adapterId || "").trim();
+      if (typeof rawValues.keepSignedIn === "boolean") {
+        keepSignedInOverride = rawValues.keepSignedIn;
+      } else if (typeof maybeValues === "boolean") {
+        keepSignedInOverride = maybeValues;
+      }
+    }
+
+    if (!adapterId) {
+      adapterId =
+        uiState.quickSetupAdapterId ||
+        (registry && typeof registry.getAdapter === "function" && registry.getAdapter("grimmory")
+          ? "grimmory"
+          : (getPreferredRemoteAdapter() && getPreferredRemoteAdapter().id) || "grimmory");
+    }
+
+    const adapter =
+      registry && typeof registry.getAdapter === "function"
+        ? registry.getAdapter(adapterId)
+        : null;
+    const adapterName = (adapter && adapter.name) || adapterId;
+    const authType = (adapter && adapter.authType) || "";
+    const defaultKeepSignedIn =
+      adapter && adapter.quickSetup && typeof adapter.quickSetup.defaultKeepSignedIn === "boolean"
+        ? adapter.quickSetup.defaultKeepSignedIn
+        : true;
+    const keepSignedIn =
+      typeof keepSignedInOverride === "boolean" ? keepSignedInOverride : defaultKeepSignedIn;
+
+    uiState.quickSetupAdapterId = adapterId;
+
     if (syncInProgress) {
       uiState.showQuickSetup = true;
       uiState.quickSetupError =
@@ -1852,118 +2762,227 @@ function createRuntime(deps) {
       return null;
     }
 
-    const rawUrl = String((creds && creds.url) || "").trim();
-    const username = String((creds && creds.username) || "").trim();
-    const rawPassword = creds && creds.password != null ? String(creds.password) : "";
     const settings = getSettings();
-    const password = rawPassword || String(settings.grimmoryPassword || "");
+    const values = { ...rawValues };
+    delete values.adapterId;
+    delete values.keepSignedIn;
 
-    if (!rawUrl || !username || !password) {
-      uiState.showQuickSetup = true;
-      uiState.quickSetupError = "Please enter your server URL, web username, and password.";
-      renderPanel();
-      return null;
+    const schemaFields =
+      adapter && adapter.quickSetup && Array.isArray(adapter.quickSetup.fields)
+        ? adapter.quickSetup.fields
+        : null;
+
+    if (values.url != null) {
+      values.url = String(values.url).trim();
+    }
+    if (values.username != null) {
+      values.username = String(values.username).trim();
     }
 
-    const modelHelper = getModelHelper();
-    let url = rawUrl.replace(/\/+$/, "");
-    if (modelHelper && typeof modelHelper.normalizeBaseUrl === "function") {
-      try {
-        url = modelHelper.normalizeBaseUrl(rawUrl);
-      } catch (err) {
+    if (schemaFields) {
+      for (const field of schemaFields) {
+        if (!field || !field.id || !field.required) continue;
+        const val = values[field.id] != null ? String(values[field.id]).trim() : "";
+        if (!val) {
+          uiState.showQuickSetup = true;
+          uiState.quickSetupError =
+            adapterId === "grimmory"
+              ? "Please enter your server URL, web username, and password."
+              : `Please fill in ${field.label || field.id}.`;
+          renderPanel();
+          return null;
+        }
+      }
+    } else if (adapterId === "grimmory") {
+      if (!values.url || !values.username || !values.password) {
         uiState.showQuickSetup = true;
-        uiState.quickSetupError = err && err.message ? err.message : String(err);
+        uiState.quickSetupError = "Please enter your server URL, web username, and password.";
         renderPanel();
         return null;
       }
     }
 
-    if (!url) {
-      uiState.showQuickSetup = true;
-      uiState.quickSetupError = "Please enter your server URL, web username, and password.";
-      renderPanel();
-      return null;
+    if (values.url) {
+      const modelHelper = getModelHelper();
+      let normalizedUrl = values.url.replace(/\/+$/, "");
+      if (modelHelper && typeof modelHelper.normalizeBaseUrl === "function") {
+        try {
+          normalizedUrl = modelHelper.normalizeBaseUrl(values.url);
+        } catch (err) {
+          uiState.showQuickSetup = true;
+          uiState.quickSetupError = err && err.message ? err.message : String(err);
+          renderPanel();
+          return null;
+        }
+      }
+      if (!normalizedUrl) {
+        uiState.showQuickSetup = true;
+        uiState.quickSetupError = "Please enter a valid server URL.";
+        renderPanel();
+        return null;
+      }
+      values.url = normalizedUrl;
     }
 
-    const patch = {
-      grimmoryEnabled: true,
-      grimmoryUrl: url,
-      grimmoryUsername: username,
-      grimmoryPassword: password
-    };
-    const candidateSettings = { ...settings, ...patch };
+    const nonSecretPatch = buildNonSecretSettingsPatch(adapterId, values);
+    const candidateSettings = { ...settings, ...nonSecretPatch };
 
-    if (checkInsecureHttp(url) && !candidateSettings.allowInsecureHttp) {
+    if (values.url && checkInsecureHttp(values.url) && !candidateSettings.allowInsecureHttp) {
       uiState.showQuickSetup = true;
       uiState.quickSetupError =
-        'Unencrypted http:// URLs are blocked for security. Use https://, or enable "Allow insecure HTTP connections" under Automatic Sync & Safety in Settings.';
+        'Unencrypted http:// URLs are blocked for security. Use https://, or enable "Allow insecure HTTP connections" under Automatic Sync & Safety (Library Servers Only) in Settings.';
       renderPanel();
       return null;
     }
 
     uiState.quickSetupError = "";
 
-    const grimmory =
-      registry && typeof registry.getAdapter === "function"
-        ? registry.getAdapter("grimmory")
-        : null;
-    if (grimmory && typeof grimmory.onSettingsChanged === "function") {
+    if (!adapter) {
+      uiState.showQuickSetup = true;
+      uiState.quickSetupError = `Could not find the ${
+        adapterId === "grimmory" ? "Grimmory" : adapterName
+      } connection module. Try reloading the plugin.`;
+      renderPanel();
+      return null;
+    }
+
+    if (typeof adapter.onSettingsChanged === "function") {
       try {
-        grimmory.onSettingsChanged();
+        adapter.onSettingsChanged();
       } catch (_) {
         // Non-fatal
       }
     }
 
-    const results = await testRemoteConnection({
-      settingsOverride: candidateSettings,
-      adapterId: "grimmory",
-      suppressFeedback: true
-    });
-    if (results === null) {
-      const hasGrimmoryRemote =
-        registry &&
-        typeof registry.getRemoteAdapters === "function" &&
-        registry
-          .getRemoteAdapters()
-          .some((a) => a && a.id === "grimmory" && a.isConfigured(candidateSettings));
-      uiState.showQuickSetup = true;
-      uiState.quickSetupError =
-        !hasGrimmoryRemote && !syncInProgress
-          ? "Could not find the Grimmory connection module. Try reloading the plugin."
-          : "A sync or connection test is already running. Please wait a moment and try again.";
+    const allowBasicSecret = authType === "webdav";
+    let sessionToPersist = null;
+    let returnResults = null;
+
+    if (typeof adapter.signIn === "function") {
+      const myEpoch = graphEpoch;
+      const controller = createAbortControllerSafe();
+      activeAbortController = controller;
+      syncInProgress = true;
+      uiState.busy = true;
       renderPanel();
-      return null;
-    }
-    if (results && results.aborted) {
-      uiState.showQuickSetup = true;
-      uiState.quickSetupError = results.error || "Connection test cancelled.";
-      renderPanel();
-      return results;
+
+      try {
+        const signInCtx = {
+          ...values,
+          credentials: values,
+          fields: values,
+          settings: candidateSettings,
+          fetchFn,
+          logger: console,
+          signal: controller ? controller.signal : undefined,
+          onSessionUpdated: (next) => updateAuthSessionTokens(adapterId, next)
+        };
+        const res = await adapter.signIn(signInCtx);
+        if (graphEpoch !== myEpoch) {
+          uiState.showQuickSetup = true;
+          uiState.quickSetupError = "Graph changed during sign-in.";
+          return { ok: false, aborted: true, error: "Graph changed during sign-in." };
+        }
+        if (!res || res.ok === false || !res.session) {
+          const errMsg =
+            (res && res.error) || "Check your server address, username, and password.";
+          uiState.showQuickSetup = true;
+          uiState.quickSetupError = errMsg;
+          return [{ adapter: adapterName, id: adapterId, ok: false, error: errMsg }];
+        }
+        sessionToPersist = res.session;
+        returnResults = [
+          {
+            adapter: adapterName,
+            id: adapterId,
+            ok: true,
+            ...(res.info && typeof res.info === "object" ? res.info : {})
+          }
+        ];
+      } catch (err) {
+        if (isAbortError(err)) {
+          uiState.showQuickSetup = true;
+          uiState.quickSetupError = "Sign-in cancelled.";
+          return { ok: false, aborted: true, error: "Sign-in cancelled." };
+        }
+        const errMsg = err && err.message ? err.message : String(err);
+        uiState.showQuickSetup = true;
+        uiState.quickSetupError = errMsg;
+        return [{ adapter: adapterName, id: adapterId, ok: false, error: errMsg }];
+      } finally {
+        if (!allowBasicSecret) {
+          values.password = "";
+          values.clientSecret = "";
+        }
+        syncInProgress = false;
+        activeAbortController = null;
+        uiState.busy = false;
+      }
+    } else {
+      // Fallback for adapters without signIn() (e.g. legacy mocks): verify via testConnection
+      const candidateSession = {};
+      for (const [k, v] of Object.entries(values)) {
+        if (v !== undefined && v !== null && v !== "") candidateSession[k] = v;
+      }
+      const results = await testRemoteConnection({
+        settingsOverride: candidateSettings,
+        sessionOverride: { [adapterId]: candidateSession },
+        adapterId,
+        suppressFeedback: true
+      });
+      if (results === null) {
+        uiState.showQuickSetup = true;
+        uiState.quickSetupError =
+          "A sync or connection test is already running. Please wait a moment and try again.";
+        renderPanel();
+        return null;
+      }
+      if (results && results.aborted) {
+        uiState.showQuickSetup = true;
+        uiState.quickSetupError = results.error || "Connection test cancelled.";
+        renderPanel();
+        return results;
+      }
+      const adapterResult = Array.isArray(results)
+        ? results.find((r) => r && r.id === adapterId)
+        : null;
+      if (!adapterResult || !adapterResult.ok) {
+        uiState.showQuickSetup = true;
+        uiState.quickSetupError =
+          (adapterResult && adapterResult.error) ||
+          (results && results.error) ||
+          "Check your server address, username, and password.";
+        renderPanel();
+        return results;
+      }
+      sessionToPersist = candidateSession;
+      returnResults = results;
     }
 
-    const grimmoryResult = Array.isArray(results)
-      ? results.find((r) => r && r.id === "grimmory")
-      : null;
-    const ok = Boolean(grimmoryResult && grimmoryResult.ok);
-    if (!ok) {
-      uiState.showQuickSetup = true;
-      uiState.quickSetupError =
-        (grimmoryResult && grimmoryResult.error) ||
-        (results && results.error) ||
-        "Check your server address, username, and password.";
-      renderPanel();
-      return results;
+    // Save session in authStore (NEVER in Logseq settings!).
+    setAuthSession(adapterId, sessionToPersist, {
+      persist: keepSignedIn,
+      allowBasicSecret
+    });
+    if (!allowBasicSecret) {
+      values.password = "";
+      values.clientSecret = "";
+    }
+    delete sessionExpiredMap[adapterId];
+
+    // If Grimmory had a legacy plaintext password in settings, scrub it now.
+    if (adapterId === "grimmory" && settings && settings.grimmoryPassword) {
+      nonSecretPatch.grimmoryPassword = "";
     }
 
     const prevPending = pendingSettingsPatch;
-    pendingSettingsPatch = { ...(pendingSettingsPatch || {}), ...patch };
+    pendingSettingsPatch = { ...(pendingSettingsPatch || {}), ...nonSecretPatch };
     selfSettingsUpdateUntil = Date.now() + 2000;
     try {
       if (api && typeof api.updateSettings === "function") {
-        await api.updateSettings(patch);
+        await api.updateSettings(nonSecretPatch);
       } else if (api) {
-        api.settings = { ...(api.settings || {}), ...patch };
+        api.settings = { ...(api.settings || {}), ...nonSecretPatch };
       }
     } catch (err) {
       pendingSettingsPatch = prevPending;
@@ -1975,14 +2994,18 @@ function createRuntime(deps) {
       return null;
     }
 
+    uiState.selectedServerId = adapterId;
     uiState.showQuickSetup = false;
     uiState.quickSetupError = "";
+    uiState.statusText = `Connected to ${adapterName}.`;
+    uiState.statusLevel = "success";
     renderPanel();
-    return results;
+    return returnResults;
   }
 
   async function testRemoteConnection(opts = {}) {
     const settingsOverride = opts && opts.settingsOverride ? opts.settingsOverride : null;
+    const sessionOverride = opts && opts.sessionOverride ? opts.sessionOverride : null;
     const targetAdapterId = opts && opts.adapterId ? String(opts.adapterId) : "";
     const suppressFeedback = Boolean(opts && opts.suppressFeedback);
     const notifyOpts = { fromPanel: Boolean(opts && opts.fromPanel), forceToast: Boolean(opts && opts.forceToast) };
@@ -1995,15 +3018,21 @@ function createRuntime(deps) {
     }
 
     const settings = settingsOverride || getSettings();
-    let remotes = registry.getRemoteAdapters().filter((a) => a.isConfigured(settings));
+    const resolveSession = (id) => {
+      if (sessionOverride && Object.prototype.hasOwnProperty.call(sessionOverride, id)) {
+        return sessionOverride[id];
+      }
+      return getAuthSession(id);
+    };
+    let remotes = registry
+      .getRemoteAdapters()
+      .filter((a) => Boolean(a.isConfigured(settings, resolveSession(a.id))));
     if (targetAdapterId) {
       remotes = remotes.filter((a) => a.id === targetAdapterId);
     }
     if (remotes.length === 0) {
       if (!suppressFeedback) {
-        const preferred = getPreferredRemoteAdapter();
-        const setupName = (preferred && preferred.name) || "a remote source";
-        uiState.statusText = `Configure a source in Settings or use Set Up ${setupName} first.`;
+        uiState.statusText = "Connect a library server on the Library Server tab first.";
         uiState.statusLevel = "warning";
         uiState.warnings = [];
         uiState.errors = [];
@@ -2035,10 +3064,14 @@ function createRuntime(deps) {
           break;
         }
         try {
+          const adapterSession = resolveSession(adapter.id);
+          const onSessionUpdated = (next) => updateAuthSessionTokens(adapter.id, next);
           let info;
           if (typeof adapter.testConnection === "function") {
             info = await adapter.testConnection({
               settings,
+              session: adapterSession,
+              onSessionUpdated,
               fetchFn,
               logger: console,
               signal: controller ? controller.signal : undefined
@@ -2046,6 +3079,8 @@ function createRuntime(deps) {
           } else {
             const payloads = await adapter.fetch({
               settings,
+              session: adapterSession,
+              onSessionUpdated,
               fetchFn,
               logger: console,
               signal: controller ? controller.signal : undefined
@@ -2055,6 +3090,11 @@ function createRuntime(deps) {
               0
             );
             info = { ok: true, bookCount: (payloads || []).length, entryCount };
+          }
+          if (info && info.ok !== false) {
+            delete sessionExpiredMap[adapter.id];
+          } else if (info && isSessionExpiredError(info)) {
+            sessionExpiredMap[adapter.id] = true;
           }
           if (info && info.insecureHttp) {
             const warn = `${adapter.name}: Connected over unencrypted http://. Use https:// for security.`;
@@ -2076,11 +3116,20 @@ function createRuntime(deps) {
             }
             return { ok: false, aborted: true, error: "Connection test cancelled." };
           }
-          const msg = err && err.message ? err.message : String(err);
+          if (isSessionExpiredError(err)) {
+            sessionExpiredMap[adapter.id] = true;
+          }
+          const msg =
+            err && err.message
+              ? err.message
+              : isSessionExpiredError(err)
+                ? getSessionExpiredFallbackMsg(adapter)
+                : String(err);
           results.push({
             adapter: adapter.name,
             id: adapter.id,
             ok: false,
+            code: err && err.code ? err.code : undefined,
             error: msg
           });
         }
@@ -2184,16 +3233,25 @@ function createRuntime(deps) {
       return null;
     }
 
+    if (needsLegacyGrimmoryMigration()) {
+      syncInProgress = true;
+      try {
+        await maybeMigrateLegacyGrimmoryPassword();
+      } finally {
+        syncInProgress = false;
+      }
+    }
+
     const settings = getSettings();
-    let remotes = registry.getRemoteAdapters().filter((a) => a.isConfigured(settings));
+    let remotes = registry
+      .getRemoteAdapters()
+      .filter((a) => Boolean(a.isConfigured(settings, getAuthSession(a.id))));
     if (targetAdapterId) {
       remotes = remotes.filter((a) => a.id === targetAdapterId);
     }
 
     if (remotes.length === 0) {
-      const preferred = getPreferredRemoteAdapter();
-      const setupName = (preferred && preferred.name) || "a remote source";
-      uiState.statusText = `Configure a source in Settings or use Set Up ${setupName} first.`;
+      uiState.statusText = "Connect a library server on the Library Server tab first.";
       uiState.statusLevel = "warning";
       renderPanel();
       if (!isSilent) {
@@ -2230,6 +3288,7 @@ function createRuntime(deps) {
       fetchedEntries: 0,
       aborted: false,
       syncedBooks: [],
+      sampleNotes: [],
       schemaReport: null,
       warnings: [...uiState.warnings],
       errors: []
@@ -2255,6 +3314,8 @@ function createRuntime(deps) {
             !isFullResync && adapterCursors[adapter.id] ? adapterCursors[adapter.id] : undefined;
           const fetchResult = await adapter.fetch({
             settings,
+            session: getAuthSession(adapter.id),
+            onSessionUpdated: (next) => updateAuthSessionTokens(adapter.id, next),
             fetchFn,
             logger: console,
             signal: controller ? controller.signal : undefined,
@@ -2267,6 +3328,7 @@ function createRuntime(deps) {
             combined.aborted = true;
             break;
           }
+          delete sessionExpiredMap[adapter.id];
           let payloads;
           let nextCursor = null;
           if (Array.isArray(fetchResult)) {
@@ -2307,6 +3369,13 @@ function createRuntime(deps) {
           if (Array.isArray(stats.syncedBooks)) {
             combined.syncedBooks.push(...stats.syncedBooks);
           }
+          if (
+            Array.isArray(stats.sampleNotes) &&
+            stats.sampleNotes.length > 0 &&
+            combined.sampleNotes.length < 3
+          ) {
+            combined.sampleNotes.push(...stats.sampleNotes.slice(0, 3 - combined.sampleNotes.length));
+          }
           if (Array.isArray(stats.warnings)) {
             for (const w of stats.warnings) {
               if (!combined.warnings.includes(w)) combined.warnings.push(w);
@@ -2340,7 +3409,18 @@ function createRuntime(deps) {
             combined.aborted = true;
             break;
           }
-          combined.errors.push(`${adapter.name}: ${err && err.message ? err.message : String(err)}`);
+          if (isSessionExpiredError(err)) {
+            sessionExpiredMap[adapter.id] = true;
+          }
+          combined.errors.push(
+            `${adapter.name}: ${
+              err && err.message
+                ? err.message
+                : isSessionExpiredError(err)
+                  ? getSessionExpiredFallbackMsg(adapter)
+                  : String(err)
+            }`
+          );
         }
       }
 
@@ -2380,10 +3460,12 @@ function createRuntime(deps) {
           if (combined.booksProcessed === 0) {
             combined.schemaReport = await resolveEmptySchemaReport(settings);
           }
+          const remoteSourceLabel = remotes.map((r) => `${r.name} Server`).join(", ");
           uiState.lastSummary = hint;
           uiState.preview = buildPreviewState(combined, {
             sourceType: "remote",
-            confirmLabel: "Confirm & Sync",
+            sourceLabel: remoteSourceLabel,
+            adapterId: targetAdapterId || undefined,
             emptyHint: hint
           });
           uiState.statusText = "Preview ready — 0 highlights/notes found on server.";
@@ -2395,9 +3477,11 @@ function createRuntime(deps) {
           return combined;
         }
 
+        const remoteSourceLabel = remotes.map((r) => `${r.name} Server`).join(", ");
         uiState.preview = buildPreviewState(combined, {
           sourceType: "remote",
-          confirmLabel: "Confirm & Sync"
+          sourceLabel: remoteSourceLabel,
+          adapterId: targetAdapterId || undefined
         });
         uiState.statusText = `Preview ready — ${combined.added} new, ${combined.updated} updated across ${combined.booksProcessed} book${
           combined.booksProcessed === 1 ? "" : "s"
@@ -2628,10 +3712,13 @@ function createRuntime(deps) {
     if (uiState.preview && uiState.preview.sourceType === "file" && pendingFilePayloads) {
       return commitFilePayloads(pendingFilePayloads, { ...opts, selectedBookIds: chosenIds });
     }
+    const previewAdapterId =
+      uiState.preview && uiState.preview.adapterId ? String(uiState.preview.adapterId) : undefined;
     pendingFilePayloads = null;
     return runRemoteSync({
       silent: false,
       dryRun: false,
+      adapterId: previewAdapterId,
       selectedBookIds: chosenIds,
       fromPanel: Boolean(opts && opts.fromPanel),
       forceToast: Boolean(opts && opts.forceToast)
@@ -2855,11 +3942,16 @@ function createRuntime(deps) {
       }
 
       if (isDryRun) {
+        const firstFileName = fileList[0] && fileList[0].name ? String(fileList[0].name) : "";
+        const sourceLabel =
+          fileList.length === 1 && firstFileName
+            ? `${adapterLabel} (${firstFileName})`
+            : `${adapterLabel} (${fileList.length} files)`;
         const preview = buildPreviewState(stats, {
           sourceType: "file",
+          sourceLabel,
           adapterId: matchedAdapterNames.length === 1 ? Array.from(grouped.keys())[0] : "auto",
           detectedAdapters: matchedAdapterNames,
-          confirmLabel: "Confirm & Import",
           errors: allErrors
         });
         pendingFilePayloads =
@@ -3119,10 +4211,15 @@ function createRuntime(deps) {
       }
 
       if (isDryRun) {
+        const firstFileName = fileList[0] && fileList[0].name ? String(fileList[0].name) : "";
+        const sourceLabel =
+          fileList.length === 1 && firstFileName
+            ? `${adapter.name} (${firstFileName})`
+            : `${adapter.name} (${fileList.length} files)`;
         const preview = buildPreviewState(stats, {
           sourceType: "file",
+          sourceLabel,
           adapterId,
-          confirmLabel: "Confirm & Import",
           errors: allErrors
         });
         pendingFilePayloads =
@@ -3216,7 +4313,9 @@ function createRuntime(deps) {
     }
 
     const settings = getSettings();
-    const remotes = registry.getRemoteAdapters().filter((a) => a.isConfigured(settings));
+    const remotes = registry
+      .getRemoteAdapters()
+      .filter((a) => Boolean(a.isConfigured(settings, getAuthSession(a.id))));
     if (remotes.length === 0) {
       const msg = "Configure a remote source first to sync the current book.";
       uiState.statusText = msg;
@@ -3272,6 +4371,8 @@ function createRuntime(deps) {
         try {
           const fetchResult = await adapter.fetch({
             settings,
+            session: getAuthSession(adapter.id),
+            onSessionUpdated: (next) => updateAuthSessionTokens(adapter.id, next),
             fetchFn,
             logger: console,
             signal: controller ? controller.signal : undefined,
@@ -3307,7 +4408,18 @@ function createRuntime(deps) {
           if (matchedPayload) break;
         } catch (err) {
           if (isAbortError(err) || shouldAbort()) break;
-          errors.push(`${adapter.name}: ${err && err.message ? err.message : String(err)}`);
+          if (isSessionExpiredError(err)) {
+            sessionExpiredMap[adapter.id] = true;
+          }
+          errors.push(
+            `${adapter.name}: ${
+              err && err.message
+                ? err.message
+                : isSessionExpiredError(err)
+                  ? getSessionExpiredFallbackMsg(adapter)
+                  : String(err)
+            }`
+          );
         }
       }
 
@@ -3644,6 +4756,13 @@ function createRuntime(deps) {
 
     registerModelAndUI();
     configureSchedule();
+    if (needsLegacyGrimmoryMigration()) {
+      maybeMigrateLegacyGrimmoryPassword()
+        .then((res) => {
+          if (res && res.migrated) renderPanel();
+        })
+        .catch(() => {});
+    }
 
     if (typeof api.onSettingsChanged === "function") {
       trackDisposer(
@@ -3705,6 +4824,7 @@ function createRuntime(deps) {
           keydownBound = false;
         }
         notifyAdaptersSettingsChanged();
+        clearAllAuthMemory();
         closePanel();
       });
     }
@@ -3715,6 +4835,7 @@ function createRuntime(deps) {
     openPanel,
     closePanel,
     togglePanel,
+    setActiveTab,
     cancelActiveSync,
     testRemoteConnection,
     runRemoteSync,
@@ -3723,11 +4844,14 @@ function createRuntime(deps) {
     autoDetectAndImportFiles,
     importFilesWithAdapter,
     importFileWithAdapter,
+    handleFolderOrDropImport,
     ignoreBook,
     clearIgnoredBooks,
     resetTombstones,
     getSettings,
     saveQuickSetup,
+    signOutAdapter,
+    maybeMigrateLegacyGrimmoryPassword,
     navigateToBookPage,
     checkTargetGraphGuard,
     configureSchedule,
@@ -3737,7 +4861,17 @@ function createRuntime(deps) {
 }
 
 if (typeof module === "object" && module.exports) {
-  module.exports = { AUTO_DETECT_ORDER, SETTINGS_SCHEMA, buildSettingsSchema, createRuntime };
+  module.exports = {
+    AUTO_DETECT_ORDER,
+    ACTIVE_TAB_STORAGE_KEY,
+    NON_HIGHLIGHT_EXTENSIONS,
+    SETTINGS_SCHEMA,
+    buildSettingsSchema,
+    filterFolderFiles,
+    computeAutoSyncNotice,
+    formatConfirmActionLabel,
+    createRuntime
+  };
 } else if (typeof logseq !== "undefined" && typeof logseq.ready === "function") {
   logseq.ready(() => {
     const runtime = createRuntime({

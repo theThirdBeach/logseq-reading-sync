@@ -1474,12 +1474,24 @@ test("Grimmory translates HTTP 404/503 without leaking API paths and uses plain-
 // Wave 2 contract & adapter tests
 // ---------------------------------------------------------------------------
 
-test("Grimmory exposes shortDescription, quickSetup, getSecurityWarnings, and updated schema copy", () => {
+test("Grimmory exposes shortDescription, authType, declarative quickSetup, getSecurityWarnings, and password-free schema", () => {
   assert.equal(typeof grimmory.shortDescription, "string");
   assert.match(grimmory.shortDescription, /Booklore/i);
+  assert.equal(grimmory.authType, "login-refresh");
   assert.ok(grimmory.quickSetup);
   assert.equal(grimmory.quickSetup.urlPlaceholder, "https://books.example.com");
   assert.equal(grimmory.quickSetup.usernamePlaceholder, "Your web login (not OPDS)");
+  assert.equal(grimmory.quickSetup.defaultKeepSignedIn, true);
+  assert.match(grimmory.quickSetup.trustNote, /password is never saved/i);
+  assert.ok(Array.isArray(grimmory.quickSetup.fields));
+  assert.deepEqual(
+    grimmory.quickSetup.fields.map((f) => f.id),
+    ["url", "username", "password"]
+  );
+  const pwField = grimmory.quickSetup.fields.find((f) => f.id === "password");
+  assert.equal(pwField.type, "password");
+  assert.equal(pwField.secret, true);
+  assert.equal(pwField.required, true);
 
   assert.match(
     grimmory.getSecurityWarnings({ grimmoryEnabled: true, grimmoryUrl: "http://books.example.com" }),
@@ -1498,12 +1510,15 @@ test("Grimmory exposes shortDescription, quickSetup, getSecurityWarnings, and up
 
   const schema = grimmory.getSettingsSchema();
   const byKey = new Map(schema.map((s) => [s.key, s]));
+  assert.equal(byKey.has("grimmoryPassword"), false);
+  for (const entry of schema) {
+    assert.doesNotMatch(String(entry.key || ""), /password/i);
+  }
   assert.doesNotMatch(byKey.get("grimmoryUrl").description, /without trailing slash/i);
   assert.match(byKey.get("grimmoryUrl").description, /web address of your Grimmory library/i);
+  assert.match(byKey.get("grimmoryUrl").description, /Library Server/i);
   assert.match(byKey.get("grimmoryUsername").description, /OPDS e-reader download login/i);
-  assert.match(byKey.get("grimmoryPassword").description, /Set Up Grimmory/i);
-  assert.match(byKey.get("grimmoryPassword").description, /Update Login/i);
-  assert.doesNotMatch(byKey.get("grimmoryPassword").description, /plaintext|masked/i);
+  assert.match(byKey.get("grimmoryUsername").description, /Library Server/i);
   assert.equal(byKey.get("grimmoryIncludeBookmarks").default, false);
 });
 
@@ -1885,4 +1900,296 @@ test("Grimmory incremental cursor returns envelope when returnEnvelope is true a
   });
   assert.equal(fullEnvelope.nextCursor, "2026-03-01T08:45:00.000Z");
   assert.equal(fullEnvelope.payloads.length, 2);
+});
+
+// ---------------------------------------------------------------------------
+// Grimmory v0.3 auth contract & single-flight refresh mutex tests
+// ---------------------------------------------------------------------------
+
+test("Grimmory signIn returns session without password, normalizes URL, and enforces allowInsecureHttp", async () => {
+  grimmory.clearTokenCache();
+  let capturedUrl = "";
+  let capturedBody = null;
+  const fetchFn = async (url, opts) => {
+    capturedUrl = url;
+    capturedBody = JSON.parse(opts.body);
+    return makeResponse(200, {
+      accessToken: "acc-1",
+      refreshToken: "ref-1",
+      expires: 3600
+    });
+  };
+
+  // Insecure HTTP blocked when allowInsecureHttp is not enabled
+  const blocked = await grimmory.signIn({
+    url: "http://books.example.com/",
+    username: "reader",
+    password: "secret",
+    settings: { allowInsecureHttp: false },
+    fetchFn
+  });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error, /Insecure http:\/\/ connection blocked/i);
+
+  // Successful sign-in returns session without password
+  const res = await grimmory.signIn({
+    url: "books.example.com/",
+    username: "  reader  ",
+    password: "secret",
+    settings: {},
+    fetchFn
+  });
+  assert.equal(res.ok, true);
+  assert.equal(capturedUrl, "https://books.example.com/api/v1/auth/login");
+  assert.deepEqual(capturedBody, { username: "reader", password: "secret" });
+  assert.equal("password" in res.session, false);
+  assert.equal(res.session.baseUrl, "https://books.example.com");
+  assert.equal(res.session.username, "reader");
+  assert.equal(res.session.accessToken, "acc-1");
+  assert.equal(res.session.refreshToken, "ref-1");
+  assert.ok(res.session.expires > Date.now());
+  assert.equal(res.info.baseUrl, "https://books.example.com");
+
+  // Missing credentials return ok: false
+  const missing = await grimmory.signIn({ url: "https://books.example.com", username: "reader", password: "", fetchFn });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /required/i);
+});
+
+test("Grimmory isConfigured accepts optional session object", () => {
+  const settings = { grimmoryEnabled: true, grimmoryUrl: "https://books.example.com", grimmoryUsername: "reader" };
+  assert.equal(grimmory.isConfigured(settings), false);
+  assert.equal(grimmory.isConfigured(settings, { refreshToken: "ref-1" }), true);
+  assert.equal(grimmory.isConfigured(settings, { accessToken: "acc-1" }), true);
+  assert.equal(grimmory.isConfigured({ ...settings, grimmoryEnabled: false }, { refreshToken: "ref-1" }), false);
+  assert.equal(grimmory.isConfigured({ ...settings, grimmoryUrl: "" }, { refreshToken: "ref-1" }), false);
+  assert.equal(grimmory.isConfigured({ ...settings, grimmoryPassword: "legacy-pw" }), true);
+});
+
+test("Grimmory concurrent 401s across parallel book-notes share ONE refresh call and persist rotated token immediately", async () => {
+  grimmory.clearTokenCache();
+  let refreshCalls = 0;
+  const persistedUpdates = [];
+  const noteAuthHeaders = [];
+
+  const session = {
+    baseUrl: "https://books.example.com",
+    username: "reader",
+    accessToken: "stale-tok",
+    refreshToken: "ref-1",
+    expires: Date.now() + 3600 * 1000
+  };
+
+  const settings = {
+    grimmoryEnabled: true,
+    grimmoryUrl: "https://books.example.com",
+    grimmoryUsername: "reader",
+    grimmoryIncludeBookmarks: false,
+    grimmoryIncludeBookNotes: true
+  };
+
+  const fetchFn = async (url, opts) => {
+    const auth = (opts && opts.headers && opts.headers.Authorization) || "";
+    if (url.endsWith("/api/v1/auth/refresh")) {
+      refreshCalls++;
+      const body = JSON.parse(opts.body);
+      assert.equal(body.refreshToken, "ref-1");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return makeResponse(200, {
+        accessToken: "fresh-tok",
+        refreshToken: "ref-2",
+        expires: 3600
+      });
+    }
+    if (url.includes("/api/v1/notebook/export")) {
+      return makeResponse(200, []);
+    }
+    if (url.includes("/api/v1/books?page=0&size=100")) {
+      return makeResponse(200, [
+        { id: 1, metadata: { title: "Book 1" } },
+        { id: 2, metadata: { title: "Book 2" } },
+        { id: 3, metadata: { title: "Book 3" } },
+        { id: 4, metadata: { title: "Book 4" } }
+      ]);
+    }
+    if (url.includes("/api/v1/book-notes/book/")) {
+      noteAuthHeaders.push({ url, auth });
+      if (auth === "Bearer stale-tok") {
+        // Delay slightly so all 4 parallel requests are in flight with stale-tok together
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return makeResponse(401, { error: "Token expired" });
+      }
+      assert.equal(auth, "Bearer fresh-tok");
+      const id = url.split("/book-notes/book/")[1];
+      return makeResponse(200, [{ id: Number(id), title: "Note", content: `Body ${id}` }]);
+    }
+    return makeResponse(404, {});
+  };
+
+  const payloads = await grimmory.fetch({
+    settings,
+    session,
+    onSessionUpdated: (next) => {
+      persistedUpdates.push(next);
+    },
+    fetchFn
+  });
+
+  assert.equal(refreshCalls, 1, "Expected single-flight mutex to issue only ONE /api/v1/auth/refresh call");
+  assert.equal(persistedUpdates.length, 1);
+  assert.equal(persistedUpdates[0].accessToken, "fresh-tok");
+  assert.equal(persistedUpdates[0].refreshToken, "ref-2");
+  assert.equal("password" in persistedUpdates[0], false);
+  assert.equal(payloads.length, 4);
+  assert.equal(noteAuthHeaders.filter((c) => c.auth === "Bearer stale-tok").length, 4);
+  assert.equal(noteAuthHeaders.filter((c) => c.auth === "Bearer fresh-tok").length, 4);
+});
+
+test("Grimmory throws SESSION_EXPIRED when refresh returns 401/403 and no legacy password is present", async () => {
+  grimmory.clearTokenCache();
+  const fetchFn = async (url) => {
+    if (url.endsWith("/api/v1/auth/refresh")) {
+      return makeResponse(401, { error: "Refresh token revoked" });
+    }
+    return makeResponse(404, {});
+  };
+
+  await assert.rejects(
+    grimmory.fetch({
+      settings: {
+        grimmoryEnabled: true,
+        grimmoryUrl: "https://books.example.com",
+        grimmoryUsername: "reader"
+      },
+      session: {
+        baseUrl: "https://books.example.com",
+        username: "reader",
+        accessToken: "expired-tok",
+        refreshToken: "revoked-ref",
+        expires: Date.now() - 1000
+      },
+      fetchFn
+    }),
+    (err) => {
+      assert.equal(err.code, "SESSION_EXPIRED");
+      assert.match(err.message, /session expired/i);
+      return true;
+    }
+  );
+});
+
+test("Grimmory testConnection does not destroy persisted refreshToken and persists rotated tokens", async () => {
+  grimmory.clearTokenCache();
+  let refreshCalls = 0;
+  let storedSession = {
+    baseUrl: "https://books.example.com",
+    username: "reader",
+    accessToken: "expired-tok",
+    refreshToken: "ref-keep",
+    expires: Date.now() - 5000
+  };
+  const settings = {
+    grimmoryEnabled: true,
+    grimmoryUrl: "https://books.example.com",
+    grimmoryUsername: "reader"
+  };
+
+  const fetchFn = async (url, opts) => {
+    if (url.endsWith("/api/v1/auth/refresh")) {
+      refreshCalls++;
+      const body = JSON.parse(opts.body);
+      assert.equal(body.refreshToken, "ref-keep");
+      return makeResponse(200, {
+        accessToken: "fresh-test-tok",
+        refreshToken: "ref-keep-2",
+        expires: 3600
+      });
+    }
+    assert.equal(opts.headers.Authorization, "Bearer fresh-test-tok");
+    if (url.includes("/api/v1/notebook?page=0&size=1")) {
+      return makeResponse(200, { content: [{ id: 1 }], totalElements: 10 });
+    }
+    if (url.endsWith("/api/v1/notebook/books")) {
+      return makeResponse(200, [{ id: 1 }, { id: 2 }]);
+    }
+    return makeResponse(404, {});
+  };
+
+  const info = await grimmory.testConnection({
+    settings,
+    session: storedSession,
+    onSessionUpdated: (next) => {
+      storedSession = next;
+    },
+    fetchFn
+  });
+
+  assert.deepEqual(info, { ok: true, bookCount: 2, entryCount: 10, insecureHttp: false });
+  assert.equal(refreshCalls, 1);
+  assert.equal(storedSession.accessToken, "fresh-test-tok");
+  assert.equal(storedSession.refreshToken, "ref-keep-2");
+
+  // Second testConnection reuses refreshed session without wiping or re-refreshing
+  const info2 = await grimmory.testConnection({
+    settings,
+    session: storedSession,
+    onSessionUpdated: (next) => {
+      storedSession = next;
+    },
+    fetchFn
+  });
+  assert.deepEqual(info2, { ok: true, bookCount: 2, entryCount: 10, insecureHttp: false });
+  assert.equal(refreshCalls, 1);
+  assert.equal(storedSession.refreshToken, "ref-keep-2");
+});
+
+test("Grimmory mid-sync 401 on /api/v1/book-notes/book/:id with failed refresh throws SESSION_EXPIRED", async () => {
+  grimmory.clearTokenCache();
+  let refreshCalled = false;
+  const fetchFn = async (url) => {
+    if (url.endsWith("/api/v1/auth/refresh")) {
+      refreshCalled = true;
+      return makeResponse(401, { error: "Refresh token revoked" });
+    }
+    if (url.includes("/api/v1/notebook/export")) {
+      return makeResponse(200, [
+        { id: 1, type: "HIGHLIGHT", bookId: 42, bookTitle: "Test Book", text: "Quote" }
+      ]);
+    }
+    if (url.includes("/api/v1/books/batch")) {
+      return makeResponse(200, [{ id: 42, metadata: { title: "Test Book" } }]);
+    }
+    if (url.includes("/api/v1/books?page=0&size=100")) {
+      return makeResponse(200, [{ id: 42, metadata: { title: "Test Book" } }]);
+    }
+    if (url.includes("/api/v1/book-notes/book/42")) {
+      return makeResponse(401, { error: "Access token expired mid-sync" });
+    }
+    return makeResponse(404, {});
+  };
+
+  await assert.rejects(
+    grimmory.fetch({
+      settings: {
+        grimmoryEnabled: true,
+        grimmoryUrl: "https://books.example.com",
+        grimmoryUsername: "reader",
+        grimmoryIncludeBookNotes: true
+      },
+      session: {
+        baseUrl: "https://books.example.com",
+        username: "reader",
+        accessToken: "mid-sync-stale-tok",
+        refreshToken: "mid-sync-revoked-ref",
+        expires: Date.now() + 3600 * 1000
+      },
+      fetchFn
+    }),
+    (err) => {
+      assert.equal(err.code, "SESSION_EXPIRED");
+      assert.equal(err.isAuthError, true);
+      return true;
+    }
+  );
+  assert.equal(refreshCalled, true);
 });

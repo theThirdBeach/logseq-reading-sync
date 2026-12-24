@@ -32,11 +32,147 @@
     ":db/id :db/ident :block/title :logseq.property/type :db/cardinality :db/valueType :logseq.property/hide?";
   const ABORT_ERROR_CODE = "READING_SYNC_ABORTED";
   const TEMPLATE_POLL_DELAYS_MS = [30, 60, 120];
+  const MAX_SAMPLE_NOTES = 3;
+  const MAX_SAMPLE_TEXT_LEN = 240;
+
+  const BLOCKED_TOP_LEVEL_METHODS = new Set([
+    "updateSettings",
+    "useSettingsSchema"
+  ]);
+  const ALLOWED_TOP_LEVEL_PROPS = new Set([
+    "baseInfo",
+    "settings",
+    "Editor",
+    "App",
+    "DB"
+  ]);
+  const ALLOWED_EDITOR_METHODS = new Set([
+    "getPage",
+    "getAllPages",
+    "getPageBlocksTree",
+    "getPageProperties",
+    "getBlock",
+    "getBlockProperties",
+    "getAllTags",
+    "getAllProperties",
+    "getProperty",
+    "getCurrentPage",
+    "getCurrentBlock",
+    "getSelectedBlocks",
+    "isPageBlock",
+    "checkCurrentIsDbGraph"
+  ]);
+  const ALLOWED_APP_METHODS = new Set([
+    "getCurrentGraph",
+    "getUserConfigs",
+    "getCurrentThemeMode",
+    "checkCurrentIsDbGraph",
+    "getInfo"
+  ]);
+  const ALLOWED_DB_METHODS = new Set([
+    "datascriptQuery",
+    "q",
+    "customQuery"
+  ]);
+
+  function wrapReadOnlyNamespace(ns, allowedSet, prefix) {
+    if (!ns || (typeof ns !== "object" && typeof ns !== "function")) {
+      return ns;
+    }
+    return new Proxy(ns, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string") {
+          if (prop === "then" && !allowedSet.has(prop)) {
+            return undefined;
+          }
+          if (!allowedSet.has(prop)) {
+            const fullName = prefix ? `${prefix}.${prop}` : prop;
+            return function () {
+              throw new Error(`Blocked write attempt during preview: ${fullName}`);
+            };
+          }
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    });
+  }
+
+  function createReadOnlyLogseqProxy(logseqApi) {
+    if (!logseqApi || (typeof logseqApi !== "object" && typeof logseqApi !== "function")) {
+      return logseqApi;
+    }
+    const namespaceConfigs = {
+      Editor: ALLOWED_EDITOR_METHODS,
+      App: ALLOWED_APP_METHODS,
+      DB: ALLOWED_DB_METHODS
+    };
+    const namespaceProxies = new Map();
+    return new Proxy(logseqApi, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string") {
+          if (prop === "then") {
+            return undefined;
+          }
+          if (BLOCKED_TOP_LEVEL_METHODS.has(prop)) {
+            return function () {
+              throw new Error(`Blocked write attempt during preview: ${prop}`);
+            };
+          }
+          if (Object.prototype.hasOwnProperty.call(namespaceConfigs, prop)) {
+            const sub = Reflect.get(target, prop, target);
+            if (!sub || (typeof sub !== "object" && typeof sub !== "function")) {
+              return sub;
+            }
+            const cached = namespaceProxies.get(prop);
+            if (!cached || cached.raw !== sub) {
+              namespaceProxies.set(prop, {
+                raw: sub,
+                proxy: wrapReadOnlyNamespace(sub, namespaceConfigs[prop], prop)
+              });
+            }
+            return namespaceProxies.get(prop).proxy;
+          }
+          if (!ALLOWED_TOP_LEVEL_PROPS.has(prop)) {
+            return function () {
+              throw new Error(`Blocked write attempt during preview: ${String(prop)}`);
+            };
+          }
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    });
+  }
+
+  function truncateSampleText(raw, maxLen = MAX_SAMPLE_TEXT_LEN) {
+    const str = String(raw == null ? "" : raw);
+    if (str.length <= maxLen) return str;
+    return `${str.slice(0, maxLen - 1).trimEnd()}…`;
+  }
+
+  function pushSampleNote(stats, sample) {
+    if (!stats || !Array.isArray(stats.sampleNotes)) return;
+    if (stats.sampleNotes.length >= MAX_SAMPLE_NOTES) return;
+    stats.sampleNotes.push({
+      bookTitle: String(sample.bookTitle || "Untitled"),
+      pageName: String(sample.pageName || sample.bookTitle || "Untitled"),
+      parentText: truncateSampleText(sample.parentText || ""),
+      childText: sample.childText ? truncateSampleText(sample.childText) : null,
+      isNewBook: Boolean(sample.isNewBook),
+      isUpdate: Boolean(sample.isUpdate)
+    });
+  }
   const SOURCE_DISPLAY_NAMES = Object.assign(Object.create(null), {
     grimmory: "Grimmory",
     libby: "Libby",
     kindle: "Kindle",
-    kobo: "Kobo"
+    kobo: "Kobo",
+    readwise: "Readwise",
+    kavita: "Kavita",
+    wallabag: "Wallabag",
+    karakeep: "Karakeep",
+    webdav: "WebDAV"
   });
 
   function sanitizeWikiLinkText(raw) {
@@ -2850,21 +2986,7 @@
     }
   }
 
-  async function reconcileEntry(
-    logseqApi,
-    page,
-    parentContainer,
-    entry,
-    schema,
-    settings,
-    indexBySyncId,
-    stats,
-    bookStats,
-    opts
-  ) {
-    const dryRun = Boolean(opts && opts.dryRun);
-    const shouldAbort = typeof (opts && opts.shouldAbort) === "function" ? opts.shouldAbort : () => false;
-    const bookTitle = (opts && opts.bookTitle) || (page && (page.title || page.name)) || "this book";
+  function formatEntryForSync(entry, schema, settings, opts) {
     const requestedQuoteStyle =
       opts && (opts.quoteStyle === "quote-tag" || opts.quoteStyle === "blockquote")
         ? opts.quoteStyle
@@ -2886,9 +3008,7 @@
       entryColorKey && Object.prototype.hasOwnProperty.call(colorTagMap, entryColorKey)
         ? colorTagMap[entryColorKey] || ""
         : "";
-    const sourceTitle = sanitizeWikiLinkText(
-      (opts && opts.sourceTitle) || (page && (page.title || page.name)) || bookTitle
-    );
+    const sourceTitle = sanitizeWikiLinkText((opts && opts.sourceTitle) || "this book");
     const hasLocationProp = schema.isDbGraph
       ? Boolean(schema.locationProp && schema.locationProp.entity)
       : true;
@@ -2939,6 +3059,51 @@
         );
       }
     }
+
+    return {
+      quoteStyle,
+      matchedColorTag,
+      parentText,
+      childText,
+      parentIsQuote,
+      childIsQuote,
+      entryLocator
+    };
+  }
+
+  async function reconcileEntry(
+    logseqApi,
+    page,
+    parentContainer,
+    entry,
+    schema,
+    settings,
+    indexBySyncId,
+    stats,
+    bookStats,
+    opts
+  ) {
+    const dryRun = Boolean(opts && opts.dryRun);
+    const shouldAbort = typeof (opts && opts.shouldAbort) === "function" ? opts.shouldAbort : () => false;
+    const bookTitle = (opts && opts.bookTitle) || (page && (page.title || page.name)) || "this book";
+    const sourceTitle = sanitizeWikiLinkText(
+      (opts && opts.sourceTitle) || (page && (page.title || page.name)) || bookTitle
+    );
+    const samplePageName =
+      (page && (page.title || page.name)) ||
+      (opts && opts.pageName) ||
+      bookTitle ||
+      "Untitled";
+
+    const {
+      quoteStyle,
+      matchedColorTag,
+      parentText,
+      childText,
+      parentIsQuote,
+      childIsQuote,
+      entryLocator
+    } = formatEntryForSync(entry, schema, settings, { ...(opts || {}), sourceTitle });
 
     const mdProcessedName = !schema.isDbGraph && schema.processedProp ? schema.processedProp.name : "";
     const parentTextForHash = mdProcessedName
@@ -3041,6 +3206,14 @@
       }
       if (dryRun) {
         recordAddedEntry();
+        pushSampleNote(stats, {
+          bookTitle: String(bookTitle || "Untitled"),
+          pageName: samplePageName,
+          parentText,
+          childText,
+          isNewBook: false,
+          isUpdate: false
+        });
         return;
       }
 
@@ -3269,6 +3442,14 @@
       stats.updated++;
       bookStats.updated++;
       recordSyncedEntryId();
+      pushSampleNote(stats, {
+        bookTitle: String(bookTitle || "Untitled"),
+        pageName: samplePageName,
+        parentText,
+        childText,
+        isNewBook: false,
+        isUpdate: true
+      });
       return;
     }
 
@@ -3503,8 +3684,9 @@
     return out;
   }
 
-  async function syncPayloads(logseqApi, payloads, settings = {}, opts = {}) {
+  async function syncPayloads(rawLogseqApi, payloads, settings = {}, opts = {}) {
     const dryRun = Boolean(opts && opts.dryRun);
+    const logseqApi = dryRun ? createReadOnlyLogseqProxy(rawLogseqApi) : rawLogseqApi;
     const shouldAbort = typeof (opts && opts.shouldAbort) === "function" ? opts.shouldAbort : () => false;
     const onProgress = typeof (opts && opts.onProgress) === "function" ? opts.onProgress : null;
     const emitProgress = (phase, completed, total, currentBook) => {
@@ -3538,6 +3720,7 @@
       syncedEntryIds: [],
       aborted: false,
       syncedBooks: [],
+      sampleNotes: [],
       schemaReport: {
         isDbGraph: false,
         bookTag: String(settings.bookTag || "Book").trim(),
@@ -3732,6 +3915,38 @@
             stats.added++;
             bookStats.added++;
             if (entry.syncId) syncedEntryIdSet.add(entry.syncId);
+            if (stats.sampleNotes.length < MAX_SAMPLE_NOTES) {
+              const chapterInfo = groupByChapter
+                ? splitChapterAndSubLocator(entry)
+                : { chapter: "", subLocator: "" };
+              let suppressLocator = false;
+              let displayLocator = undefined;
+              if (groupByChapter && chapterInfo.chapter) {
+                if (chapterInfo.subLocator) {
+                  displayLocator = chapterInfo.subLocator;
+                  suppressLocator = false;
+                } else {
+                  displayLocator = "";
+                  suppressLocator = true;
+                }
+              }
+              const samplePageName = String(targetTitle || payload.book.title || "Untitled");
+              const sampleFormatted = formatEntryForSync(entry, schema, settings, {
+                suppressLocator,
+                displayLocator,
+                colorTagMap,
+                quoteStyle: effectiveQuoteStyle,
+                sourceTitle: samplePageName
+              });
+              pushSampleNote(stats, {
+                bookTitle: String(payload.book.title || "Untitled"),
+                pageName: samplePageName,
+                parentText: sampleFormatted.parentText,
+                childText: sampleFormatted.childText,
+                isNewBook: true,
+                isUpdate: false
+              });
+            }
           }
           stats.syncedBooks.push({
             externalBookId: payload.book.externalBookId || "",
@@ -3927,6 +4142,7 @@
                     tombstoneSyncIds,
                     syncedEntryIdSet,
                     bookTitle: payload.book.title || page.title || "Book",
+                    pageName: page.title || page.name || targetTitle || payload.book.title || "Untitled",
                     sourceTitle: page.title || payload.book.title || "Book"
                   }
                 );
@@ -4067,6 +4283,7 @@
     PROP_RENDERED_HASH,
     PROP_ROLE,
     ROLE_SYNCED_CHILD,
+    createReadOnlyLogseqProxy,
     syncPayloads,
     previewPayloads,
     resolveSchema,

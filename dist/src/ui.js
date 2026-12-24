@@ -9,9 +9,11 @@
 
   const UI_KEY = "logseq-reading-sync-panel";
   const DEFAULT_UNCONFIGURED_STATUS =
-    "Import a reading-notes file below, or connect a library server above.";
-  const GET_STARTED_COPY =
-    "Import reading notes from a file below (no server needed), or connect a remote library server. We never overwrite notes you've edited in Logseq.";
+    "Choose a highlight file or folder, or connect a library server.";
+  const SESSION_ONLY_TRUST_NOTE =
+    "Session-only: nothing is saved to disk. You'll sign in again after restarting Logseq.";
+  const DEFAULT_PERSIST_TRUST_NOTE =
+    "Your credentials are never written to Logseq Settings. Only a revocable sign-in token is stored locally on this computer (outside your synced Logseq graph).";
 
   function escapeHtml(str) {
     return String(str == null ? "" : str)
@@ -20,6 +22,13 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function joinNaturalList(items) {
+    if (!Array.isArray(items) || items.length === 0) return "";
+    if (items.length === 1) return items[0];
+    if (items.length === 2) return `${items[0]} and ${items[1]}`;
+    return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
   }
 
   function formatBookCountSummary(book) {
@@ -58,6 +67,9 @@
   function computePreviewTotals(preview) {
     const books = preview && Array.isArray(preview.syncedBooks) ? preview.syncedBooks : [];
     let selectedCount = 0;
+    let selectedActionableBooks = 0;
+    let selectableCount = 0;
+    let newPageCount = 0;
     let totalAdded = 0;
     let totalUpdated = 0;
     let totalUnchanged = 0;
@@ -65,29 +77,42 @@
     let totalSkippedDeleted = 0;
     let anyBookHasChanges = false;
     let hasSelectableBooks = false;
+
     for (const book of books) {
       if (book && book.externalBookId) {
         hasSelectableBooks = true;
+        selectableCount += 1;
       }
       const added = Number(book && book.added) || 0;
       const updated = Number(book && book.updated) || 0;
-      if (added + updated > 0) {
+      const hasBookChanges = added + updated > 0;
+      if (hasBookChanges) {
         anyBookHasChanges = true;
       }
       if (!isPreviewBookSelected(book)) {
         continue;
       }
       selectedCount += 1;
+      if (hasBookChanges) {
+        selectedActionableBooks += 1;
+        if (book && book.pageExists === false) {
+          newPageCount += 1;
+        }
+      }
       totalAdded += added;
       totalUpdated += updated;
       totalUnchanged += Number(book && book.unchanged) || 0;
       totalSkipped += Number(book && book.skippedLocalEdit) || 0;
       totalSkippedDeleted += Number(book && book.skippedDeleted) || 0;
     }
+
     return {
       books,
       selectedCount,
+      selectedActionableBooks,
+      selectableCount,
       hasSelectableBooks,
+      newPageCount,
       totalAdded,
       totalUpdated,
       totalUnchanged,
@@ -100,18 +125,65 @@
     };
   }
 
-  function formatPreviewTotalsLine(totals) {
-    const count = totals.books.length;
-    const bookLabel =
-      totals.hasSelectableBooks && totals.selectedCount < count
-        ? `${totals.selectedCount} of ${count} books selected`
-        : `${count} ${count === 1 ? "book" : "books"}`;
-    const parts = [bookLabel, `${totals.totalAdded} new`];
-    if (totals.totalUpdated > 0) parts.push(`${totals.totalUpdated} updated`);
-    parts.push(`${totals.totalUnchanged} already synced`);
-    if (totals.totalSkipped > 0) parts.push(`${totals.totalSkipped} local edits kept`);
-    if (totals.totalSkippedDeleted > 0) parts.push(`${totals.totalSkippedDeleted} deleted notes skipped`);
-    return parts.join(" · ");
+  function formatPreviewImpactSummary(previewOrTotals) {
+    const isTotalsObject =
+      previewOrTotals &&
+      typeof previewOrTotals === "object" &&
+      Array.isArray(previewOrTotals.books) &&
+      typeof previewOrTotals.totalAdded === "number";
+    const totals = isTotalsObject ? previewOrTotals : computePreviewTotals(previewOrTotals);
+    const emptyHint =
+      !isTotalsObject && previewOrTotals && previewOrTotals.emptyHint
+        ? String(previewOrTotals.emptyHint)
+        : "Nothing new will be added.";
+
+    if (totals.books.length === 0) {
+      return emptyHint;
+    }
+
+    const totalNotes = totals.totalAdded + totals.totalUpdated;
+    const parenthetical = [];
+    if (totals.totalSkipped > 0) {
+      parenthetical.push(
+        `${totals.totalSkipped} local edit${totals.totalSkipped === 1 ? " stays" : "s stay"} untouched`
+      );
+    }
+    if (totals.totalSkippedDeleted > 0) {
+      parenthetical.push(
+        `${totals.totalSkippedDeleted} deleted note${totals.totalSkippedDeleted === 1 ? "" : "s"} skipped`
+      );
+    }
+    const suffix = parenthetical.length > 0 ? ` (${parenthetical.join(", ")})` : "";
+
+    if (totalNotes === 0) {
+      if (totals.anyBookHasChanges) {
+        return "Select at least one book with changes to preview what will be written.";
+      }
+      if (totals.totalSkipped > 0 || totals.totalSkippedDeleted > 0) {
+        return `No new notes will be added${suffix}.`;
+      }
+      return emptyHint;
+    }
+
+    const clauses = [];
+    if (totals.newPageCount > 0) {
+      clauses.push(
+        `create ${totals.newPageCount} new book page${totals.newPageCount === 1 ? "" : "s"}`
+      );
+    }
+    if (totals.totalAdded > 0) {
+      clauses.push(`add ${totals.totalAdded} note${totals.totalAdded === 1 ? "" : "s"}`);
+    }
+    if (totals.totalUpdated > 0) {
+      clauses.push(`update ${totals.totalUpdated} note${totals.totalUpdated === 1 ? "" : "s"}`);
+    }
+
+    const selectionNote =
+      totals.hasSelectableBooks && totals.selectedCount < totals.books.length
+        ? ` · ${totals.selectedCount} of ${totals.books.length} books selected`
+        : "";
+
+    return `Will ${joinNaturalList(clauses)}${suffix}.${selectionNote}`;
   }
 
   function getSelectedFileAdapter(fileAdapters, selectedFileSource) {
@@ -134,13 +206,7 @@
       names.push(label);
     }
     if (names.length === 0) return "";
-    const listText =
-      names.length === 1
-        ? names[0]
-        : names.length === 2
-        ? `${names[0]} and ${names[1]}`
-        : `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`;
-    return `Auto-detects files from ${listText}. Pick one or more files to preview.`;
+    return `Auto-detects files from ${joinNaturalList(names)}. Pick files or a folder to preview.`;
   }
 
   function computeFileAccept(fileAdapters, selectedAdapter) {
@@ -228,87 +294,381 @@
     return remoteAdapters.find((a) => a && a.quickSetup) || remoteAdapters[0] || null;
   }
 
-  function renderSetupCallout(remoteAdapters, busy, showQuickSetup) {
-    const preferred = getPreferredRemoteAdapter(remoteAdapters);
-    const setupBtn = preferred
-      ? `<button type="button" class="lrs-btn lrs-btn-primary" id="lrs-open-setup-btn" aria-expanded="${
-          showQuickSetup ? "true" : "false"
-        }" aria-controls="lrs-setup-drawer" ${busy ? "disabled" : ""}>
-          ${escapeHtml(`Set Up ${preferred.name || "Library Server"}`)}
-        </button>`
-      : "";
+  function resolveActiveTab(state, configuredRemotes) {
+    if (state && (state.activeTab === "files" || state.activeTab === "server")) {
+      return state.activeTab;
+    }
+    return configuredRemotes.length > 0 ? "server" : "files";
+  }
+
+  function renderTabs(activeTab, configuredRemotes, busy) {
+    const isFiles = activeTab === "files";
+    const isServer = activeTab === "server";
+    const serverDot =
+      configuredRemotes.length > 0
+        ? `<span class="lrs-tab-dot" aria-hidden="true"></span>`
+        : "";
+    const disabledAttr = busy ? "disabled" : "";
 
     return `
-      <div class="lrs-setup" id="lrs-setup-callout">
-        <h3 class="lrs-setup-title">Get Started</h3>
-        <p class="lrs-setup-text">${escapeHtml(GET_STARTED_COPY)}</p>
-        ${setupBtn}
+      <div class="lrs-tabs" role="tablist" aria-label="Reading sync mode">
+        <button
+          type="button"
+          class="lrs-tab${isFiles ? " lrs-tab-active" : ""}"
+          id="lrs-tab-files"
+          data-tab="files"
+          role="tab"
+          aria-selected="${isFiles ? "true" : "false"}"
+          aria-controls="lrs-tabpanel-files"
+          tabindex="${isFiles ? "0" : "-1"}"
+          ${disabledAttr}
+        >
+          <span class="lrs-tab-label">Import Files</span>
+          <span class="lrs-tab-sub">Offline · No login</span>
+        </button>
+        <button
+          type="button"
+          class="lrs-tab${isServer ? " lrs-tab-active" : ""}"
+          id="lrs-tab-server"
+          data-tab="server"
+          role="tab"
+          aria-selected="${isServer ? "true" : "false"}"
+          aria-controls="lrs-tabpanel-server"
+          tabindex="${isServer ? "0" : "-1"}"
+          ${disabledAttr}
+        >
+          <span class="lrs-tab-label">Library Server${serverDot}</span>
+          <span class="lrs-tab-sub">Auto-sync · Sign-in</span>
+        </button>
       </div>
     `;
+  }
+
+  function renderFilesTabPanel(state, fileAdapters, activeTab, busy) {
+    const isHidden = activeTab !== "files";
+    const selectedFileSource =
+      state && typeof state.selectedFileSource === "string" ? state.selectedFileSource : "auto";
+    const selectedAdapter = getSelectedFileAdapter(fileAdapters, selectedFileSource);
+    const activeValue = selectedAdapter ? selectedAdapter.id : "auto";
+    const dropzoneActive = Boolean(state && state.dropzoneActive);
+
+    const optionsHtml = [
+      `<option value="auto"${activeValue === "auto" ? " selected" : ""}>Auto-detect (all supported readers)</option>`,
+      ...fileAdapters.map(
+        (adapter) =>
+          `<option value="${escapeHtml(adapter.id)}"${
+            activeValue === adapter.id ? " selected" : ""
+          }>${escapeHtml(adapter.name)}</option>`
+      )
+    ].join("");
+
+    const guideText = selectedAdapter
+      ? selectedAdapter.exportGuide || selectedAdapter.shortDescription || ""
+      : formatAutoImportGuide(fileAdapters);
+
+    const controlsHtml =
+      fileAdapters.length > 0
+        ? `
+          <div class="lrs-field">
+            <label class="lrs-field-label" for="lrs-file-source-select">Choose your e-reader or app</label>
+            <select class="lrs-input lrs-select" id="lrs-file-source-select" ${busy ? "disabled" : ""}>
+              ${optionsHtml}
+            </select>
+          </div>
+          <div class="lrs-file-actions">
+            <button type="button" class="lrs-btn lrs-btn-primary" id="lrs-import-file-btn" ${busy ? "disabled" : ""}>Choose File(s) to Preview…</button>
+            <button type="button" class="lrs-btn" id="lrs-import-folder-btn" ${busy ? "disabled" : ""}>Choose Folder…</button>
+          </div>
+          <div class="lrs-dropzone${dropzoneActive ? " lrs-dropzone-active" : ""}" id="lrs-dropzone">
+            Or drop highlight files or a folder here
+          </div>
+          <div class="lrs-helper" id="lrs-import-guide">${escapeHtml(guideText)}</div>
+        `
+        : `<div class="lrs-helper">No file importers are currently enabled.</div>`;
+
+    return `
+      <div
+        class="lrs-tabpanel"
+        id="lrs-tabpanel-files"
+        role="tabpanel"
+        aria-labelledby="lrs-tab-files"
+        ${isHidden ? "hidden" : ""}
+      >
+        <p class="lrs-tab-intro">Import highlights from files or folders on this computer. No server or login needed.</p>
+        ${controlsHtml}
+      </div>
+    `;
+  }
+
+  function renderServerCard(adapter, busy) {
+    const id = escapeHtml(adapter.id);
+    const name = adapter.name || adapter.id || "Server";
+    const isExpired = adapter.sessionExpired === true;
+    const dotClass = isExpired ? "lrs-status-dot lrs-status-dot-warn" : "lrs-status-dot lrs-status-dot-ok";
+    const authPillClass = isExpired
+      ? "lrs-server-auth-pill lrs-server-auth-pill-warn"
+      : "lrs-server-auth-pill";
+
+    const metaParts = [];
+    if (adapter.connectionLabel) {
+      metaParts.push(`<span class="lrs-server-card-meta">${escapeHtml(adapter.connectionLabel)}</span>`);
+    }
+    if (adapter.authStatusLabel) {
+      metaParts.push(`<span class="${authPillClass}">${escapeHtml(adapter.authStatusLabel)}</span>`);
+    }
+
+    const expiredBanner = isExpired
+      ? `
+        <div class="lrs-server-expired" role="alert">
+          <span>Session expired — sign in again to continue syncing.</span>
+          <button
+            type="button"
+            class="lrs-btn lrs-btn-warn"
+            data-setup-adapter-id="${id}"
+            ${busy ? "disabled" : ""}
+          >Sign In Again</button>
+        </div>
+      `
+      : "";
+
+    const fullResyncBtn =
+      adapter.hasCursor === true
+        ? `
+          <button
+            type="button"
+            class="lrs-btn lrs-btn-subtle lrs-server-resync-btn"
+            data-full-resync-id="${id}"
+            title="Re-checks every book from the start — already synced notes won't duplicate."
+            ${busy ? "disabled" : ""}
+          >Full Resync</button>
+        `
+        : "";
+
+    return `
+      <div class="lrs-server-card" data-server-card-id="${id}">
+        <div class="lrs-server-card-header">
+          <div class="lrs-server-card-title-row">
+            <span class="${dotClass}" aria-hidden="true"></span>
+            <span class="lrs-server-card-name">${escapeHtml(name)}</span>
+          </div>
+          ${metaParts.length > 0 ? `<div class="lrs-server-card-sub">${metaParts.join("")}</div>` : ""}
+        </div>
+        ${expiredBanner}
+        <button
+          type="button"
+          class="lrs-btn lrs-btn-primary"
+          data-remote-sync-id="${id}"
+          ${busy ? "disabled" : ""}
+        >${busy ? "Working…" : escapeHtml(`Sync ${name} Now`)}</button>
+        <div class="lrs-server-card-actions">
+          <button type="button" class="lrs-btn" data-remote-preview-id="${id}" ${busy ? "disabled" : ""}>Preview Changes</button>
+          <button type="button" class="lrs-btn" data-remote-test-id="${id}" ${busy ? "disabled" : ""}>Test</button>
+          <button type="button" class="lrs-btn lrs-btn-subtle" data-setup-adapter-id="${id}" ${busy ? "disabled" : ""}>Update Login</button>
+          <button type="button" class="lrs-btn lrs-btn-subtle" data-signout-adapter-id="${id}" ${busy ? "disabled" : ""}>Sign Out</button>
+        </div>
+        ${fullResyncBtn}
+      </div>
+    `;
+  }
+
+  function renderConnectServerCard(state, remoteAdapters, configuredRemotes, unconnectedRemotes, busy, showQuickSetup) {
+    if (unconnectedRemotes.length === 0) return "";
+    const preferredId = state && typeof state.selectedServerId === "string" ? state.selectedServerId : "";
+    const selectedServer =
+      unconnectedRemotes.find((a) => a && a.id === preferredId) ||
+      unconnectedRemotes[0] ||
+      remoteAdapters[0];
+    if (!selectedServer) return "";
+
+    const heading = configuredRemotes.length > 0 ? "Add another server" : "Connect a Library Server";
+    const optionsHtml = unconnectedRemotes
+      .map(
+        (adapter) =>
+          `<option value="${escapeHtml(adapter.id)}"${
+            adapter.id === selectedServer.id ? " selected" : ""
+          }>${escapeHtml(adapter.name || adapter.id)}</option>`
+      )
+      .join("");
+    const description = selectedServer.shortDescription || "";
+    const btnClass = configuredRemotes.length > 0 ? "lrs-btn" : "lrs-btn lrs-btn-primary";
+    const btnLabel = `Connect ${selectedServer.name || "Server"}`;
+
+    return `
+      <div class="lrs-connect-card" id="lrs-connect-card">
+        <div class="lrs-connect-card-title">${escapeHtml(heading)}</div>
+        <div class="lrs-field">
+          <label class="lrs-field-label" for="lrs-server-picker">Choose a library server</label>
+          <select class="lrs-input lrs-select" id="lrs-server-picker" ${busy ? "disabled" : ""}>
+            ${optionsHtml}
+          </select>
+        </div>
+        <div class="lrs-helper" id="lrs-server-picker-desc">${escapeHtml(description)}</div>
+        <button
+          type="button"
+          class="${btnClass}"
+          id="lrs-open-setup-btn"
+          data-setup-adapter-id="${escapeHtml(selectedServer.id)}"
+          aria-expanded="${showQuickSetup ? "true" : "false"}"
+          aria-controls="lrs-setup-drawer"
+          ${busy ? "disabled" : ""}
+        >${escapeHtml(btnLabel)}</button>
+      </div>
+    `;
+  }
+
+  function renderServerTabPanel(state, remoteAdapters, configuredRemotes, activeTab, busy, showQuickSetup) {
+    const isHidden = activeTab !== "server";
+    const unconnectedRemotes = remoteAdapters.filter((a) => a && !a.configured);
+    const autoSyncNotice = state && state.autoSyncNotice ? String(state.autoSyncNotice) : "";
+
+    const noticeHtml = autoSyncNotice
+      ? `<div class="lrs-autosync-pill">${escapeHtml(autoSyncNotice)}</div>`
+      : "";
+    const cardsHtml = configuredRemotes.map((adapter) => renderServerCard(adapter, busy)).join("");
+    const connectHtml = renderConnectServerCard(
+      state,
+      remoteAdapters,
+      configuredRemotes,
+      unconnectedRemotes,
+      busy,
+      showQuickSetup
+    );
+    const emptyHtml =
+      remoteAdapters.length === 0
+        ? `<div class="lrs-helper">No library servers are available.</div>`
+        : "";
+
+    return `
+      <div
+        class="lrs-tabpanel"
+        id="lrs-tabpanel-server"
+        role="tabpanel"
+        aria-labelledby="lrs-tab-server"
+        ${isHidden ? "hidden" : ""}
+      >
+        ${noticeHtml}
+        ${cardsHtml}
+        ${connectHtml}
+        ${emptyHtml}
+      </div>
+    `;
+  }
+
+  function getQuickSetupFields(state, qs, hasSavedSecret) {
+    if (Array.isArray(qs.fields) && qs.fields.length > 0) {
+      return qs.fields;
+    }
+    return [
+      {
+        id: "url",
+        label: "Server URL",
+        type: "text",
+        inputMode: "url",
+        placeholder: qs.urlPlaceholder || "https://books.example.com",
+        autocomplete: "url"
+      },
+      {
+        id: "username",
+        label: "Username",
+        type: "text",
+        placeholder: qs.usernamePlaceholder || (state && state.quickSetupUsernamePlaceholder) || "Your web login",
+        autocomplete: "username"
+      },
+      {
+        id: "password",
+        label: "Password",
+        type: "password",
+        secret: true,
+        placeholder: hasSavedSecret
+          ? "Leave blank to keep saved password"
+          : qs.passwordPlaceholder || "Enter password",
+        autocomplete: "current-password"
+      }
+    ];
   }
 
   function renderQuickSetupDrawer(state, remoteAdapters) {
     if (!state || !state.showQuickSetup) return "";
     const busy = Boolean(state.busy);
     const values = state.quickSetupValues || {};
-    const urlVal = values.url || "";
-    const usernameVal = values.username || "";
     const hasSavedPassword = Boolean(state.hasSavedPassword);
+    const hasSavedSession = Boolean(state.hasSavedSession);
+    const hasSavedSecret = hasSavedPassword || hasSavedSession;
     const drawerError = state.quickSetupError || "";
     const preferred = getPreferredRemoteAdapter(remoteAdapters || []);
     const targetName = state.quickSetupTargetName || (preferred && preferred.name) || "Library Server";
     const qs = state && state.quickSetup && typeof state.quickSetup === "object" ? state.quickSetup : {};
     const drawerTitle = qs.title || `${targetName} Sign-In`;
-    const urlPlaceholder = qs.urlPlaceholder || "https://books.example.com";
-    const usernamePlaceholder =
-      qs.usernamePlaceholder || state.quickSetupUsernamePlaceholder || "Your web login";
-    const passwordPlaceholder = hasSavedPassword
-      ? "Leave blank to keep saved password"
-      : qs.passwordPlaceholder || "Enter password";
-    const drawerNote =
-      qs.note || "Saved unencrypted on this computer in Logseq's plugin settings.";
+    const fields = getQuickSetupFields(state, qs, hasSavedSecret);
+    const keepSignedIn =
+      state.quickSetupKeepSignedIn !== undefined
+        ? Boolean(state.quickSetupKeepSignedIn)
+        : state.keepSignedIn !== undefined
+        ? Boolean(state.keepSignedIn)
+        : qs.defaultKeepSignedIn !== false;
+    const trustNote = keepSignedIn
+      ? qs.trustNote || qs.note || DEFAULT_PERSIST_TRUST_NOTE
+      : SESSION_ONLY_TRUST_NOTE;
+
+    const fieldsHtml = fields
+      .map((field) => {
+        if (!field || !field.id) return "";
+        const fieldId = String(field.id);
+        const domId = `lrs-setup-field-${fieldId}`;
+        const isSecret = Boolean(field.secret || field.type === "password");
+        const inputType = isSecret ? "password" : "text";
+        const useUrlInputMode = field.inputMode === "url" || field.type === "url" || fieldId === "url";
+        const rawValue = isSecret
+          ? ""
+          : values[fieldId] != null
+          ? String(values[fieldId])
+          : "";
+        const label = field.label || fieldId;
+        const placeholder =
+          isSecret && hasSavedSecret && !field.placeholder
+            ? "Leave blank to keep saved login"
+            : field.placeholder || "";
+        const autocomplete = field.autocomplete || (isSecret ? "current-password" : "off");
+        const helpHtml = field.helpText
+          ? `<span class="lrs-field-help">${escapeHtml(field.helpText)}</span>`
+          : "";
+
+        return `
+          <label class="lrs-field" for="${escapeHtml(domId)}">
+            <span class="lrs-field-label">${escapeHtml(label)}</span>
+            <input
+              type="${inputType}"
+              ${useUrlInputMode ? 'inputmode="url"' : ""}
+              class="lrs-input"
+              id="${escapeHtml(domId)}"
+              data-setup-field="${escapeHtml(fieldId)}"
+              placeholder="${escapeHtml(placeholder)}"
+              autocomplete="${escapeHtml(autocomplete)}"
+              value="${escapeHtml(rawValue)}"
+              ${busy ? "disabled" : ""}
+            />
+            ${helpHtml}
+          </label>
+        `;
+      })
+      .join("");
 
     return `
       <div class="lrs-drawer" id="lrs-setup-drawer" aria-label="${escapeHtml(drawerTitle)}">
         <form id="lrs-setup-form" class="lrs-setup-form" novalidate>
           <div class="lrs-drawer-title">${escapeHtml(drawerTitle)}</div>
-          <label class="lrs-field">
-            <span class="lrs-field-label">Server URL</span>
+          ${fieldsHtml}
+          <label class="lrs-checkbox-row" for="lrs-setup-keep-signed-in">
             <input
-              type="text"
-              inputmode="url"
-              class="lrs-input"
-              id="lrs-setup-url"
-              placeholder="${escapeHtml(urlPlaceholder)}"
-              autocomplete="url"
-              value="${escapeHtml(urlVal)}"
+              type="checkbox"
+              class="lrs-checkbox"
+              id="lrs-setup-keep-signed-in"
+              ${keepSignedIn ? "checked" : ""}
               ${busy ? "disabled" : ""}
             />
+            <span>Keep me signed in on this computer</span>
           </label>
-          <label class="lrs-field">
-            <span class="lrs-field-label">Web Username</span>
-            <input
-              type="text"
-              class="lrs-input"
-              id="lrs-setup-username"
-              placeholder="${escapeHtml(usernamePlaceholder)}"
-              autocomplete="username"
-              value="${escapeHtml(usernameVal)}"
-              ${busy ? "disabled" : ""}
-            />
-          </label>
-          <label class="lrs-field">
-            <span class="lrs-field-label">Web Password</span>
-            <input
-              type="password"
-              class="lrs-input"
-              id="lrs-setup-password"
-              placeholder="${escapeHtml(passwordPlaceholder)}"
-              autocomplete="current-password"
-              ${busy ? "disabled" : ""}
-            />
-          </label>
-          <div class="lrs-drawer-note">${escapeHtml(drawerNote)}</div>
+          <div class="lrs-drawer-note" id="lrs-setup-trust-note">${escapeHtml(trustNote)}</div>
           ${
             drawerError
               ? `<div class="lrs-drawer-error" id="lrs-setup-error" role="alert">${escapeHtml(drawerError)}</div>`
@@ -316,7 +676,7 @@
           }
           <div class="lrs-drawer-actions">
             <button type="submit" class="lrs-btn lrs-btn-primary" id="lrs-setup-save-btn" ${busy ? "disabled" : ""}>
-              ${busy ? "Testing…" : "Save &amp; Test"}
+              ${busy ? "Testing…" : "Sign In &amp; Test"}
             </button>
             <button type="button" class="lrs-btn lrs-btn-subtle" id="lrs-setup-cancel-btn" ${busy ? "disabled" : ""}>
               Close
@@ -327,108 +687,165 @@
     `;
   }
 
-  function renderRemoteActions(configuredRemotes, busy, demotePrimary) {
-    if (configuredRemotes.length === 0) return "";
-    const parts = [];
-    const primaryClass = demotePrimary ? "lrs-btn" : "lrs-btn lrs-btn-primary";
+  function renderSampleNotes(sampleNotes) {
+    if (!Array.isArray(sampleNotes) || sampleNotes.length === 0) return "";
+    const shown = sampleNotes.slice(0, 3);
+    const cardsHtml = shown
+      .map((sample) => {
+        if (!sample) return "";
+        const baseTitle = sample.bookTitle || sample.title || "";
+        const bookTitle =
+          sample.bookTitle && sample.pageName && sample.pageName !== sample.bookTitle
+            ? `${sample.bookTitle} → ${sample.pageName}`
+            : baseTitle || sample.pageName || "";
+        const parentText = sample.parentText || "";
+        const childText = sample.childText || "";
+        let pillHtml = "";
+        if (
+          sample.isNewBook === true ||
+          sample.isNewPage === true ||
+          sample.status === "new page"
+        ) {
+          pillHtml = `<span class="lrs-pill lrs-pill-new">new page</span>`;
+        } else if (
+          sample.isUpdate === true ||
+          sample.isUpdated === true ||
+          sample.status === "updated"
+        ) {
+          pillHtml = `<span class="lrs-pill lrs-pill-muted">updated</span>`;
+        }
+        return `
+          <div class="lrs-sample-card">
+            ${
+              bookTitle || pillHtml
+                ? `<div class="lrs-sample-header"><span class="lrs-sample-book">${escapeHtml(
+                    bookTitle
+                  )}</span>${pillHtml}</div>`
+                : ""
+            }
+            ${parentText ? `<div class="lrs-sample-parent">${escapeHtml(parentText)}</div>` : ""}
+            ${childText ? `<div class="lrs-sample-child">${escapeHtml(childText)}</div>` : ""}
+          </div>
+        `;
+      })
+      .join("");
 
-    if (configuredRemotes.length === 1) {
-      parts.push(`
-        <button type="button" class="${primaryClass}" id="lrs-sync-btn" ${busy ? "disabled" : ""}>
-          ${busy ? "Working…" : "Sync Now"}
-        </button>
-      `);
-    } else {
-      for (let i = 0; i < configuredRemotes.length; i++) {
-        const adapter = configuredRemotes[i];
-        const btnId = i === 0 ? "lrs-sync-btn" : `lrs-sync-btn-${escapeHtml(adapter.id)}`;
-        parts.push(`
-          <button
-            type="button"
-            class="${primaryClass}"
-            id="${btnId}"
-            data-remote-sync-id="${escapeHtml(adapter.id)}"
-            ${busy ? "disabled" : ""}
-          >
-            ${busy ? "Working…" : `Sync ${escapeHtml(adapter.name)}`}
-          </button>
-        `);
-      }
-    }
-
-    parts.push(`
-      <div class="lrs-action-row">
-        <button type="button" class="lrs-btn" id="lrs-preview-btn" ${busy ? "disabled" : ""}>
-          Preview Changes
-        </button>
-        <button type="button" class="lrs-btn" id="lrs-test-btn" ${busy ? "disabled" : ""}>
-          ${configuredRemotes.length > 1 ? "Test Connections" : "Test Connection"}
-        </button>
+    if (!cardsHtml) return "";
+    return `
+      <div class="lrs-preview-samples" id="lrs-preview-samples">
+        <div class="lrs-preview-samples-label">Sample formatted notes</div>
+        ${cardsHtml}
       </div>
-    `);
-
-    return parts.join("");
+    `;
   }
 
-  function renderPreviewCard(preview, busy) {
-    if (!preview) return "";
-    const report =
-      preview.schemaReport && typeof preview.schemaReport === "object"
-        ? preview.schemaReport
-        : null;
-    const totals = computePreviewTotals(preview);
-    const books = totals.books;
-    const missingProps = report && Array.isArray(report.missingProperties) ? report.missingProperties : [];
-    const matchedProps = report && Array.isArray(report.matchedProperties) ? report.matchedProperties : [];
+  function renderPreviewSchema(report) {
+    if (!report || typeof report !== "object") return "";
+    const missingProps = Array.isArray(report.missingProperties) ? report.missingProperties : [];
+    const matchedProps = Array.isArray(report.matchedProperties) ? report.matchedProperties : [];
 
-    const badges = [];
-    let hasSkippedOptionalProps = false;
-    if (report) {
-      if (report.isDbGraph) {
-        if (report.bookTag) {
-          const cls = report.matchedBookTag ? "lrs-badge-ok" : "lrs-badge-warn";
-          const label = report.matchedBookTag ? `#${report.bookTag} matched` : `#${report.bookTag} will be created`;
-          badges.push(`<span class="lrs-badge ${cls}">${escapeHtml(label)}</span>`);
-        }
-        if (matchedProps.length > 0) {
-          badges.push(
-            `<span class="lrs-badge lrs-badge-ok">Matched: ${escapeHtml(matchedProps.join(", "))}</span>`
-          );
-        }
-        if (report.quoteTagMatched) {
-          const quoteTagName = String(report.quoteTagName || "Quote").replace(/^#+/, "") || "Quote";
-          badges.push(`<span class="lrs-badge lrs-badge-ok">#${escapeHtml(quoteTagName)}</span>`);
-        }
-        if (report.locationMatched) {
-          const locationPropertyName = report.locationPropertyName || "Location";
-          badges.push(`<span class="lrs-badge lrs-badge-ok">${escapeHtml(locationPropertyName)}</span>`);
-        }
-        if (report.sourceMatched) {
-          const sourcePropertyName = report.sourcePropertyName || "Source";
-          badges.push(`<span class="lrs-badge lrs-badge-ok">${escapeHtml(sourcePropertyName)}</span>`);
-        }
-        if (missingProps.length > 0) {
-          hasSkippedOptionalProps = true;
-          badges.push(
-            `<span class="lrs-badge lrs-badge-warn">Extra book details skipped (not in your graph yet): ${escapeHtml(
-              missingProps.join(", ")
-            )}</span>`
-          );
-        }
-      } else {
-        badges.push(`<span class="lrs-badge lrs-badge-ok">Markdown graph</span>`);
-      }
+    if (!report.isDbGraph) {
+      return `<div class="lrs-badges"><span class="lrs-badge lrs-badge-ok">Markdown graph</span></div>`;
     }
 
-    const badgesHtml = badges.length > 0 ? `<div class="lrs-badges">${badges.join("")}</div>` : "";
-    const optionalPropsHelper = hasSkippedOptionalProps
+    const badges = [];
+    const summaryTokens = [];
+    const hasBookTagWarning = Boolean(report.bookTag && !report.matchedBookTag);
+    let hasSkippedOptionalProps = false;
+
+    if (report.bookTag) {
+      const cls = report.matchedBookTag ? "lrs-badge-ok" : "lrs-badge-warn";
+      const label = report.matchedBookTag
+        ? `#${report.bookTag} matched`
+        : `#${report.bookTag} will be created`;
+      badges.push(`<span class="lrs-badge ${cls}">${escapeHtml(label)}</span>`);
+      if (report.matchedBookTag) summaryTokens.push(`#${report.bookTag}`);
+    }
+    if (matchedProps.length > 0) {
+      badges.push(
+        `<span class="lrs-badge lrs-badge-ok">Matched: ${escapeHtml(matchedProps.join(", "))}</span>`
+      );
+      summaryTokens.push(`${matchedProps.length} prop${matchedProps.length === 1 ? "" : "s"}`);
+    }
+    if (report.quoteTagMatched) {
+      const quoteTagName = String(report.quoteTagName || "Quote").replace(/^#+/, "") || "Quote";
+      badges.push(`<span class="lrs-badge lrs-badge-ok">#${escapeHtml(quoteTagName)}</span>`);
+      summaryTokens.push(`#${quoteTagName}`);
+    }
+    if (report.locationMatched) {
+      const locationPropertyName = report.locationPropertyName || "Location";
+      badges.push(`<span class="lrs-badge lrs-badge-ok">${escapeHtml(locationPropertyName)}</span>`);
+      summaryTokens.push(locationPropertyName);
+    }
+    if (report.sourceMatched) {
+      const sourcePropertyName = report.sourcePropertyName || "Source";
+      badges.push(`<span class="lrs-badge lrs-badge-ok">${escapeHtml(sourcePropertyName)}</span>`);
+      summaryTokens.push(sourcePropertyName);
+    }
+    if (missingProps.length > 0) {
+      hasSkippedOptionalProps = true;
+      badges.push(
+        `<span class="lrs-badge lrs-badge-warn">Extra book details skipped (not in your graph yet): ${escapeHtml(
+          missingProps.join(", ")
+        )}</span>`
+      );
+    }
+
+    if (badges.length === 0) return "";
+
+    if (!hasSkippedOptionalProps && !hasBookTagWarning) {
+      const summaryText = summaryTokens.length > 0 ? summaryTokens.join(", ") : `${badges.length} matched`;
+      return `
+        <details class="lrs-schema-details">
+          <summary>Book &amp; quote tags ready (${escapeHtml(summaryText)})</summary>
+          <div class="lrs-badges">${badges.join("")}</div>
+        </details>
+      `;
+    }
+
+    const helperHtml = hasSkippedOptionalProps
       ? `<div class="lrs-helper">To fill these automatically, turn on 'Create missing metadata properties' under Settings → Logseq Property Mapping.</div>`
       : "";
-    const emptyMessage = preview.emptyHint ? String(preview.emptyHint) : "Nothing new to sync.";
 
-    const totalsHtml =
-      books.length > 0
-        ? `<div class="lrs-preview-totals">${escapeHtml(formatPreviewTotalsLine(totals))}</div>`
+    return `
+      <div class="lrs-badges">${badges.join("")}</div>
+      ${helperHtml}
+    `;
+  }
+
+  function renderPreviewCard(preview, state, busy) {
+    if (!preview) return "";
+    const totals = computePreviewTotals(preview);
+    const books = totals.books;
+    const isFilePreview = preview.sourceType === "file";
+    const sourceLabel =
+      preview.sourceLabel ||
+      preview.adapterName ||
+      (isFilePreview ? "File import" : "Library server");
+    const graphName = preview.graphName || (state && state.graphName) || "";
+    const contextParts = [`Source: ${sourceLabel}`];
+    if (graphName) {
+      contextParts.push(`Graph: ${graphName}`);
+    }
+
+    const impactText = formatPreviewImpactSummary(preview);
+    const schemaHtml = renderPreviewSchema(preview.schemaReport);
+    const samplesHtml = renderSampleNotes(preview.sampleNotes);
+
+    const selectAllHtml =
+      books.length > 1 && totals.hasSelectableBooks
+        ? `
+          <label class="lrs-checkbox-row lrs-preview-select-all-row" for="lrs-preview-select-all">
+            <input
+              type="checkbox"
+              class="lrs-checkbox"
+              id="lrs-preview-select-all"
+              ${totals.selectedCount === totals.selectableCount ? "checked" : ""}
+              ${busy ? "disabled" : ""}
+            />
+            <span>Select all (${totals.selectedCount} of ${totals.selectableCount})</span>
+          </label>
+        `
         : "";
 
     const bookRows =
@@ -473,34 +890,34 @@
               )}${pillsHtml}</span>${summaryHtml}</li>`;
             })
             .join("")}</ul>`
-        : `<div class="lrs-preview-empty">${escapeHtml(emptyMessage)}</div>`;
+        : "";
 
-    const isFilePreview = preview.sourceType === "file";
-    const confirmLabel = preview.confirmLabel || (isFilePreview ? "Confirm & Import" : "Confirm & Sync");
+    const actionableNoteCount = totals.totalAdded + totals.totalUpdated;
+    const actionableBookCount = totals.selectedActionableBooks;
+    const verb = isFilePreview ? "Import" : "Sync";
     const busyConfirmLabel = isFilePreview ? "Importing…" : "Syncing…";
-    const noSelectionMessage = totals.anyBookHasChanges
-      ? "Select at least one book with changes to sync."
-      : emptyMessage;
+    const confirmText = `${verb} ${actionableNoteCount} Note${actionableNoteCount === 1 ? "" : "s"} (${actionableBookCount} Book${actionableBookCount === 1 ? "" : "s"})`;
 
-    const footerAction = totals.hasChanges
-      ? `<button type="button" class="lrs-btn lrs-btn-primary" id="lrs-confirm-sync-btn" ${busy ? "disabled" : ""}>
-          ${busy ? escapeHtml(busyConfirmLabel) : escapeHtml(confirmLabel)}
-        </button>`
-      : books.length > 0
-      ? `<div class="lrs-preview-empty">${escapeHtml(noSelectionMessage)}</div>`
-      : "";
+    const primaryBtn =
+      actionableNoteCount > 0
+        ? `<button type="button" class="lrs-btn lrs-btn-primary" id="lrs-confirm-sync-btn" ${busy ? "disabled" : ""}>${
+            busy ? escapeHtml(busyConfirmLabel) : escapeHtml(confirmText)
+          }</button>`
+        : "";
 
     return `
       <div class="lrs-preview" id="lrs-preview-card">
-        <div class="lrs-preview-header">
-          <span class="lrs-preview-title">Preview Changes</span>
-          <button type="button" class="lrs-preview-dismiss" id="lrs-preview-dismiss-btn" title="Dismiss preview" aria-label="Dismiss preview">✕</button>
-        </div>
-        ${badgesHtml}
-        ${optionalPropsHelper}
-        ${totalsHtml}
+        <div class="lrs-preview-banner">Preview Only — Nothing has been written to Logseq yet</div>
+        <div class="lrs-preview-context">${escapeHtml(contextParts.join(" · "))}</div>
+        <div class="lrs-preview-totals">${escapeHtml(impactText)}</div>
+        ${schemaHtml}
+        ${samplesHtml}
+        ${selectAllHtml}
         ${bookRows}
-        ${footerAction}
+        <div class="lrs-preview-footer">
+          <button type="button" class="lrs-btn" id="lrs-preview-dismiss-btn" aria-label="Discard preview" ${busy ? "disabled" : ""}>Discard Preview</button>
+          ${primaryBtn}
+        </div>
       </div>
     `;
   }
@@ -613,54 +1030,29 @@
     `;
   }
 
-  function renderFileAdapters(fileAdapters, selectedFileSource, busy) {
-    if (fileAdapters.length === 0) return "";
-    const selectedAdapter = getSelectedFileAdapter(fileAdapters, selectedFileSource);
-    const activeValue = selectedAdapter ? selectedAdapter.id : "auto";
-    const optionsHtml = [
-      `<option value="auto"${activeValue === "auto" ? " selected" : ""}>Auto-detect (all supported readers)</option>`,
-      ...fileAdapters.map(
-        (adapter) =>
-          `<option value="${escapeHtml(adapter.id)}"${
-            activeValue === adapter.id ? " selected" : ""
-          }>${escapeHtml(adapter.name)}</option>`
-      )
-    ].join("");
-    const guideText = selectedAdapter
-      ? selectedAdapter.exportGuide || selectedAdapter.shortDescription || ""
-      : formatAutoImportGuide(fileAdapters);
-    return `
-      <div class="lrs-section lrs-file-section" id="lrs-file-section">
-        <div class="lrs-section-label">Import Reading Notes</div>
-        <label class="lrs-field-label" for="lrs-file-source-select">Choose your e-reader or app</label>
-        <select class="lrs-input lrs-select" id="lrs-file-source-select" ${busy ? "disabled" : ""}>
-          ${optionsHtml}
-        </select>
-        <button type="button" class="lrs-btn" id="lrs-import-file-btn" ${busy ? "disabled" : ""}>Import Reading Notes…</button>
-        <div class="lrs-helper" id="lrs-import-guide">${escapeHtml(guideText)}</div>
-      </div>
-    `;
-  }
-
   function renderHiddenFileInputs(fileAdapters, selectedFileSource) {
     if (fileAdapters.length === 0) return "";
     const selectedAdapter = getSelectedFileAdapter(fileAdapters, selectedFileSource);
     const accept = computeFileAccept(fileAdapters, selectedAdapter);
-    return `<input type="file" class="lrs-file-input" id="lrs-file-input-unified" accept="${escapeHtml(
-      accept
-    )}" multiple hidden />`;
+    return `
+      <input type="file" class="lrs-file-input" id="lrs-file-input-unified" accept="${escapeHtml(
+        accept
+      )}" multiple hidden />
+      <input type="file" class="lrs-file-input" id="lrs-folder-input-unified" webkitdirectory multiple hidden />
+    `;
   }
 
   function renderPanelHtml(state) {
     const s = state || {};
     const busy = Boolean(s.busy);
     const showQuickSetup = Boolean(s.showQuickSetup);
-    const hasCompletedManualSync = Boolean(s.hasCompletedManualSync);
     const remoteAdapters = getRemoteAdaptersFromState(s);
     const configuredRemotes = remoteAdapters.filter((a) => a && a.configured);
     const fileAdapters = getFileAdaptersFromState(s);
     const selectedFileSource = typeof s.selectedFileSource === "string" ? s.selectedFileSource : "auto";
     const hasNoConfiguredRemotes = configuredRemotes.length === 0;
+    const hasPreview = Boolean(s.preview);
+    const activeTab = resolveActiveTab(s, configuredRemotes);
 
     const rawStatusText = s.statusText;
     const statusText =
@@ -678,49 +1070,28 @@
     const recentBooks = Array.isArray(s.recentBooks) ? s.recentBooks : [];
     const syncHistory = Array.isArray(s.syncHistory) ? s.syncHistory : [];
 
-    const showSetupCallout = hasNoConfiguredRemotes && !showQuickSetup && !hasCompletedManualSync;
-    const showFooterConnectBtn =
-      hasNoConfiguredRemotes && hasCompletedManualSync && remoteAdapters.length > 0;
-    const showFooterUpdateBtn = !hasNoConfiguredRemotes;
-    const showFullResyncBtn = configuredRemotes.length > 0 && s.hasCursor === true;
     const showResetTombstonesBtn = s.skipDeletedEntries === true;
-
-    const previewTotals = s.preview ? computePreviewTotals(s.preview) : null;
-    const hasActionablePreview = Boolean(previewTotals && previewTotals.hasChanges);
-
-    const cancelBtn = busy
-      ? `<button type="button" class="lrs-btn lrs-btn-cancel" id="lrs-cancel-btn">Cancel</button>`
-      : "";
-    const showActions = !hasNoConfiguredRemotes || busy;
-    const actionsHtml = showActions
-      ? `<div class="lrs-actions">
-            ${renderRemoteActions(configuredRemotes, busy, hasActionablePreview)}
-            ${cancelBtn}
-          </div>`
-      : "";
-
     const spinnerHtml = busy ? `<span class="lrs-spinner" aria-hidden="true"></span>` : "";
+    const cancelBtn =
+      busy && !hasPreview
+        ? `<button type="button" class="lrs-btn lrs-btn-cancel" id="lrs-cancel-btn">Cancel</button>`
+        : "";
 
-    let footerSetupBtn = "";
-    if (showFooterUpdateBtn) {
-      footerSetupBtn = `<button type="button" class="lrs-btn lrs-btn-subtle" id="lrs-open-setup-btn" aria-expanded="${
-        showQuickSetup ? "true" : "false"
-      }" aria-controls="lrs-setup-drawer" ${busy ? "disabled" : ""}>Update Login</button>`;
-    } else if (showFooterConnectBtn) {
-      footerSetupBtn = `<button type="button" class="lrs-btn lrs-btn-subtle" id="lrs-open-setup-btn" aria-expanded="${
-        showQuickSetup ? "true" : "false"
-      }" aria-controls="lrs-setup-drawer" ${busy ? "disabled" : ""}>Connect a server</button>`;
-    }
-    const fullResyncBtn = showFullResyncBtn
-      ? `<button type="button" class="lrs-btn lrs-btn-subtle" id="lrs-full-resync-btn" title="Re-checks every book from the start — already synced notes won't duplicate." ${
-          busy ? "disabled" : ""
-        }>Full Resync</button>`
-      : "";
     const resetTombstonesBtn = showResetTombstonesBtn
       ? `<button type="button" class="lrs-btn lrs-btn-subtle" id="lrs-reset-tombstones-btn" title="Clears deleted-note memory so notes you deleted in Logseq can be re-imported on the next sync." ${
           busy ? "disabled" : ""
         }>Forget deleted notes</button>`
       : "";
+
+    const mainControlsHtml = hasPreview
+      ? renderPreviewCard(s.preview, s, busy)
+      : `
+          ${renderTabs(activeTab, configuredRemotes, busy)}
+          ${renderQuickSetupDrawer(s, remoteAdapters)}
+          ${renderFilesTabPanel(s, fileAdapters, activeTab, busy)}
+          ${renderServerTabPanel(s, remoteAdapters, configuredRemotes, activeTab, busy, showQuickSetup)}
+          ${cancelBtn}
+        `;
 
     return `
       <div class="lrs-backdrop" id="lrs-backdrop"></div>
@@ -731,9 +1102,7 @@
         </div>
 
         <div class="lrs-body">
-          ${showSetupCallout ? renderSetupCallout(remoteAdapters, busy, showQuickSetup) : ""}
-          ${renderQuickSetupDrawer(s, remoteAdapters)}
-          ${actionsHtml}
+          ${mainControlsHtml}
 
           <div class="lrs-status" id="lrs-status" data-level="${escapeHtml(statusLevel)}" role="status">
             ${spinnerHtml}<span id="lrs-status-text">${escapeHtml(statusText)}</span>
@@ -744,15 +1113,11 @@
 
           ${renderWarnings(warnings)}
           ${renderErrors(errors)}
-          ${renderPreviewCard(s.preview, busy)}
           ${renderIgnoredBooks(s, busy)}
           ${renderRecentBooks(recentBooks)}
           ${renderSyncHistory(syncHistory)}
-          ${renderFileAdapters(fileAdapters, selectedFileSource, busy)}
 
           <div class="lrs-footer">
-            ${footerSetupBtn}
-            ${fullResyncBtn}
             ${resetTombstonesBtn}
             <button type="button" class="lrs-btn lrs-btn-subtle" id="lrs-settings-btn">
               Settings
@@ -836,6 +1201,14 @@
         --lrs-btn-primary-hover-bg: #1d4ed8;
         --lrs-btn-border: #4b5563;
         --lrs-input-bg: #141922;
+        --lrs-tab-track: #141922;
+        --lrs-tab-active-bg: #2a3344;
+        --lrs-dot-ok: #22c55e;
+        --lrs-dot-warn: #f59e0b;
+        --lrs-dropzone-bg: rgba(59, 130, 246, 0.05);
+        --lrs-dropzone-active-bg: rgba(59, 130, 246, 0.16);
+        --lrs-dropzone-active-border: #60a5fa;
+        --lrs-sample-bg: rgba(128, 128, 128, 0.09);
         --lrs-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
         --lrs-info-bg: rgba(59, 130, 246, 0.14);
         --lrs-info-border: rgba(96, 165, 250, 0.45);
@@ -853,8 +1226,8 @@
         position: fixed;
         top: 52px;
         right: 18px;
-        width: 344px;
-        max-width: calc(100vw - 36px);
+        width: 380px;
+        max-width: calc(100vw - 32px);
         max-height: calc(100vh - 72px);
         display: flex;
         flex-direction: column;
@@ -881,6 +1254,14 @@
         --lrs-btn-primary-hover-bg: #1d4ed8;
         --lrs-btn-border: #cbd5e1;
         --lrs-input-bg: #ffffff;
+        --lrs-tab-track: #eef2f6;
+        --lrs-tab-active-bg: #ffffff;
+        --lrs-dot-ok: #16a34a;
+        --lrs-dot-warn: #d97706;
+        --lrs-dropzone-bg: #f8fafc;
+        --lrs-dropzone-active-bg: #eff6ff;
+        --lrs-dropzone-active-border: #2563eb;
+        --lrs-sample-bg: #f1f5f9;
         --lrs-shadow: 0 14px 36px rgba(15, 23, 42, 0.18);
         --lrs-info-bg: #eff6ff;
         --lrs-info-border: #93c5fd;
@@ -921,6 +1302,7 @@
         opacity: 1;
         background: var(--lrs-surface-hover);
       }
+      .lrs-tab:focus-visible,
       .lrs-btn:focus-visible,
       .lrs-close:focus-visible,
       .lrs-book-item:focus-visible,
@@ -928,6 +1310,7 @@
       .lrs-preview-ignore-btn:focus-visible,
       .lrs-link-btn:focus-visible,
       select:focus-visible,
+      input:focus-visible,
       input[type="checkbox"]:focus-visible,
       summary:focus-visible {
         outline: 2px solid #2563eb;
@@ -940,25 +1323,182 @@
         overflow-y: auto;
         padding-right: 1px;
       }
-      .lrs-setup {
+      .lrs-tabs {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px;
+        padding: 3px;
+        border-radius: 9px;
+        background: var(--lrs-tab-track);
+        border: 1px solid var(--lrs-border);
+      }
+      .lrs-tab {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 1px;
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--lrs-fg-muted);
+        cursor: pointer;
+        font-family: inherit;
+        text-align: center;
+      }
+      .lrs-tab:hover:not(:disabled):not(.lrs-tab-active) {
+        color: var(--lrs-fg);
+        background: var(--lrs-surface-hover);
+      }
+      .lrs-tab:disabled {
+        opacity: 0.55;
+        cursor: wait;
+      }
+      .lrs-tab-active {
+        background: var(--lrs-tab-active-bg);
+        color: var(--lrs-fg);
+        border-color: var(--lrs-border);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+      }
+      .lrs-tab-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 12.5px;
+        font-weight: 600;
+        line-height: 1.25;
+      }
+      .lrs-tab-sub {
+        font-size: 10.5px;
+        line-height: 1.2;
+        opacity: 0.85;
+      }
+      .lrs-tab-dot,
+      .lrs-status-dot {
+        display: inline-block;
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        flex-shrink: 0;
+        background: var(--lrs-dot-ok);
+      }
+      .lrs-status-dot-warn {
+        background: var(--lrs-dot-warn);
+      }
+      .lrs-tabpanel {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .lrs-tabpanel[hidden] {
+        display: none;
+      }
+      .lrs-tab-intro {
+        margin: 0;
+        font-size: 12.5px;
+        color: var(--lrs-fg-muted);
+        line-height: 1.4;
+      }
+      .lrs-file-actions {
+        display: grid;
+        grid-template-columns: 1.3fr 1fr;
+        gap: 6px;
+      }
+      .lrs-dropzone {
+        padding: 12px 10px;
+        border-radius: 8px;
+        border: 1.5px dashed var(--lrs-btn-border);
+        background: var(--lrs-dropzone-bg);
+        color: var(--lrs-fg-muted);
+        font-size: 12px;
+        text-align: center;
+        transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+      }
+      .lrs-dropzone-active {
+        background: var(--lrs-dropzone-active-bg);
+        border-color: var(--lrs-dropzone-active-border);
+        color: var(--lrs-info-fg);
+      }
+      .lrs-autosync-pill {
+        align-self: flex-start;
+        font-size: 11.5px;
+        font-weight: 500;
+        padding: 3px 9px;
+        border-radius: 999px;
+        border: 1px solid var(--lrs-success-border);
+        background: var(--lrs-success-bg);
+        color: var(--lrs-success-fg);
+      }
+      .lrs-server-card,
+      .lrs-connect-card {
         background: var(--lrs-surface);
         border: 1px solid var(--lrs-border);
         border-radius: 8px;
         padding: 10px 11px;
         display: flex;
         flex-direction: column;
-        gap: 8px;
+        gap: 7px;
       }
-      .lrs-setup-title {
-        margin: 0;
+      .lrs-server-card-header {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .lrs-server-card-title-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .lrs-server-card-name,
+      .lrs-connect-card-title {
         font-weight: 600;
         font-size: 13px;
       }
-      .lrs-setup-text {
-        margin: 0;
-        font-size: 12.5px;
+      .lrs-server-card-sub {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        font-size: 11.5px;
         color: var(--lrs-fg-muted);
-        line-height: 1.4;
+      }
+      .lrs-server-card-meta {
+        word-break: break-word;
+      }
+      .lrs-server-auth-pill {
+        display: inline-block;
+        padding: 1px 6px;
+        border-radius: 999px;
+        font-size: 11px;
+        border: 1px solid var(--lrs-border);
+        background: rgba(128, 128, 128, 0.1);
+        color: var(--lrs-fg-muted);
+      }
+      .lrs-server-auth-pill-warn {
+        border-color: var(--lrs-warning-border);
+        background: var(--lrs-warning-bg);
+        color: var(--lrs-warning-fg);
+      }
+      .lrs-server-expired {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 7px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--lrs-warning-border);
+        background: var(--lrs-warning-bg);
+        color: var(--lrs-warning-fg);
+        font-size: 12px;
+      }
+      .lrs-server-card-actions {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 5px;
+      }
+      .lrs-server-resync-btn {
+        font-size: 11.5px;
+        padding: 5px 8px;
       }
       .lrs-drawer {
         background: var(--lrs-surface);
@@ -985,6 +1525,19 @@
         font-size: 12px;
         font-weight: 500;
         color: var(--lrs-fg-muted);
+      }
+      .lrs-field-help {
+        font-size: 11.5px;
+        color: var(--lrs-fg-muted);
+        line-height: 1.3;
+      }
+      .lrs-checkbox-row {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 12px;
+        color: var(--lrs-fg);
+        cursor: pointer;
       }
       .lrs-input {
         width: 100%;
@@ -1026,16 +1579,6 @@
         display: flex;
         gap: 6px;
       }
-      .lrs-actions {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-      }
-      .lrs-action-row {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 6px;
-      }
       .lrs-btn {
         width: 100%;
         box-sizing: border-box;
@@ -1063,6 +1606,14 @@
       }
       .lrs-btn-primary:hover:not(:disabled) {
         background: var(--lrs-btn-primary-hover-bg);
+      }
+      .lrs-btn-warn {
+        background: var(--lrs-warning-bg);
+        border-color: var(--lrs-warning-border);
+        color: var(--lrs-warning-fg);
+      }
+      .lrs-btn-warn:hover:not(:disabled) {
+        border-color: var(--lrs-warning-fg);
       }
       .lrs-btn-cancel {
         background: var(--lrs-error-bg);
@@ -1127,6 +1678,9 @@
           border-right-color: currentColor;
           opacity: 0.65;
         }
+        .lrs-dropzone {
+          transition: none;
+        }
       }
       .lrs-summary {
         font-size: 12.5px;
@@ -1188,32 +1742,42 @@
         background: var(--lrs-surface);
         border: 1px solid var(--lrs-border);
         border-radius: 8px;
-        padding: 9px 10px;
+        padding: 10px 11px;
         display: flex;
         flex-direction: column;
-        gap: 7px;
+        gap: 8px;
       }
-      .lrs-preview-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-      }
-      .lrs-preview-title {
+      .lrs-preview-banner {
+        padding: 6px 9px;
+        border-radius: 6px;
+        border: 1px solid var(--lrs-info-border);
+        background: var(--lrs-info-bg);
+        color: var(--lrs-info-fg);
+        font-size: 12px;
         font-weight: 600;
-        font-size: 12.5px;
+        text-align: center;
       }
-      .lrs-preview-dismiss {
-        background: transparent;
-        border: none;
+      .lrs-preview-context {
+        font-size: 11.5px;
         color: var(--lrs-fg-muted);
-        cursor: pointer;
-        font-size: 12.5px;
-        padding: 1px 5px;
-        border-radius: 4px;
+        word-break: break-word;
       }
-      .lrs-preview-dismiss:hover {
+      .lrs-preview-totals {
+        font-size: 12.5px;
+        font-weight: 600;
         color: var(--lrs-fg);
-        background: var(--lrs-surface-hover);
+        line-height: 1.35;
+      }
+      .lrs-schema-details {
+        font-size: 11.5px;
+        color: var(--lrs-fg-muted);
+      }
+      .lrs-schema-details summary {
+        cursor: pointer;
+        font-weight: 500;
+      }
+      .lrs-schema-details .lrs-badges {
+        margin-top: 5px;
       }
       .lrs-badges {
         display: flex;
@@ -1237,10 +1801,56 @@
         border-color: var(--lrs-warning-border);
         color: var(--lrs-warning-fg);
       }
-      .lrs-preview-totals {
+      .lrs-preview-samples {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .lrs-preview-samples-label {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--lrs-fg-muted);
+      }
+      .lrs-sample-card {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--lrs-border);
+        background: var(--lrs-sample-bg);
         font-size: 12px;
+        word-break: break-word;
+      }
+      .lrs-sample-header {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        font-weight: 600;
+        font-size: 11.5px;
+      }
+      .lrs-sample-book {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .lrs-sample-parent {
+        color: var(--lrs-fg);
+        line-height: 1.35;
+      }
+      .lrs-sample-child {
+        margin-left: 10px;
+        padding-left: 8px;
+        border-left: 2px solid var(--lrs-border);
+        color: var(--lrs-fg-muted);
+        font-size: 11.5px;
+        line-height: 1.35;
+      }
+      .lrs-preview-select-all-row {
         font-weight: 500;
         color: var(--lrs-fg-muted);
+        padding: 0 2px;
       }
       .lrs-preview-list {
         margin: 0;
@@ -1266,12 +1876,14 @@
         align-items: center;
         gap: 6px;
       }
+      .lrs-checkbox,
       .lrs-preview-checkbox {
         margin: 0;
         flex-shrink: 0;
         cursor: pointer;
         accent-color: #2563eb;
       }
+      .lrs-checkbox:disabled,
       .lrs-preview-checkbox:disabled {
         cursor: wait;
       }
@@ -1306,9 +1918,28 @@
         font-size: 12px;
         color: var(--lrs-fg-muted);
       }
-      .lrs-preview-empty {
-        font-size: 12.5px;
+      .lrs-preview-footer {
+        display: grid;
+        grid-template-columns: 1fr 1.35fr;
+        gap: 6px;
+        padding-top: 4px;
+        border-top: 1px solid var(--lrs-border);
+      }
+      .lrs-preview-footer .lrs-btn:only-child {
+        grid-column: 1 / -1;
+      }
+      .lrs-preview-dismiss {
+        background: transparent;
+        border: none;
         color: var(--lrs-fg-muted);
+        cursor: pointer;
+        font-size: 12.5px;
+        padding: 1px 5px;
+        border-radius: 4px;
+      }
+      .lrs-preview-dismiss:hover {
+        color: var(--lrs-fg);
+        background: var(--lrs-surface-hover);
       }
       .lrs-ignored-row {
         display: flex;
@@ -1353,6 +1984,11 @@
         background: var(--lrs-info-bg);
         color: var(--lrs-info-fg);
         border: 1px solid var(--lrs-info-border);
+      }
+      .lrs-pill-muted {
+        background: rgba(128, 128, 128, 0.14);
+        color: var(--lrs-fg-muted);
+        border: 1px solid var(--lrs-border);
       }
       .lrs-pill-warn {
         background: var(--lrs-warning-bg);
@@ -1451,9 +2087,6 @@
       .lrs-history-item-error .lrs-history-item-meta {
         color: var(--lrs-error-fg);
       }
-      .lrs-file-section {
-        gap: 6px;
-      }
       .lrs-helper {
         font-size: 12px;
         color: var(--lrs-fg-muted);
@@ -1478,6 +2111,9 @@
   return {
     UI_KEY,
     escapeHtml,
+    formatAutoImportGuide,
+    formatPreviewImpactSummary,
+    computePreviewTotals,
     renderPanelHtml,
     getHostStyles,
     getIframeStyles,

@@ -4544,3 +4544,626 @@ test("Wave 3A-3: normalizeIsbn delegates to model.normalizeIsbn13 when available
   );
   assert.equal(fbMock.pages.size, 1, "fallback normalizeIsbn should still unify hyphenated and compact ISBN-13");
 });
+
+test("createReadOnlyLogseqProxy blocks mutating methods and preserves bound read methods", async () => {
+  assert.equal(engine.createReadOnlyLogseqProxy(null), null);
+  assert.equal(engine.createReadOnlyLogseqProxy(undefined), undefined);
+  assert.equal(engine.createReadOnlyLogseqProxy("raw"), "raw");
+  assert.equal(engine.createReadOnlyLogseqProxy(42), 42);
+
+  const rawApi = {
+    label: "top-ctx",
+    updateSettings() {
+      throw new Error("should not reach raw updateSettings");
+    },
+    useSettingsSchema() {
+      throw new Error("should not reach raw useSettingsSchema");
+    },
+    readTop() {
+      return this.label;
+    },
+    Editor: {
+      prefix: "editor-ctx",
+      async getPage(name) {
+        return `${this.prefix}:${name}`;
+      },
+      async getAllPages() {
+        return [`${this.prefix}:all`];
+      },
+      async getPageBlocksTree(uuid) {
+        return [`${this.prefix}:tree:${uuid}`];
+      },
+      async getPageProperties(uuid) {
+        return { ctx: this.prefix, uuid };
+      },
+      async getBlock(uuid) {
+        return { ctx: this.prefix, uuid };
+      },
+      async getBlockProperties(uuid) {
+        return { ctx: this.prefix, uuid };
+      },
+      async getAllTags() {
+        return [`${this.prefix}:tags`];
+      },
+      async getAllProperties() {
+        return [`${this.prefix}:props`];
+      },
+      async getProperty(k) {
+        return `${this.prefix}:${k}`;
+      },
+      createPage() {},
+      insertBlock() {},
+      appendBlockInPage() {},
+      prependBlockInPage() {},
+      updateBlock() {},
+      upsertBlockProperty() {},
+      addBlockTag() {},
+      upsertProperty() {},
+      createTag() {},
+      addTagProperty() {},
+      createJournalPage() {},
+      insertBatchBlock() {},
+      moveBlock() {},
+      renamePage() {},
+      editBlock() {},
+      setBlockCollapsed() {},
+      upsertBlockProperties() {},
+      saveFocusedCodeEditorContent() {}
+    },
+    App: {
+      name: "app-ctx",
+      async checkCurrentIsDbGraph() {
+        return this.name === "app-ctx";
+      },
+      async getCurrentGraph() {
+        return { name: this.name };
+      },
+      pushState() {}
+    },
+    DB: {
+      tag: "db-ctx",
+      async datascriptQuery(q) {
+        return [[`${this.tag}:${q}`]];
+      },
+      q(q) {
+        return `${this.tag}:${q}`;
+      }
+    }
+  };
+
+  const proxy = engine.createReadOnlyLogseqProxy(rawApi);
+
+  // Blocked top-level methods
+  for (const method of ["updateSettings", "useSettingsSchema"]) {
+    assert.throws(() => proxy[method]({}), /Blocked write attempt during preview/);
+  }
+
+  // Blocked Editor methods
+  const blockedEditorMethods = [
+    "createPage",
+    "insertBlock",
+    "appendBlockInPage",
+    "prependBlockInPage",
+    "updateBlock",
+    "upsertBlockProperty",
+    "addBlockTag",
+    "upsertProperty",
+    "createTag",
+    "addTagProperty",
+    "createJournalPage",
+    "insertBatchBlock",
+    "moveBlock",
+    "renamePage",
+    "editBlock",
+    "setBlockCollapsed",
+    "upsertBlockProperties",
+    "saveFocusedCodeEditorContent"
+  ];
+  for (const method of blockedEditorMethods) {
+    assert.throws(
+      () => proxy.Editor[method]("arg"),
+      new RegExp(`Blocked write attempt during preview:.*${method}`),
+      `Expected Editor.${method} to be blocked`
+    );
+  }
+
+  // Blocked unknown top-level mutator/method via strict allowlist
+  assert.throws(() => proxy.readTop(), /Blocked write attempt during preview:.*readTop/);
+  assert.throws(() => proxy.someFutureTopLevelMutator(), /Blocked write attempt during preview:.*someFutureTopLevelMutator/);
+
+  // Blocked App methods (known and unknown future mutators)
+  assert.throws(() => proxy.App.pushState("page"), /Blocked write attempt during preview:.*pushState/);
+  assert.throws(() => proxy.App.someFutureAppMutator(), /Blocked write attempt during preview:.*App\.someFutureAppMutator/);
+
+  // Blocked DB methods (strict allowlist)
+  assert.throws(() => proxy.DB.transact([]), /Blocked write attempt during preview:.*DB\.transact/);
+  assert.throws(() => proxy.DB.someFutureDbMutator(), /Blocked write attempt during preview:.*DB\.someFutureDbMutator/);
+
+  // Blocked unknown future Editor mutator
+  assert.throws(() => proxy.Editor.someFutureEditorMutator(), /Blocked write attempt during preview:.*Editor\.someFutureEditorMutator/);
+
+  // Even when a blocked method is missing from rawApi, calling it on the proxy throws
+  const minimalProxy = engine.createReadOnlyLogseqProxy({ baseInfo: { id: "test" }, Editor: {}, App: {}, DB: {} });
+  assert.deepEqual(minimalProxy.baseInfo, { id: "test" });
+  assert.throws(() => minimalProxy.updateSettings({}), /Blocked write attempt during preview/);
+  assert.throws(() => minimalProxy.Editor.createPage("X"), /Blocked write attempt during preview/);
+  assert.throws(() => minimalProxy.App.anyUnknownCall(), /Blocked write attempt during preview/);
+  assert.throws(() => minimalProxy.DB.anyUnknownCall(), /Blocked write attempt during preview/);
+  const absentNsProxy = engine.createReadOnlyLogseqProxy({ Editor: {} });
+  assert.equal(absentNsProxy.App, undefined);
+  assert.equal(absentNsProxy.DB, undefined);
+
+  // Read methods pass through with proper `this` binding
+  assert.equal(await proxy.Editor.getPage("Dune"), "editor-ctx:Dune");
+  assert.deepEqual(await proxy.Editor.getAllPages(), ["editor-ctx:all"]);
+  assert.deepEqual(await proxy.Editor.getPageBlocksTree("u1"), ["editor-ctx:tree:u1"]);
+  assert.deepEqual(await proxy.Editor.getPageProperties("u1"), { ctx: "editor-ctx", uuid: "u1" });
+  assert.deepEqual(await proxy.Editor.getBlock("u1"), { ctx: "editor-ctx", uuid: "u1" });
+  assert.deepEqual(await proxy.Editor.getBlockProperties("u1"), { ctx: "editor-ctx", uuid: "u1" });
+  assert.deepEqual(await proxy.Editor.getAllTags(), ["editor-ctx:tags"]);
+  assert.deepEqual(await proxy.Editor.getAllProperties(), ["editor-ctx:props"]);
+  assert.equal(await proxy.Editor.getProperty("Author"), "editor-ctx:Author");
+  assert.equal(await proxy.App.checkCurrentIsDbGraph(), true);
+  assert.deepEqual(await proxy.App.getCurrentGraph(), { name: "app-ctx" });
+  assert.deepEqual(await proxy.DB.datascriptQuery("[:find ?e]"), [["db-ctx:[:find ?e]"]]);
+  assert.equal(proxy.DB.q("[:find ?e]"), "db-ctx:[:find ?e]");
+  assert.equal(proxy.Editor, proxy.Editor);
+});
+
+test("dryRun on DB graph performs zero writes and collects up to 3 accurate sampleNotes", async () => {
+  const mock = createStrictDbLogseqMock(makeAdLucemPreset());
+  const existingBook = model.normalizeBook({
+    sourceId: "grimmory",
+    externalBookId: "grimmory:book:existing-db",
+    title: "Existing DB Book",
+    authors: ["Ada Lovelace"]
+  });
+  const entryToUpdate = model.normalizeEntry({
+    sourceId: "grimmory",
+    syncId: "db:upd:1",
+    entryType: "HIGHLIGHT",
+    text: "Original quote text",
+    note: "Initial note",
+    chapter: "Chapter 1",
+    locator: "Chapter 1, p. 12"
+  });
+  const newBook = model.normalizeBook({
+    sourceId: "grimmory",
+    externalBookId: "grimmory:book:new-db",
+    title: "Brand New DB Book",
+    authors: ["Alan Turing"]
+  });
+  const ignoredBook = model.normalizeBook({
+    sourceId: "grimmory",
+    externalBookId: "grimmory:book:ignored-db",
+    title: "Ignored DB Book"
+  });
+
+  // Seed existing book and one entry via real sync
+  await engine.syncPayloads(
+    mock.api,
+    [{ book: existingBook, entries: [entryToUpdate] }],
+    { groupByChapter: true, quoteStyle: "quote-tag" }
+  );
+  const writesAfterSeed = mock.writeCalls.length;
+  const journalAfterSeed = mock.journalBlocks.length;
+
+  const updatedEntry = model.normalizeEntry({
+    sourceId: "grimmory",
+    syncId: "db:upd:1",
+    entryType: "HIGHLIGHT",
+    text: "Original quote text",
+    note: "Updated note text",
+    chapter: "Chapter 1",
+    locator: "Chapter 1, p. 12"
+  });
+  const existingBookNewEntry = model.normalizeEntry({
+    sourceId: "grimmory",
+    syncId: "db:new:1",
+    entryType: "HIGHLIGHT",
+    text: "Second highlight on existing DB book",
+    chapter: "Chapter 2",
+    locator: "Chapter 2, p. 25"
+  });
+  const tombstonedEntry = model.normalizeEntry({
+    sourceId: "grimmory",
+    syncId: "db:tomb:1",
+    entryType: "HIGHLIGHT",
+    text: "Should be skipped by tombstone",
+    note: "Tombstone note"
+  });
+  const noteLessFilteredEntry = model.normalizeEntry({
+    sourceId: "grimmory",
+    syncId: "db:nonote:1",
+    entryType: "HIGHLIGHT",
+    text: "Should be skipped by onlyEntriesWithNotes"
+  });
+  const longText = "A".repeat(320);
+  const newBookEntry1 = model.normalizeEntry({
+    sourceId: "grimmory",
+    syncId: "db:brandnew:1",
+    entryType: "HIGHLIGHT",
+    text: longText,
+    note: "My long highlight note",
+    chapter: "Intro",
+    locator: "Intro, p. 1"
+  });
+  const newBookEntry2 = model.normalizeEntry({
+    sourceId: "grimmory",
+    syncId: "db:brandnew:2",
+    entryType: "HIGHLIGHT",
+    text: "Extra entry beyond cap",
+    note: "Extra note"
+  });
+
+  const preview = await engine.syncPayloads(
+    mock.api,
+    [
+      {
+        book: ignoredBook,
+        entries: [
+          model.normalizeEntry({
+            sourceId: "grimmory",
+            syncId: "db:ignored:1",
+            entryType: "HIGHLIGHT",
+            text: "Ignored highlight",
+            note: "Ignored note"
+          })
+        ]
+      },
+      {
+        book: existingBook,
+        entries: [updatedEntry, existingBookNewEntry, tombstonedEntry]
+      },
+      {
+        book: newBook,
+        entries: [newBookEntry1, newBookEntry2]
+      }
+    ],
+    {
+      groupByChapter: true,
+      quoteStyle: "quote-tag",
+      linkNewHighlightsInJournal: true,
+      skipDeletedEntries: true
+    },
+    {
+      dryRun: true,
+      ignoredBookIds: ["grimmory:book:ignored-db"],
+      tombstoneSyncIds: ["db:tomb:1"]
+    }
+  );
+
+  assert.equal(preview.dryRun, true);
+  assert.equal(mock.writeCalls.length, writesAfterSeed, "dryRun must perform zero DB writes");
+  assert.equal(mock.journalBlocks.length, journalAfterSeed, "dryRun must not write to journal");
+  assert.equal(preview.ignoredBooksCount, 1);
+  assert.equal(preview.skippedDeleted, 1);
+  assert.equal(preview.updated, 1);
+  assert.equal(preview.added, 3);
+  assert.equal(preview.sampleNotes.length, 3, "sampleNotes must be capped at 3");
+
+  assert.equal(preview.sampleNotes[0].bookTitle, "Existing DB Book");
+  assert.equal(preview.sampleNotes[0].pageName, "Existing DB Book");
+  assert.equal(preview.sampleNotes[0].isNewBook, false);
+  assert.equal(preview.sampleNotes[0].isUpdate, true);
+  assert.match(preview.sampleNotes[0].parentText, /Updated note text/);
+  assert.equal(preview.sampleNotes[0].childText, "Original quote text");
+
+  assert.equal(preview.sampleNotes[1].bookTitle, "Existing DB Book");
+  assert.equal(preview.sampleNotes[1].isNewBook, false);
+  assert.equal(preview.sampleNotes[1].isUpdate, false);
+  assert.match(preview.sampleNotes[1].parentText, /Second highlight on existing DB book/);
+
+  assert.equal(preview.sampleNotes[2].bookTitle, "Brand New DB Book");
+  assert.equal(preview.sampleNotes[2].pageName, "Brand New DB Book");
+  assert.equal(preview.sampleNotes[2].isNewBook, true);
+  assert.equal(preview.sampleNotes[2].isUpdate, false);
+  assert.equal(preview.sampleNotes[2].childText.length, 240);
+  assert.ok(preview.sampleNotes[2].childText.endsWith("…"));
+
+  // Ensure onlyEntriesWithNotes excludes noteless entries from sampleNotes
+  const notesOnlyPreview = await engine.syncPayloads(
+    mock.api,
+    [{ book: newBook, entries: [noteLessFilteredEntry, newBookEntry2] }],
+    { onlyEntriesWithNotes: true },
+    { dryRun: true }
+  );
+  assert.equal(notesOnlyPreview.sampleNotes.length, 1);
+  assert.match(notesOnlyPreview.sampleNotes[0].parentText, /Extra note/);
+});
+
+test("dryRun on Markdown graph performs zero writes and collects accurate sampleNotes with quote-tag", async () => {
+  const mock = createMarkdownLogseqMock();
+  const existingBook = model.normalizeBook({
+    sourceId: "grimmory",
+    externalBookId: "grimmory:book:md-existing",
+    title: "MD Existing Book"
+  });
+  const seedEntry = model.normalizeEntry({
+    sourceId: "grimmory",
+    syncId: "md:upd:1",
+    entryType: "HIGHLIGHT",
+    text: "Markdown original quote",
+    note: "Initial MD note",
+    chapter: "Ch 1",
+    locator: "Ch 1, p. 4"
+  });
+
+  // Real sync to seed existing MD book & entry
+  const realStats = await engine.syncPayloads(
+    mock.api,
+    [{ book: existingBook, entries: [seedEntry] }],
+    { groupByChapter: true, quoteStyle: "quote-tag" }
+  );
+  assert.deepEqual(realStats.sampleNotes, []);
+  const propWritesAfterSeed = mock.propWrites.length;
+  const pageCountAfterSeed = mock.pages.size;
+  const blockCountAfterSeed = mock.blocks.size;
+  const journalCountAfterSeed = mock.journalBlocks.length;
+
+  const newMdBook = model.normalizeBook({
+    sourceId: "grimmory",
+    externalBookId: "grimmory:book:md-new",
+    title: "MD Brand New Book"
+  });
+  const preview = await engine.syncPayloads(
+    mock.api,
+    [
+      {
+        book: existingBook,
+        entries: [
+          model.normalizeEntry({
+            sourceId: "grimmory",
+            syncId: "md:upd:1",
+            entryType: "HIGHLIGHT",
+            text: "Markdown original quote",
+            note: "Edited MD note",
+            chapter: "Ch 1",
+            locator: "Ch 1, p. 4"
+          }),
+          model.normalizeEntry({
+            sourceId: "grimmory",
+            syncId: "md:new:1",
+            entryType: "HIGHLIGHT",
+            text: "Fresh MD highlight",
+            chapter: "Ch 2",
+            locator: "Ch 2, p. 9"
+          })
+        ]
+      },
+      {
+        book: newMdBook,
+        entries: [
+          model.normalizeEntry({
+            sourceId: "grimmory",
+            syncId: "md:brandnew:1",
+            entryType: "HIGHLIGHT",
+            text: "First highlight in new MD book",
+            chapter: "Opening",
+            locator: "Opening, p. 2"
+          }),
+          model.normalizeEntry({
+            sourceId: "grimmory",
+            syncId: "md:brandnew:2",
+            entryType: "HIGHLIGHT",
+            text: "Fourth entry capped out"
+          })
+        ]
+      }
+    ],
+    {
+      groupByChapter: true,
+      quoteStyle: "quote-tag",
+      linkNewHighlightsInJournal: true
+    },
+    { dryRun: true }
+  );
+
+  assert.equal(preview.dryRun, true);
+  assert.equal(mock.propWrites.length, propWritesAfterSeed, "MD dryRun must not write properties");
+  assert.equal(mock.pages.size, pageCountAfterSeed, "MD dryRun must not create pages");
+  assert.equal(mock.blocks.size, blockCountAfterSeed, "MD dryRun must not create blocks");
+  assert.equal(mock.journalBlocks.length, journalCountAfterSeed, "MD dryRun must not touch journal");
+  assert.equal(preview.updated, 1);
+  assert.equal(preview.added, 3);
+  assert.equal(preview.sampleNotes.length, 3);
+
+  assert.equal(preview.sampleNotes[0].isNewBook, false);
+  assert.equal(preview.sampleNotes[0].isUpdate, true);
+  assert.match(preview.sampleNotes[0].parentText, /Edited MD note/);
+  assert.match(preview.sampleNotes[0].childText, /#Quote/);
+  assert.match(preview.sampleNotes[0].childText, /source:: \[\[MD Existing Book\]\]/);
+
+  assert.equal(preview.sampleNotes[1].isNewBook, false);
+  assert.equal(preview.sampleNotes[1].isUpdate, false);
+  assert.match(preview.sampleNotes[1].parentText, /Fresh MD highlight/);
+  assert.match(preview.sampleNotes[1].parentText, /#Quote/);
+
+  assert.equal(preview.sampleNotes[2].bookTitle, "MD Brand New Book");
+  assert.equal(preview.sampleNotes[2].pageName, "MD Brand New Book");
+  assert.equal(preview.sampleNotes[2].isNewBook, true);
+  assert.equal(preview.sampleNotes[2].isUpdate, false);
+  assert.match(preview.sampleNotes[2].parentText, /First highlight in new MD book/);
+  assert.match(preview.sampleNotes[2].parentText, /#Quote/);
+  assert.match(preview.sampleNotes[2].parentText, /source:: \[\[MD Brand New Book\]\]/);
+});
+
+test("createReadOnlyLogseqProxy and dryRun support private fields, internal getters, and real LSPluginUser", async () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const vm = require("node:vm");
+
+  // 1. Native ES #private fields and internal _baseInfo / settings getters
+  class PrivateFieldLogseq {
+    #app;
+    #editor;
+    #db;
+    constructor() {
+      this._baseInfo = { id: "private-test", settings: { bookTag: "Book" } };
+      this.#app = {
+        checkCurrentIsDbGraph: async () => true
+      };
+      this.#editor = {
+        getAllTags: async () => [],
+        getAllProperties: async () => [],
+        getPage: async () => null,
+        createPage: async () => {
+          throw new Error("Should never be called");
+        }
+      };
+      this.#db = {
+        datascriptQuery: async () => []
+      };
+    }
+    get baseInfo() {
+      return this._baseInfo;
+    }
+    get settings() {
+      return this.baseInfo?.settings;
+    }
+    get App() {
+      return this.#app;
+    }
+    get Editor() {
+      return this.#editor;
+    }
+    get DB() {
+      return this.#db;
+    }
+  }
+
+  const privateInstance = new PrivateFieldLogseq();
+  const privateProxy = engine.createReadOnlyLogseqProxy(privateInstance);
+  assert.deepEqual(privateProxy.baseInfo, { id: "private-test", settings: { bookTag: "Book" } });
+  assert.deepEqual(privateProxy.settings, { bookTag: "Book" });
+  assert.equal(await privateProxy.App.checkCurrentIsDbGraph(), true);
+  assert.throws(() => privateProxy.Editor.createPage("X"), /Blocked write attempt during preview/);
+  assert.throws(() => privateProxy.updateSettings({}), /Blocked write attempt during preview/);
+
+  const privatePreview = await engine.syncPayloads(
+    privateInstance,
+    [
+      {
+        book: model.normalizeBook({
+          sourceId: "grimmory",
+          externalBookId: "grimmory:book:private-1",
+          title: "Private Field Book"
+        }),
+        entries: [
+          model.normalizeEntry({
+            sourceId: "grimmory",
+            syncId: "priv:1",
+            entryType: "HIGHLIGHT",
+            text: "Quote from private field mock",
+            note: "Note on private field mock"
+          })
+        ]
+      }
+    ],
+    {},
+    { dryRun: true }
+  );
+  assert.equal(privatePreview.dryRun, true);
+  assert.equal(privatePreview.added, 1);
+  assert.equal(privatePreview.sampleNotes.length, 1);
+
+  // 2. Real @logseq/libs LSPluginUser loaded inside an isolated vm context
+  const lsLibPath = path.join(__dirname, "..", "node_modules", "@logseq", "libs", "dist", "lsplugin.user.js");
+  const lsLibCode = fs.readFileSync(lsLibPath, "utf8");
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    URL,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Map,
+    Set,
+    WeakMap,
+    WeakSet,
+    Symbol,
+    Proxy,
+    Reflect,
+    Promise,
+    Error,
+    TypeError,
+    RegExp,
+    navigator: { userAgent: "node", platform: "linux" },
+    window: { __LSP__HOST__: null, addEventListener() {}, postMessage() {} }
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.window.window = sandbox.window;
+  vm.runInNewContext(lsLibCode, sandbox, { filename: "lsplugin.user.js" });
+
+  const realLogseq = sandbox.window.logseq;
+  assert.ok(realLogseq, "Expected LSPluginUser instance on sandbox.window.logseq");
+  realLogseq._baseInfo = { id: "logseq-reading-sync", settings: { bookTag: "Book" } };
+
+  const calls = [];
+  const allowedReadMethods = new Set([
+    "checkCurrentIsDbGraph",
+    "getAllTags",
+    "getAllProperties",
+    "getPage",
+    "getProperty",
+    "datascriptQuery",
+    "datascript_query"
+  ]);
+  realLogseq._caller.callAsync = async (_type, payload) => {
+    const method = payload && payload.method;
+    calls.push({ tag: payload && payload.tag, method });
+    assert.ok(allowedReadMethods.has(method), `Unexpected non-read RPC call during dryRun: ${String(method)}`);
+    if (method === "checkCurrentIsDbGraph") return true;
+    if (method === "getAllTags") return [];
+    if (method === "getAllProperties") return [];
+    if (method === "getPage") return null;
+    if (method === "getProperty") return null;
+    if (method === "datascriptQuery" || method === "datascript_query") return [];
+    return null;
+  };
+
+  const realProxy = engine.createReadOnlyLogseqProxy(realLogseq);
+  assert.deepEqual(realProxy.baseInfo, { id: "logseq-reading-sync", settings: { bookTag: "Book" } });
+  assert.deepEqual(realProxy.settings, { bookTag: "Book" });
+  assert.equal(await realProxy.App.checkCurrentIsDbGraph(), true);
+  assert.throws(() => realProxy.Editor.createPage("X"), /Blocked write attempt during preview/);
+  assert.throws(() => realProxy.App.pushState("page"), /Blocked write attempt during preview/);
+  assert.throws(() => realProxy.DB.transact([]), /Blocked write attempt during preview/);
+  assert.throws(() => realProxy.updateSettings({}), /Blocked write attempt during preview/);
+
+  const realPreview = await engine.syncPayloads(
+    realLogseq,
+    [
+      {
+        book: model.normalizeBook({
+          sourceId: "grimmory",
+          externalBookId: "grimmory:book:real-1",
+          title: "Real LSPluginUser Book"
+        }),
+        entries: [
+          model.normalizeEntry({
+            sourceId: "grimmory",
+            syncId: "real:1",
+            entryType: "HIGHLIGHT",
+            text: "Quote read safely through LSPluginUser proxy",
+            note: "Note previewed safely"
+          })
+        ]
+      }
+    ],
+    {},
+    { dryRun: true }
+  );
+  assert.equal(realPreview.dryRun, true);
+  assert.equal(realPreview.errors.length, 0);
+  assert.equal(realPreview.added, 1);
+  assert.equal(realPreview.sampleNotes.length, 1);
+  assert.equal(realPreview.sampleNotes[0].bookTitle, "Real LSPluginUser Book");
+  assert.ok(calls.length > 0, "Expected read RPC calls through real LSPluginUser");
+});

@@ -4,12 +4,18 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { createRuntime, SETTINGS_SCHEMA } = require("../index");
+const { createRuntime, SETTINGS_SCHEMA, buildSettingsSchema } = require("../index");
 const registry = require("../src/adapters/registry");
 const engine = require("../src/sync-engine");
 const ui = require("../src/ui");
 const model = require("../src/model");
+const authStoreModule = require("../src/auth-store");
 const grimmoryAdapter = require("../src/adapters/grimmory");
+require("../src/adapters/readwise");
+require("../src/adapters/kavita");
+require("../src/adapters/wallabag");
+require("../src/adapters/karakeep");
+require("../src/adapters/webdav");
 require("../src/adapters/kindle");
 require("../src/adapters/koreader");
 require("../src/adapters/kobo");
@@ -17,6 +23,16 @@ require("../src/adapters/readest");
 require("../src/adapters/moonreader");
 require("../src/adapters/libby");
 require("../src/adapters/readwise-csv");
+
+function createMemoryAuthStore() {
+  const map = new Map();
+  const storage = {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k)
+  };
+  return { store: authStoreModule.createAuthStore({ storage }), map };
+}
 
 function withMockLocalStorage(storeMap) {
   const prevDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
@@ -233,19 +249,44 @@ test("static check: no personal URL leak in index.js, src/, README.md, or CONTRI
   }
 });
 
-test("SETTINGS_SCHEMA exposes 5 novice-friendly sections and Wave 2 settings", () => {
-  const byKey = new Map(SETTINGS_SCHEMA.map((s) => [s.key, s]));
-  const headings = SETTINGS_SCHEMA.filter((s) => s.type === "heading").map((s) => s.title);
-  assert.ok(headings.includes("Remote Server Connections"));
-  assert.ok(headings.includes("File Import Sources"));
-  assert.ok(headings.includes("Automatic Sync & Safety"));
-  assert.ok(headings.includes("Note Layout & Organization"));
-  assert.ok(headings.includes("Logseq Property Mapping (Optional / Advanced)"));
-  assert.equal(headings.includes("Note Style & Zettelkasten"), false);
+test("SETTINGS_SCHEMA exposes exactly 5 consolidated sections with ZERO secret fields", () => {
+  const fullSchema = buildSettingsSchema(registry);
+  const byKey = new Map(fullSchema.map((s) => [s.key, s]));
+  const headings = fullSchema.filter((s) => s.type === "heading").map((s) => s.title);
+  assert.deepEqual(headings, [
+    "Library Server Sync (Automatic)",
+    "Offline File Imports (No Server Needed)",
+    "Automatic Sync & Safety (Library Servers Only)",
+    "Note Layout & Organization",
+    "Logseq Property Mapping (Optional / Advanced)"
+  ]);
+
+  // Safety invariant: ZERO password/token/apiKey/clientSecret fields in SETTINGS_SCHEMA or fullSchema!
+  for (const item of [...SETTINGS_SCHEMA, ...fullSchema]) {
+    assert.equal(
+      /password|token|apikey|api_key|clientsecret|client_secret|secret/i.test(item.key),
+      false,
+      `Forbidden secret field in SETTINGS_SCHEMA: ${item.key}`
+    );
+  }
+
+  // Offline file import bookmark toggles use concise consolidated labels
+  assert.equal(byKey.get("kindleIncludeBookmarks").title, "Include bookmarks: Kindle");
+  assert.equal(byKey.get("koreaderIncludeBookmarks").title, "Include bookmarks: KOReader");
+  assert.equal(byKey.get("koboIncludeBookmarks").title, "Include bookmarks: Kobo");
+  assert.equal(byKey.get("readestIncludeBookmarks").title, "Include bookmarks: Readest");
+  assert.equal(byKey.get("moonreaderIncludeBookmarks").title, "Include bookmarks: Moon+ Reader");
+  assert.equal(byKey.get("libbyIncludeBookmarks").title, "Include bookmarks: Libby");
+  assert.equal(byKey.has("readwiseCsvHeading"), false);
 
   for (const expected of [
     "grimmoryUrl",
     "grimmoryIncludeBookNotes",
+    "kavitaUrl",
+    "wallabagUrl",
+    "karakeepUrl",
+    "webdavUrl",
+    "readwiseEnabled",
     "syncSectionHeading",
     "entryLayout",
     "quoteStyle",
@@ -292,6 +333,7 @@ test("SETTINGS_SCHEMA exposes 5 novice-friendly sections and Wave 2 settings", (
   assert.equal(byKey.get("collisionSuffix").title, "Extra label for duplicate book names");
   assert.match(byKey.get("collisionSuffix").description, /same name as an existing note page/i);
   assert.match(byKey.get("propertyMappingHeading").description, /Most users don't need to change these/i);
+  assert.match(byKey.get("autoSyncSafetyHeading").description, /Library Servers/i);
 });
 
 test("concurrent overlapping runRemoteSync calls skip the second invocation", async () => {
@@ -720,9 +762,19 @@ test("saveQuickSetup checks grimmory result specifically and avoids clearing fre
       id: "grimmory",
       name: "Grimmory",
       kind: "remote",
-      isConfigured: (s) => Boolean(s.grimmoryUrl && s.grimmoryUsername && s.grimmoryPassword),
+      authType: "login-refresh",
+      isConfigured: (s, session) => Boolean(s.grimmoryUrl && session && session.accessToken),
       onSettingsChanged() {
         grimmorySettingsCleared++;
+      },
+      async signIn({ url, username, password }) {
+        if (grimmoryShouldPass) {
+          return {
+            ok: true,
+            session: { baseUrl: url, username, accessToken: "acc-ok", refreshToken: "ref-ok" }
+          };
+        }
+        return { ok: false, error: "Invalid Grimmory credentials" };
       },
       async testConnection() {
         return grimmoryShouldPass
@@ -731,6 +783,7 @@ test("saveQuickSetup checks grimmory result specifically and avoids clearing fre
       }
     };
 
+    const { store: authStore } = createMemoryAuthStore();
     const updateCalls = [];
     const env = createBaseMockLogseq({
       grimmoryUrl: "",
@@ -747,7 +800,8 @@ test("saveQuickSetup checks grimmory result specifically and avoids clearing fre
       logseq: env.mockLogseq,
       registry: createIsolatedRegistry([fakeOther, fakeGrimmory]),
       engine,
-      ui
+      ui,
+      authStore
     });
     runtime.start();
 
@@ -760,16 +814,17 @@ test("saveQuickSetup checks grimmory result specifically and avoids clearing fre
     assert.ok(Array.isArray(failRes));
     assert.equal(updateCalls.length, 0);
     assert.equal(env.mockLogseq.settings.grimmoryUrl, "");
+    assert.equal(authStore.getSession("grimmory"), null);
     assert.ok(root.innerHTML.includes("Invalid Grimmory credentials"));
     assert.equal(root.innerHTML.includes('id="lrs-errors"'), false);
     assert.equal(env.messages.length, 0);
-    // Only cleared once BEFORE testConnection
+    // Only cleared once BEFORE signIn
     assert.equal(grimmorySettingsCleared, 1);
     t.mock.timers.tick(600);
     await Promise.resolve();
     assert.equal(grimmorySettingsCleared, 1);
 
-    // Success case: grimmory succeeds -> persists via async void updateSettings, closes drawer cleanly
+    // Success case: grimmory succeeds -> saves session in authStore, ONLY non-secret settings via updateSettings
     grimmoryShouldPass = true;
     await runtime.saveQuickSetup({
       url: "https://books.example.com",
@@ -777,6 +832,9 @@ test("saveQuickSetup checks grimmory result specifically and avoids clearing fre
       password: "right"
     });
     assert.equal(updateCalls.length, 1);
+    assert.equal(Object.prototype.hasOwnProperty.call(updateCalls[0], "grimmoryPassword"), false);
+    assert.equal(authStore.getSession("grimmory").accessToken, "acc-ok");
+    assert.equal(authStore.getSession("grimmory").password, undefined);
     assert.equal(root.innerHTML.includes('id="lrs-setup-drawer"'), false);
     assert.equal(runtime.getSettings().grimmoryUrl, "https://books.example.com");
     assert.equal(env.mockLogseq.settings.grimmoryUrl, ""); // async IPC hasn't landed yet
@@ -786,6 +844,7 @@ test("saveQuickSetup checks grimmory result specifically and avoids clearing fre
     t.mock.timers.tick(600);
     await Promise.resolve();
     assert.equal(env.mockLogseq.settings.grimmoryUrl, "https://books.example.com");
+    assert.equal(env.mockLogseq.settings.grimmoryPassword, "");
     assert.equal(grimmorySettingsCleared, 2);
     runtime.clearTimers();
   } finally {
@@ -884,17 +943,22 @@ test("saveQuickSetup uses plain-English fallback error when connection fails wit
       id: "grimmory",
       name: "Grimmory",
       kind: "remote",
-      isConfigured: (s) => Boolean(s.grimmoryUrl && s.grimmoryUsername && s.grimmoryPassword),
+      isConfigured: (s, session) => Boolean(s.grimmoryUrl && session && session.accessToken),
+      async signIn() {
+        return { ok: false };
+      },
       async testConnection() {
         return { ok: false };
       }
     };
+    const { store: authStore } = createMemoryAuthStore();
     const env = createBaseMockLogseq({ grimmoryUrl: "", grimmoryUsername: "", grimmoryPassword: "" });
     const runtime = createRuntime({
       logseq: env.mockLogseq,
       registry: createIsolatedRegistry([fakeGrimmory]),
       engine,
-      ui
+      ui,
+      authStore
     });
     runtime.start();
 
@@ -1052,19 +1116,19 @@ test("first-time saveQuickSetup succeeds immediately with async void updateSetti
       id: "grimmory",
       name: "Grimmory",
       kind: "remote",
-      isConfigured: (s) => Boolean(s.grimmoryUrl && s.grimmoryUsername && s.grimmoryPassword),
-      async testConnection({ settings }) {
-        return {
-          ok: settings.grimmoryPassword === "first-pass",
-          bookCount: 1,
-          entryCount: 3
-        };
+      authType: "login-refresh",
+      isConfigured: (s, session) => Boolean(s.grimmoryUrl && session && session.accessToken),
+      async signIn({ url, username, password }) {
+        return password === "first-pass"
+          ? { ok: true, session: { baseUrl: url, username, accessToken: "tok-first", refreshToken: "ref-first" } }
+          : { ok: false, error: "Bad password" };
       },
-      async fetch({ settings }) {
+      async fetch({ settings, session }) {
         fetchSeenCreds = {
           url: settings.grimmoryUrl,
           username: settings.grimmoryUsername,
-          password: settings.grimmoryPassword
+          token: session && session.accessToken,
+          passwordInSettings: settings.grimmoryPassword
         };
         return [
           {
@@ -1075,6 +1139,7 @@ test("first-time saveQuickSetup succeeds immediately with async void updateSetti
       }
     };
 
+    const { store: authStore } = createMemoryAuthStore();
     const env = createBaseMockLogseq({
       grimmoryUrl: "",
       grimmoryUsername: "",
@@ -1092,7 +1157,8 @@ test("first-time saveQuickSetup succeeds immediately with async void updateSetti
       logseq: env.mockLogseq,
       registry: createIsolatedRegistry([fakeGrimmory]),
       engine,
-      ui
+      ui,
+      authStore
     });
     runtime.start();
 
@@ -1107,25 +1173,26 @@ test("first-time saveQuickSetup succeeds immediately with async void updateSetti
     assert.equal(root.innerHTML.includes('id="lrs-setup-drawer"'), false);
 
     // Before the 10ms async IPC finishes, mockLogseq.settings is still blank,
-    // but runtime.getSettings() and immediate runRemoteSync() MUST see the new credentials!
+    // but runtime.getSettings() sees non-secret URL/username and authStore holds the session!
     assert.equal(env.mockLogseq.settings.grimmoryUrl, "");
     assert.equal(runtime.getSettings().grimmoryUrl, "https://books.example.com");
     assert.equal(runtime.getSettings().grimmoryUsername, "new-user");
-    assert.equal(runtime.getSettings().grimmoryPassword, "first-pass");
+    assert.equal(runtime.getSettings().grimmoryPassword, "");
 
     const syncRes = await runtime.runRemoteSync({ silent: false });
     assert.equal(syncRes.added, 1);
     assert.deepEqual(fetchSeenCreds, {
       url: "https://books.example.com",
       username: "new-user",
-      password: "first-pass"
+      token: "tok-first",
+      passwordInSettings: ""
     });
 
-    // After async IPC fires, mockLogseq.settings catches up and override clears cleanly
+    // After async IPC fires, mockLogseq.settings catches up and password stays empty
     t.mock.timers.tick(600);
     await Promise.resolve();
     assert.equal(env.mockLogseq.settings.grimmoryUrl, "https://books.example.com");
-    assert.equal(env.mockLogseq.settings.grimmoryPassword, "first-pass");
+    assert.equal(env.mockLogseq.settings.grimmoryPassword, "");
     runtime.clearTimers();
   } finally {
     globalThis.document = prevDoc;
@@ -1145,39 +1212,43 @@ test("saveQuickSetup Update Login tests NEW credentials (not old) and preserves 
       id: "grimmory",
       name: "Grimmory",
       kind: "remote",
-      isConfigured: (s) => Boolean(s.grimmoryUrl && s.grimmoryUsername && s.grimmoryPassword),
+      authType: "login-refresh",
+      isConfigured: (s, session) => Boolean(s.grimmoryUrl && session && session.accessToken),
       onSettingsChanged() {
         cachedToken = null;
       },
-      async testConnection({ settings }) {
+      async signIn({ url, username, password }) {
         testedCreds.push({
-          url: settings.grimmoryUrl,
-          username: settings.grimmoryUsername,
-          password: settings.grimmoryPassword,
+          url,
+          username,
+          password,
           hadCachedToken: Boolean(cachedToken)
         });
-        if (settings.grimmoryUsername === "new-user" && settings.grimmoryPassword === "new-good") {
+        if (username === "new-user" && password === "new-good") {
           cachedToken = "new-token";
-          return { ok: true, bookCount: 1, entryCount: 2 };
+          return { ok: true, session: { baseUrl: url, username, accessToken: "new-token", refreshToken: "new-ref" } };
         }
         return { ok: false, error: "401 Unauthorized" };
       }
     };
 
+    const { store: authStore } = createMemoryAuthStore();
+    authStore.setSession("grimmory", { baseUrl: "https://old.example.com", username: "old-user", accessToken: "old-token", refreshToken: "old-ref" }, { persist: true });
     const env = createBaseMockLogseq({
       grimmoryUrl: "https://old.example.com",
       grimmoryUsername: "old-user",
-      grimmoryPassword: "old-password"
+      grimmoryPassword: ""
     });
     const runtime = createRuntime({
       logseq: env.mockLogseq,
       registry: createIsolatedRegistry([fakeGrimmory]),
       engine,
-      ui
+      ui,
+      authStore
     });
     runtime.start();
 
-    // Fail update login -> tests new creds with cleared token cache, keeps old creds, no toast or #lrs-errors
+    // Fail update login -> tests new creds with cleared token cache, keeps old creds & session, no toast or #lrs-errors
     await runtime.saveQuickSetup({
       url: "https://new.example.com",
       username: "new-user",
@@ -1191,12 +1262,12 @@ test("saveQuickSetup Update Login tests NEW credentials (not old) and preserves 
     });
     assert.equal(env.mockLogseq.settings.grimmoryUrl, "https://old.example.com");
     assert.equal(env.mockLogseq.settings.grimmoryUsername, "old-user");
-    assert.equal(env.mockLogseq.settings.grimmoryPassword, "old-password");
+    assert.equal(authStore.getSession("grimmory").accessToken, "old-token");
     assert.ok(root.innerHTML.includes("401 Unauthorized"));
     assert.equal(root.innerHTML.includes('id="lrs-errors"'), false);
     assert.equal(env.messages.length, 0);
 
-    // Succeed update login -> persists new creds
+    // Succeed update login -> persists new URL/username and rotates session in authStore
     await runtime.saveQuickSetup({
       url: "https://new.example.com",
       username: "new-user",
@@ -1206,7 +1277,8 @@ test("saveQuickSetup Update Login tests NEW credentials (not old) and preserves 
     await Promise.resolve();
     assert.equal(env.mockLogseq.settings.grimmoryUrl, "https://new.example.com");
     assert.equal(env.mockLogseq.settings.grimmoryUsername, "new-user");
-    assert.equal(env.mockLogseq.settings.grimmoryPassword, "new-good");
+    assert.equal(env.mockLogseq.settings.grimmoryPassword, "");
+    assert.equal(authStore.getSession("grimmory").accessToken, "new-token");
     runtime.clearTimers();
   } finally {
     globalThis.document = prevDoc;
@@ -1224,13 +1296,15 @@ test("saveQuickSetup blocks non-localhost http:// unless allowInsecureHttp is en
       id: "grimmory",
       name: "Grimmory",
       kind: "remote",
-      isConfigured: (s) => Boolean(s.grimmoryUrl && s.grimmoryUsername && s.grimmoryPassword),
-      async testConnection() {
+      authType: "login-refresh",
+      isConfigured: (s, session) => Boolean(s.grimmoryUrl && session && session.accessToken),
+      async signIn({ url, username }) {
         testCalls++;
-        return { ok: true, bookCount: 0, entryCount: 0 };
+        return { ok: true, session: { baseUrl: url, username, accessToken: "t", refreshToken: "r" } };
       }
     };
 
+    const { store: authStore } = createMemoryAuthStore();
     const env = createBaseMockLogseq({
       grimmoryUrl: "",
       grimmoryUsername: "",
@@ -1241,7 +1315,8 @@ test("saveQuickSetup blocks non-localhost http:// unless allowInsecureHttp is en
       logseq: env.mockLogseq,
       registry: createIsolatedRegistry([fakeGrimmory]),
       engine,
-      ui
+      ui,
+      authStore
     });
     runtime.start();
 
@@ -1255,7 +1330,7 @@ test("saveQuickSetup blocks non-localhost http:// unless allowInsecureHttp is en
     assert.equal(env.mockLogseq.settings.grimmoryUrl, "");
     assert.ok(root.innerHTML.includes("https://"));
     assert.match(root.innerHTML, /Allow insecure HTTP connections/i);
-    assert.match(root.innerHTML, /under Automatic Sync &amp; Safety in Settings/i);
+    assert.match(root.innerHTML, /under Automatic Sync &amp; Safety \(Library Servers Only\) in Settings/i);
 
     // Allowed when allowInsecureHttp is true
     env.mockLogseq.settings.allowInsecureHttp = true;
@@ -1502,7 +1577,9 @@ test("importFilesWithAdapter dry-run previews without writing and confirmPending
 
   assert.equal(preview.sourceType, "file");
   assert.equal(preview.adapterId, "libby");
-  assert.equal(preview.confirmLabel, "Confirm & Import");
+  assert.equal(preview.confirmLabel, "Import 1 Note (1 Book)");
+  assert.equal(preview.sourceLabel, "Libby (Reading Journey) (preview.json)");
+  assert.equal(preview.graphName, "Demo");
   assert.equal(preview.totalAdded, 1);
   assert.equal(preview.totalUpdated, 0);
   assert.equal(env.writeOps.length, 0);
@@ -1878,11 +1955,10 @@ test("SETTINGS_SCHEMA and command palette use Wave 2 novice-friendly copy", () =
   assert.match(byKey.get("quoteStyle").description, /Logseq Database and Markdown graphs/i);
   assert.match(byKey.get("quoteTag").description, /Logseq Database graph/i);
   assert.match(byKey.get("linkNewHighlightsInJournal").description, /grouped 'Reading Sync' parent block/i);
-  assert.match(byKey.get("createMissingMetadataProperties").description, /Database properties/i);
+  assert.equal(byKey.get("createMissingMetadataProperties").description.includes("Database properties"), true);
   assert.doesNotMatch(byKey.get("createMissingMetadataProperties").description, /\bDB properties\b/i);
-  assert.doesNotMatch(byKey.get("grimmoryPassword").description, /plaintext|masked/i);
-  assert.match(byKey.get("grimmoryPassword").description, /Set Up Grimmory/i);
-  assert.match(byKey.get("grimmoryPassword").description, /Saved unencrypted on this computer/i);
+  assert.equal(byKey.has("grimmoryPassword"), false);
+  assert.match(byKey.get("remoteConnectionsHeading").description, /never stored in Logseq settings/i);
 
   const commands = [];
   const env = createBaseMockLogseq();
@@ -1905,14 +1981,24 @@ test("SETTINGS_SCHEMA and command palette use Wave 2 novice-friendly copy", () =
   runtime.clearTimers();
 });
 
-test("static check: index.html loads all 8 adapters in specificity order with readwise-csv.js strictly last", () => {
+test("static check: index.html loads auth-store, all 6 remote adapters, and all 7 file adapters with readwise-csv.js strictly last", () => {
   const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
+  const modelIdx = html.indexOf("./src/model.js");
+  const authIdx = html.indexOf("./src/auth-store.js");
+  const registryIdx = html.indexOf("./src/adapters/registry.js");
+  assert.ok(modelIdx > 0 && authIdx > modelIdx && registryIdx > authIdx, "auth-store.js must load after model.js and before registry.js");
+
   const matches = Array.from(html.matchAll(/<script\s+src="\.\/src\/adapters\/([^"]+\.js)"><\/script>/g)).map(
     (m) => m[1]
   );
   assert.deepEqual(matches, [
     "registry.js",
     "grimmory.js",
+    "readwise.js",
+    "kavita.js",
+    "wallabag.js",
+    "karakeep.js",
+    "webdav.js",
     "kindle.js",
     "koreader.js",
     "kobo.js",
@@ -1923,7 +2009,9 @@ test("static check: index.html loads all 8 adapters in specificity order with re
   ]);
   const lastAdapterIdx = html.indexOf("readwise-csv.js");
   const engineIdx = html.indexOf("sync-engine.js");
-  assert.ok(lastAdapterIdx > 0 && engineIdx > lastAdapterIdx);
+  const uiIdx = html.indexOf("src/ui.js");
+  const indexIdx = html.indexOf("./index.js");
+  assert.ok(lastAdapterIdx > 0 && engineIdx > lastAdapterIdx && uiIdx > engineIdx && indexIdx > uiIdx);
 });
 
 test("SETTINGS_SCHEMA includes skipDeletedEntries under Automatic Sync & Safety", () => {
@@ -2165,7 +2253,7 @@ test("ignoredBooks persistence, preview ignore/clear buttons, and selectedBookId
     assert.equal(preview.syncedBooks.length, 2);
     checkboxA.checked = false;
     listeners.get("cb-a:change")();
-    assert.match(confirmBtn.textContent, /1\/2/);
+    assert.equal(confirmBtn.textContent, "Sync 1 Note (1 Book)");
     assert.match(totalsEl.textContent, /1 of 2 books selected/);
     assert.match(totalsEl.textContent, /1 new/);
 
@@ -2546,15 +2634,32 @@ test("unified file selector updates guide and accept attribute and triggers unif
 test("DOM contract: ui.renderPanelHtml emits exact attributes/IDs read by index.js", () => {
   const html = ui.renderPanelHtml({
     busy: false,
+    activeTab: "files",
+    selectedServerId: "grimmory",
+    autoSyncNotice: "Background auto-sync is on (every 30 min)",
     statusText: "Ready",
     skipDeletedEntries: true,
-    remoteAdapters: [],
+    remoteAdapters: [
+      {
+        id: "grimmory",
+        name: "Grimmory",
+        configured: false,
+        shortDescription: "Self-hosted ebook server",
+        authType: "login-refresh",
+        connectionLabel: "",
+        authStatusLabel: "Not connected",
+        sessionExpired: false,
+        hasCursor: false
+      }
+    ],
     fileAdapters: [
       { id: "kindle", name: "Kindle", fileAccept: ".txt", exportGuide: "Export My Clippings.txt" },
       { id: "readwise-csv", name: "CSV / Universal Export", fileAccept: ".csv", exportGuide: "Export CSV" }
     ],
     preview: {
       sourceType: "remote",
+      sourceLabel: "Grimmory Server",
+      graphName: "Demo",
       syncedBooks: [
         {
           externalBookId: "book-42",
@@ -2562,6 +2667,14 @@ test("DOM contract: ui.renderPanelHtml emits exact attributes/IDs read by index.
           added: 2,
           updated: 0,
           unchanged: 1,
+          selected: true
+        },
+        {
+          externalBookId: "book-43",
+          title: "Foundation",
+          added: 1,
+          updated: 0,
+          unchanged: 0,
           selected: true
         }
       ]
@@ -2571,14 +2684,43 @@ test("DOM contract: ui.renderPanelHtml emits exact attributes/IDs read by index.
   assert.match(html, /class="lrs-preview-checkbox"[^>]*data-preview-book-id="book-42"/);
   assert.match(html, /class="lrs-preview-ignore-btn"[^>]*data-ignore-book-id="book-42"/);
   assert.match(html, /data-ignore-book-title="Dune"/);
+  assert.match(html, /id="lrs-preview-select-all"/);
+  assert.match(html, /id="lrs-preview-dismiss-btn"/);
+  assert.match(html, /id="lrs-confirm-sync-btn"[^>]*>Sync 3 Notes \(2 Books\)</);
   assert.match(html, /id="lrs-file-input-unified"/);
+  assert.match(html, /id="lrs-folder-input-unified"/);
   assert.match(html, /id="lrs-reset-tombstones-btn"/);
   assert.match(html, /class="lrs-preview-totals"/);
-  assert.match(
-    html,
-    /Auto-detects files from Kindle and CSV spreadsheets\. Pick one or more files to preview\./
-  );
-  assert.doesNotMatch(html, /CSV \/ Universal Export exports/);
+  assert.match(html, /Source: Grimmory Server/);
+  assert.match(html, /Graph: Demo/);
+
+  // Verify idle panel emits tabs, dropzone, folder button, and server picker
+  const idleHtml = ui.renderPanelHtml({
+    busy: false,
+    activeTab: "files",
+    selectedServerId: "grimmory",
+    autoSyncNotice: "Background auto-sync is on (every 30 min)",
+    statusText: "Ready",
+    remoteAdapters: [
+      {
+        id: "grimmory",
+        name: "Grimmory",
+        configured: false,
+        shortDescription: "Self-hosted ebook server"
+      }
+    ],
+    fileAdapters: [
+      { id: "kindle", name: "Kindle", fileAccept: ".txt", exportGuide: "Export My Clippings.txt" },
+      { id: "readwise-csv", name: "CSV / Universal Export", fileAccept: ".csv", exportGuide: "Export CSV" }
+    ]
+  });
+  assert.match(idleHtml, /id="lrs-tab-files"/);
+  assert.match(idleHtml, /id="lrs-tab-server"/);
+  assert.match(idleHtml, /id="lrs-dropzone"/);
+  assert.match(idleHtml, /id="lrs-import-folder-btn"/);
+  assert.match(idleHtml, /id="lrs-server-picker"/);
+  assert.match(idleHtml, /id="lrs-server-picker-desc"/);
+  assert.match(idleHtml, /Background auto-sync is on \(every 30 min\)/);
 });
 
 test("uiState.skipDeletedEntries toggles #lrs-reset-tombstones-btn on and off with settings", async (t) => {
@@ -2734,7 +2876,7 @@ test("triggerFilePicker reuses #lrs-file-input-unified and routes selected Kindl
 
     await unifiedInput.onchange();
     assert.ok(root.innerHTML.includes("Kindle Picker Book"));
-    assert.ok(root.innerHTML.includes("Confirm &amp; Import"));
+    assert.ok(root.innerHTML.includes("Import 1 Note (1 Book)"));
 
     // Verify auto-detect guide copy matches src/ui.js verbatim
     capturedModel.openFilePicker("auto");
@@ -2814,4 +2956,943 @@ test("syncCurrentBook matches DB-namespaced reading-sync-id and gives clear feed
   assert.equal(env.messages.some((m) => /0 added, 0 updated, 0 unchanged/i.test(m.msg)), false);
 
   runtime.clearTimers();
+});
+
+
+test("two-tab state defaults based on configured remotes, persists in localStorage, and switches with Arrow keys", () => {
+  const store = new Map();
+  const restoreLS = withMockLocalStorage(store);
+  const prevDoc = globalThis.document;
+  const listeners = new Map();
+  const focused = [];
+  const root = { innerHTML: "" };
+  const styleEl = { id: "", textContent: "" };
+
+  const tabFiles = {
+    id: "lrs-tab-files",
+    addEventListener: (ev, fn) => listeners.set(`files:${ev}`, fn),
+    focus: () => focused.push("lrs-tab-files")
+  };
+  const tabServer = {
+    id: "lrs-tab-server",
+    addEventListener: (ev, fn) => listeners.set(`server:${ev}`, fn),
+    focus: () => focused.push("lrs-tab-server")
+  };
+  const syncBtn = {
+    id: "lrs-sync-btn",
+    focus: () => focused.push("lrs-sync-btn")
+  };
+
+  globalThis.document = {
+    activeElement: null,
+    head: { appendChild() {} },
+    documentElement: { setAttribute() {} },
+    getElementById(id) {
+      if (id === "lrs-root") return root;
+      if (id === "lrs-iframe-styles") return styleEl;
+      if (id === "lrs-tab-files") return tabFiles;
+      if (id === "lrs-tab-server") return tabServer;
+      if (id === "lrs-sync-btn") return syncBtn;
+      return null;
+    },
+    querySelectorAll: () => [],
+    createElement: () => ({ id: "", textContent: "", setAttribute() {} }),
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  try {
+    // No remote configured -> defaults to "files"
+    const env1 = createBaseMockLogseq({ grimmoryEnabled: false });
+    const rt1 = createRuntime({
+      logseq: env1.mockLogseq,
+      registry: createIsolatedRegistry([]),
+      engine,
+      ui
+    });
+    rt1.start();
+    assert.equal(store.get("logseq-reading-sync:ui:v1:activeTab"), undefined);
+    rt1.openPanel();
+    // focusPrimaryPanelControl MUST NOT focus #lrs-sync-btn
+    assert.equal(focused[focused.length - 1], "lrs-tab-files");
+    assert.equal(focused.includes("lrs-sync-btn"), false);
+
+    // Click server tab -> persisted
+    listeners.get("server:click")();
+    assert.equal(store.get("logseq-reading-sync:ui:v1:activeTab"), "server");
+
+    // ArrowLeft switches back to files tab and focuses it
+    listeners.get("server:keydown")({ key: "ArrowLeft", preventDefault() {} });
+    assert.equal(store.get("logseq-reading-sync:ui:v1:activeTab"), "files");
+    assert.equal(focused[focused.length - 1], "lrs-tab-files");
+    rt1.clearTimers();
+
+    // Fresh runtime with configured remote and NO saved tab -> defaults to "server"
+    store.clear();
+    focused.length = 0;
+    const configuredRemote = {
+      id: "cfg-remote",
+      name: "CfgRemote",
+      kind: "remote",
+      isConfigured: () => true,
+      async fetch() { return []; }
+    };
+    const env2 = createBaseMockLogseq();
+    const rt2 = createRuntime({
+      logseq: env2.mockLogseq,
+      registry: createIsolatedRegistry([configuredRemote]),
+      engine,
+      ui
+    });
+    rt2.start();
+    rt2.openPanel();
+    assert.equal(focused[focused.length - 1], "lrs-tab-server");
+    assert.equal(focused.includes("lrs-sync-btn"), false);
+    rt2.clearTimers();
+  } finally {
+    globalThis.document = prevDoc;
+    restoreLS();
+  }
+});
+
+test("Discard Preview clears pending payloads and shows calm status message; Select All toggles all books", async () => {
+  const prevDoc = globalThis.document;
+  const listeners = new Map();
+  const root = { innerHTML: "" };
+  const styleEl = { id: "", textContent: "" };
+  const totalsEl = { textContent: "" };
+  const confirmBtn = { disabled: false, textContent: "", addEventListener() {} };
+  const selectAll = {
+    checked: true,
+    indeterminate: false,
+    addEventListener: (ev, fn) => listeners.set(`all:${ev}`, fn)
+  };
+  const cbA = {
+    checked: true,
+    getAttribute: (k) => (k === "data-preview-book-id" ? "libby:book:b:1" : null),
+    addEventListener: (ev, fn) => listeners.set(`cbA:${ev}`, fn)
+  };
+  const cbB = {
+    checked: true,
+    getAttribute: (k) => (k === "data-preview-book-id" ? "libby:book:b:2" : null),
+    addEventListener: (ev, fn) => listeners.set(`cbB:${ev}`, fn)
+  };
+  const dismissBtn = {
+    addEventListener: (ev, fn) => listeners.set(`dismiss:${ev}`, fn)
+  };
+
+  globalThis.document = {
+    activeElement: null,
+    head: { appendChild() {} },
+    documentElement: { setAttribute() {} },
+    getElementById(id) {
+      if (id === "lrs-root") return root;
+      if (id === "lrs-iframe-styles") return styleEl;
+      if (id === "lrs-preview-dismiss-btn") return dismissBtn;
+      if (id === "lrs-preview-select-all") return selectAll;
+      if (id === "lrs-confirm-sync-btn") return confirmBtn;
+      return null;
+    },
+    querySelector: (sel) => (sel === ".lrs-preview-totals" ? totalsEl : null),
+    querySelectorAll: (sel) => (sel === ".lrs-preview-checkbox" ? [cbA, cbB] : []),
+    createElement: () => ({ id: "", textContent: "", setAttribute() {} }),
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  try {
+    const env = createBaseMockLogseq({ grimmoryEnabled: false });
+    const rt = createRuntime({ logseq: env.mockLogseq, registry, engine, ui });
+    rt.start();
+
+    const json1 = JSON.stringify({
+      title: { text: "Book Alpha", titleId: "b:1" },
+      highlights: [{ chapter: "Ch 1", quote: "Alpha quote" }]
+    });
+    const json2 = JSON.stringify({
+      title: { text: "Book Beta", titleId: "b:2" },
+      highlights: [{ chapter: "Ch 1", quote: "Beta quote" }]
+    });
+    await rt.importFilesWithAdapter(
+      "libby",
+      [
+        { name: "alpha.json", size: json1.length, text: async () => json1 },
+        { name: "beta.json", size: json2.length, text: async () => json2 }
+      ],
+      { dryRun: true }
+    );
+
+    // Uncheck Select All -> disables confirm button
+    selectAll.checked = false;
+    listeners.get("all:change")();
+    assert.equal(cbA.checked, false);
+    assert.equal(cbB.checked, false);
+    assert.equal(confirmBtn.disabled, true);
+    assert.equal(confirmBtn.textContent, "No books selected");
+
+    // Re-check Select All -> enables confirm button with exact count label
+    selectAll.checked = true;
+    listeners.get("all:change")();
+    assert.equal(cbA.checked, true);
+    assert.equal(cbB.checked, true);
+    assert.equal(confirmBtn.disabled, false);
+    assert.equal(confirmBtn.textContent, "Import 2 Notes (2 Books)");
+
+    // Click Discard Preview -> calm message, zero writes
+    listeners.get("dismiss:click")();
+    assert.ok(root.innerHTML.includes("Preview discarded — no changes were made to Logseq."));
+    assert.equal(env.writeOps.length, 0);
+    rt.clearTimers();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("autoSyncNotice reflects startup and interval settings accurately", () => {
+  const { computeAutoSyncNotice } = require("../index");
+  assert.equal(computeAutoSyncNotice({ autoSyncOnStartup: false, autoSyncIntervalMinutes: 0 }), "");
+  assert.equal(
+    computeAutoSyncNotice({ autoSyncOnStartup: true, autoSyncIntervalMinutes: 0 }),
+    "Startup auto-sync is on"
+  );
+  assert.equal(
+    computeAutoSyncNotice({ autoSyncOnStartup: false, autoSyncIntervalMinutes: 30 }),
+    "Background auto-sync is on (every 30 min)"
+  );
+  assert.equal(
+    computeAutoSyncNotice({ autoSyncOnStartup: true, autoSyncIntervalMinutes: 60 }),
+    "Background auto-sync is on (startup + every 60 min)"
+  );
+});
+
+test("multi-server saveQuickSetup, signOutAdapter, SESSION_EXPIRED, and beforeunload memory wipe", async () => {
+  const { doc, root } = createMockDocument();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    const { store: authStore } = createMemoryAuthStore();
+    let signOutCalled = 0;
+    let expireNext = false;
+    let beforeUnloadFn = null;
+    const updatePatches = [];
+
+    const kavitaMock = {
+      id: "kavita",
+      name: "Kavita",
+      kind: "remote",
+      authType: "api-token",
+      shortDescription: "Kavita server",
+      quickSetup: {
+        title: "Connect Kavita",
+        defaultKeepSignedIn: true,
+        fields: [
+          { id: "url", label: "URL", type: "url", required: true },
+          { id: "apiKey", label: "API Key", type: "password", required: true, secret: true }
+        ]
+      },
+      isConfigured: (s, session) => Boolean(s.kavitaUrl && session && session.apiKey),
+      async signIn({ credentials }) {
+        return { ok: true, session: { baseUrl: credentials.url, apiKey: credentials.apiKey } };
+      },
+      async signOut() {
+        signOutCalled++;
+      },
+      async fetch({ session, onSessionUpdated }) {
+        if (expireNext) {
+          const err = new Error("Session expired.");
+          err.code = "SESSION_EXPIRED";
+          throw err;
+        }
+        assert.equal(session.apiKey, "kav-secret-key");
+        onSessionUpdated({ refreshedAt: "2026-01-01" });
+        return {
+          payloads: [
+            {
+              book: model.normalizeBook({ sourceId: "kavita", externalBookId: "k:1", title: "Kavita Book" }),
+              entries: [model.normalizeEntry({ sourceId: "kavita", syncId: "k:H:1", text: "Hi" })]
+            }
+          ],
+          nextCursor: "2026-01-01T00:00:00.000Z"
+        };
+      }
+    };
+
+    const webdavMock = {
+      id: "webdav",
+      name: "WebDAV Folder",
+      kind: "remote",
+      authType: "webdav",
+      shortDescription: "WebDAV sync",
+      quickSetup: {
+        title: "Connect WebDAV",
+        defaultKeepSignedIn: false,
+        fields: [
+          { id: "url", label: "URL", type: "url", required: true },
+          { id: "username", label: "Username", type: "text", required: true },
+          { id: "password", label: "Password", type: "password", required: true, secret: true }
+        ]
+      },
+      isConfigured: (s, session) => Boolean(s.webdavUrl && session && session.password),
+      async signIn({ credentials }) {
+        return {
+          ok: true,
+          session: { baseUrl: credentials.url, username: credentials.username, password: credentials.password }
+        };
+      },
+      async fetch() { return []; }
+    };
+
+    const env = createBaseMockLogseq({ grimmoryEnabled: false, grimmoryPassword: "" });
+    env.mockLogseq.updateSettings = async (patch) => {
+      updatePatches.push(patch);
+      env.mockLogseq.settings = { ...env.mockLogseq.settings, ...patch };
+    };
+    env.mockLogseq.beforeunload = (fn) => {
+      beforeUnloadFn = fn;
+    };
+
+    const rt = createRuntime({
+      logseq: env.mockLogseq,
+      registry: createIsolatedRegistry([kavitaMock, webdavMock]),
+      engine,
+      ui,
+      authStore
+    });
+    rt.start();
+
+    // Sign in to Kavita -> ONLY kavitaEnabled + kavitaUrl saved to Logseq settings, NO apiKey!
+    await rt.saveQuickSetup("kavita", { url: "https://kavita.example.com", apiKey: "kav-secret-key" }, true);
+    assert.deepEqual(updatePatches[0], { kavitaEnabled: true, kavitaUrl: "https://kavita.example.com" });
+    assert.equal(authStore.getSession("kavita").apiKey, "kav-secret-key");
+    assert.equal(authStore.hasPersistedSession("kavita"), true);
+
+    // Sign in to WebDAV with keepSignedIn: false -> allows basic secret in memory ONLY
+    await rt.saveQuickSetup(
+      "webdav",
+      { url: "https://dav.example.com/books", username: "u", password: "app-password" },
+      false
+    );
+    assert.deepEqual(updatePatches[1], { webdavEnabled: true, webdavUrl: "https://dav.example.com/books" });
+    assert.equal(authStore.getSession("webdav").password, "app-password");
+    assert.equal(authStore.hasPersistedSession("webdav"), false);
+
+    // Sync Kavita -> passes session & onSessionUpdated
+    const res1 = await rt.runRemoteSync({ adapterId: "kavita", silent: false });
+    assert.equal(res1.added, 1);
+    assert.equal(authStore.getSession("kavita").refreshedAt, "2026-01-01");
+
+    // Trigger SESSION_EXPIRED
+    expireNext = true;
+    await rt.runRemoteSync({ adapterId: "kavita", silent: false });
+    assert.ok(root.innerHTML.includes("Session expired — sign in again"));
+
+    // Sign out Kavita -> clears session & expired flag, calls signOut, shows friendly message
+    await rt.signOutAdapter("kavita");
+    assert.equal(signOutCalled, 1);
+    assert.equal(authStore.getSession("kavita"), null);
+    assert.ok(root.innerHTML.includes("Signed out of Kavita."));
+
+    // Re-sign in to Kavita, then trigger beforeunload -> wipes RAM, keeps persisted session!
+    await rt.saveQuickSetup("kavita", { url: "https://kavita.example.com", apiKey: "kav-secret-key" }, true);
+    await beforeUnloadFn();
+    assert.equal(authStore.hasPersistedSession("kavita"), true);
+    assert.equal(authStore.hasPersistedSession("webdav"), false);
+    assert.equal(authStore.getSession("webdav"), null);
+    rt.clearTimers();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("legacy grimmoryPassword auto-migrates to refresh-token session and scrubs settings", async () => {
+  const { store: authStore } = createMemoryAuthStore();
+  let signInArgs = null;
+  const scrubPatches = [];
+
+  const mockGrimmory = {
+    id: "grimmory",
+    name: "Grimmory",
+    kind: "remote",
+    authType: "login-refresh",
+    isConfigured: (s, session) => Boolean(s.grimmoryUrl && session && session.refreshToken),
+    async signIn(ctx) {
+      signInArgs = { url: ctx.url, username: ctx.username, password: ctx.password };
+      return {
+        ok: true,
+        session: {
+          baseUrl: ctx.url,
+          username: ctx.username,
+          accessToken: "migrated-acc",
+          refreshToken: "migrated-ref"
+        }
+      };
+    },
+    async fetch({ session }) {
+      assert.equal(session.accessToken, "migrated-acc");
+      return [];
+    }
+  };
+
+  const env = createBaseMockLogseq({
+    grimmoryUrl: "https://books.example.com",
+    grimmoryUsername: "reader",
+    grimmoryPassword: "legacy-plaintext-password"
+  });
+  env.mockLogseq.updateSettings = async (patch) => {
+    scrubPatches.push(patch);
+    env.mockLogseq.settings = { ...env.mockLogseq.settings, ...patch };
+  };
+
+  const rt = createRuntime({
+    logseq: env.mockLogseq,
+    registry: createIsolatedRegistry([mockGrimmory]),
+    engine,
+    ui,
+    authStore
+  });
+  await rt.runRemoteSync({ silent: false });
+
+  assert.deepEqual(signInArgs, {
+    url: "https://books.example.com",
+    username: "reader",
+    password: "legacy-plaintext-password"
+  });
+  assert.equal(authStore.hasPersistedSession("grimmory"), true);
+  assert.equal(authStore.getSession("grimmory").refreshToken, "migrated-ref");
+  assert.equal(authStore.getSession("grimmory").password, undefined);
+  assert.deepEqual(scrubPatches, [{ grimmoryPassword: "" }]);
+  assert.equal(env.mockLogseq.settings.grimmoryPassword, "");
+  rt.clearTimers();
+});
+
+test("folder noise filtering skips ebooks/media/system files and imports KOReader .lua sidecar", async () => {
+  const { filterFolderFiles } = require("../index");
+  const sampleFiles = [
+    { name: "Dune.epub", size: 28 * 1024 * 1024, text: async () => "" },
+    { name: "cover.jpg", size: 1000, text: async () => "" },
+    { name: ".DS_Store", size: 512, text: async () => "" },
+    { name: "book.pdf", size: 40 * 1024 * 1024, text: async () => "" },
+    { name: "metadata.epub.lua", size: 500, text: async () => "return {}" }
+  ];
+  const filtered = filterFolderFiles(sampleFiles);
+  assert.equal(filtered.skippedCount, 4);
+  assert.deepEqual(
+    filtered.kept.map((f) => f.name),
+    ["metadata.epub.lua"]
+  );
+
+  const luaText = `return {
+    ["doc_props"] = {
+      ["title"] = "Folder Sidecar Book",
+      ["authors"] = "Frank Herbert",
+    },
+    ["annotations"] = {
+      [1] = {
+        ["chapter"] = "Chapter 1",
+        ["text"] = "Fear is the mind-killer.",
+        ["note"] = "Classic quote",
+        ["datetime"] = "2026-01-02 12:00:00",
+      },
+    },
+  }`;
+
+  const env = createBaseMockLogseq({ grimmoryEnabled: false });
+  const rt = createRuntime({ logseq: env.mockLogseq, registry, engine, ui });
+  rt.start();
+
+  const preview = await rt.handleFolderOrDropImport(
+    [
+      { name: "HugeBook.epub", size: 30 * 1024 * 1024, text: async () => { throw new Error("should not be read!"); } },
+      { name: "cover.png", size: 1000, text: async () => { throw new Error("should not be read!"); } },
+      { name: "metadata.epub.lua", webkitRelativePath: "Dune.sdr/metadata.epub.lua", size: luaText.length, text: async () => luaText }
+    ],
+    { fromFolder: true }
+  );
+
+  assert.equal(preview.skippedNoiseFiles, 2);
+  assert.equal(preview.booksProcessed, 1);
+  assert.equal(preview.added, 1);
+  assert.equal(preview.errors.length, 0);
+  rt.clearTimers();
+});
+
+test("Wave 4: #lrs-setup-keep-signed-in live toggle updates trust note, keepSignedIn state, and hasSavedPassword scoping", async () => {
+  const prevDoc = globalThis.document;
+  const listeners = new Map();
+  const root = { innerHTML: "" };
+  const styleEl = { id: "", textContent: "" };
+  const trustNoteEl = { textContent: "" };
+  const keepEl = {
+    checked: true,
+    addEventListener: (ev, fn) => listeners.set(`keep:${ev}`, fn)
+  };
+  const openSetupBtn = {
+    textContent: "",
+    getAttribute: (k) => (k === "data-setup-adapter-id" ? "readest" : null),
+    setAttribute() {},
+    addEventListener: (ev, fn) => listeners.set(`open:${ev}`, fn)
+  };
+  const pickerDescEl = { textContent: "" };
+  const serverPicker = {
+    value: "readest",
+    addEventListener: (ev, fn) => listeners.set(`picker:${ev}`, fn)
+  };
+
+  globalThis.document = {
+    activeElement: null,
+    head: { appendChild() {} },
+    documentElement: { setAttribute() {} },
+    getElementById(id) {
+      if (id === "lrs-root") return root;
+      if (id === "lrs-iframe-styles") return styleEl;
+      if (id === "lrs-setup-keep-signed-in") return keepEl;
+      if (id === "lrs-setup-trust-note") return trustNoteEl;
+      if (id === "lrs-open-setup-btn") return openSetupBtn;
+      if (id === "lrs-server-picker") return serverPicker;
+      if (id === "lrs-server-picker-desc") return pickerDescEl;
+      return null;
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => ({ id: "", textContent: "", setAttribute() {} }),
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  try {
+    const customTrustNote = "Custom Readest local trust note.";
+    const mockReadest = {
+      id: "readest",
+      kind: "remote",
+      name: "Readest",
+      shortDescription: "Readest cloud library",
+      authType: "token",
+      quickSetup: {
+        title: "Readest Sign-In",
+        defaultKeepSignedIn: true,
+        trustNote: customTrustNote,
+        fields: [{ id: "url", label: "Server URL", type: "url" }]
+      },
+      isConfigured: () => false,
+      testConnection: async () => ({ ok: true }),
+      fetch: async () => []
+    };
+    const mockGrimmory = {
+      id: "grimmory",
+      kind: "remote",
+      name: "Grimmory",
+      shortDescription: "Grimmory server",
+      authType: "password",
+      quickSetup: {
+        title: "Grimmory Sign-In",
+        defaultKeepSignedIn: true,
+        fields: [{ id: "url", label: "Server URL", type: "url" }]
+      },
+      isConfigured: (settings) => Boolean(settings && settings.grimmoryPassword),
+      testConnection: async () => ({ ok: true }),
+      fetch: async () => []
+    };
+
+    const env = createBaseMockLogseq({
+      grimmoryEnabled: false,
+      grimmoryPassword: "legacy-only-for-grimmory"
+    });
+    const rt = createRuntime({
+      logseq: env.mockLogseq,
+      registry: createIsolatedRegistry([mockReadest, mockGrimmory]),
+      engine,
+      ui
+    });
+    rt.start();
+    rt.setActiveTab("server");
+
+    // Server picker change uses "Connect <Name>" copy
+    serverPicker.value = "readest";
+    listeners.get("picker:change")();
+    assert.equal(openSetupBtn.textContent, "Connect Readest");
+
+    // Open Readest setup drawer -> grimmoryPassword must NOT leak into Readest hasSavedPassword
+    listeners.get("open:click")();
+    assert.match(root.innerHTML, /id="lrs-setup-keep-signed-in"/);
+    assert.doesNotMatch(root.innerHTML, /Leave blank to keep saved login/);
+
+    // Live toggle unchecked -> session-only note & state synced
+    keepEl.checked = false;
+    listeners.get("keep:change")();
+    assert.equal(
+      trustNoteEl.textContent,
+      "Session-only: nothing is saved to disk. You'll sign in again after restarting Logseq."
+    );
+
+    // Re-rendering (via toggling tab away and back) reflects synced keepSignedIn=false
+    rt.setActiveTab("files");
+    rt.setActiveTab("server");
+    assert.doesNotMatch(root.innerHTML, /id="lrs-setup-keep-signed-in"[^>]*checked/);
+    assert.ok(
+      root.innerHTML.includes(
+        "Session-only: nothing is saved to disk. You&#39;ll sign in again after restarting Logseq."
+      )
+    );
+
+    // Live toggle checked -> active adapter trustNote restored
+    keepEl.checked = true;
+    listeners.get("keep:change")();
+    assert.equal(trustNoteEl.textContent, customTrustNote);
+
+    // Legacy Grimmory auth status copy uses plain-English message
+    assert.match(root.innerHTML, /Old saved login — will update automatically/);
+    assert.doesNotMatch(root.innerHTML, /Legacy login \(will migrate\)/);
+
+    rt.clearTimers();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("Wave 4: dropzone toggles lrs-dropzone-active (not is-dragover)", async () => {
+  const prevDoc = globalThis.document;
+  const listeners = new Map();
+  const root = { innerHTML: "" };
+  const styleEl = { id: "", textContent: "" };
+  const classes = new Set();
+  const attrs = new Map();
+  const dropzone = {
+    classList: {
+      toggle(cls, force) {
+        if (force) classes.add(cls);
+        else classes.delete(cls);
+        return classes.has(cls);
+      }
+    },
+    setAttribute(k, v) {
+      attrs.set(k, v);
+    },
+    addEventListener(ev, fn) {
+      listeners.set(ev, fn);
+    }
+  };
+
+  globalThis.document = {
+    activeElement: null,
+    head: { appendChild() {} },
+    documentElement: { setAttribute() {} },
+    getElementById(id) {
+      if (id === "lrs-root") return root;
+      if (id === "lrs-iframe-styles") return styleEl;
+      if (id === "lrs-dropzone") return dropzone;
+      return null;
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => ({ id: "", textContent: "", setAttribute() {} }),
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  try {
+    const env = createBaseMockLogseq({ grimmoryEnabled: false });
+    const rt = createRuntime({ logseq: env.mockLogseq, registry, engine, ui });
+    rt.start();
+
+    listeners.get("dragenter")({ preventDefault() {} });
+    assert.equal(classes.has("lrs-dropzone-active"), true);
+    assert.equal(classes.has("is-dragover"), false);
+    assert.equal(attrs.get("data-dragover"), "true");
+
+    listeners.get("dragleave")({ preventDefault() {} });
+    assert.equal(classes.has("lrs-dropzone-active"), false);
+    assert.equal(attrs.get("data-dragover"), "false");
+
+    listeners.get("dragover")({ preventDefault() {} });
+    assert.equal(classes.has("lrs-dropzone-active"), true);
+    assert.equal(classes.has("is-dragover"), false);
+
+    listeners.get("drop")({ preventDefault() {}, dataTransfer: { files: [] } });
+    assert.equal(classes.has("lrs-dropzone-active"), false);
+    assert.equal(attrs.get("data-dragover"), "false");
+
+    rt.clearTimers();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("Wave 4: updateConfirmButtonInPlace preserves formatPreviewImpactSummary and updates Select all (X of Y)", async () => {
+  const prevDoc = globalThis.document;
+  const listeners = new Map();
+  const root = { innerHTML: "" };
+  const styleEl = { id: "", textContent: "" };
+  const totalsEl = { textContent: "" };
+  const selectAllSpan = { textContent: "" };
+  const confirmBtn = { disabled: false, textContent: "", addEventListener() {} };
+  const selectAll = {
+    checked: true,
+    indeterminate: false,
+    parentElement: {
+      querySelector: (sel) => (sel === "span" ? selectAllSpan : null)
+    },
+    addEventListener: (ev, fn) => listeners.set(`all:${ev}`, fn)
+  };
+  const cbA = {
+    checked: true,
+    getAttribute: (k) => (k === "data-preview-book-id" ? "libby:book:b:1" : null),
+    addEventListener: (ev, fn) => listeners.set(`cbA:${ev}`, fn)
+  };
+  const cbB = {
+    checked: true,
+    getAttribute: (k) => (k === "data-preview-book-id" ? "libby:book:b:2" : null),
+    addEventListener: (ev, fn) => listeners.set(`cbB:${ev}`, fn)
+  };
+
+  globalThis.document = {
+    activeElement: null,
+    head: { appendChild() {} },
+    documentElement: { setAttribute() {} },
+    getElementById(id) {
+      if (id === "lrs-root") return root;
+      if (id === "lrs-iframe-styles") return styleEl;
+      if (id === "lrs-preview-select-all") return selectAll;
+      if (id === "lrs-confirm-sync-btn") return confirmBtn;
+      return null;
+    },
+    querySelector: (sel) => {
+      if (sel === ".lrs-preview-totals") return totalsEl;
+      if (sel === ".lrs-preview-select-all-row span") return selectAllSpan;
+      return null;
+    },
+    querySelectorAll: (sel) => (sel === ".lrs-preview-checkbox" ? [cbA, cbB] : []),
+    createElement: () => ({ id: "", textContent: "", setAttribute() {} }),
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  try {
+    const env = createBaseMockLogseq({ grimmoryEnabled: false });
+    const rt = createRuntime({ logseq: env.mockLogseq, registry, engine, ui });
+    rt.start();
+
+    // Verify formatStats uses "deleted notes skipped"
+    assert.equal(
+      rt.formatStats("Synced", { added: 1, updated: 0, unchanged: 2, skippedLocalEdit: 0, skippedDeleted: 3, errors: [] }),
+      "Synced: 1 added, 0 updated, 2 unchanged, 3 deleted notes skipped"
+    );
+
+    const json1 = JSON.stringify({
+      title: { text: "Book Alpha", titleId: "b:1" },
+      highlights: [{ chapter: "Ch 1", quote: "Alpha quote" }]
+    });
+    const json2 = JSON.stringify({
+      title: { text: "Book Beta", titleId: "b:2" },
+      highlights: [{ chapter: "Ch 1", quote: "Beta quote" }]
+    });
+    await rt.importFilesWithAdapter(
+      "libby",
+      [
+        { name: "alpha.json", size: json1.length, text: async () => json1 },
+        { name: "beta.json", size: json2.length, text: async () => json2 }
+      ],
+      { dryRun: true }
+    );
+
+    // Uncheck one book -> partial selection, future-tense summary preserved
+    cbA.checked = false;
+    listeners.get("cbA:change")();
+    assert.equal(selectAll.checked, false);
+    assert.equal(selectAll.indeterminate, true);
+    assert.equal(selectAllSpan.textContent, "Select all (1 of 2)");
+    assert.equal(
+      totalsEl.textContent,
+      "Will create 1 new book page and add 1 note. · 1 of 2 books selected"
+    );
+    assert.equal(confirmBtn.textContent, "Import 1 Note (1 Book)");
+
+    // Uncheck both -> empty selection label
+    cbB.checked = false;
+    listeners.get("cbB:change")();
+    assert.equal(selectAll.checked, false);
+    assert.equal(selectAll.indeterminate, false);
+    assert.equal(selectAllSpan.textContent, "Select all (0 of 2)");
+    assert.equal(
+      totalsEl.textContent,
+      "Select at least one book with changes to preview what will be written."
+    );
+    assert.equal(confirmBtn.disabled, true);
+
+    // Re-check Select All -> back to 2 of 2
+    selectAll.checked = true;
+    listeners.get("all:change")();
+    assert.equal(selectAll.checked, true);
+    assert.equal(selectAll.indeterminate, false);
+    assert.equal(selectAllSpan.textContent, "Select all (2 of 2)");
+    assert.equal(totalsEl.textContent, "Will create 2 new book pages and add 2 notes.");
+    assert.equal(confirmBtn.disabled, false);
+
+    rt.clearTimers();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("Wave 4: syncCurrentBook sets sessionExpiredMap on SESSION_EXPIRED and unconfigured remote errors use updated copy", async () => {
+  const { doc, root } = createMockDocument();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+
+  try {
+    const { store: authStore } = createMemoryAuthStore();
+    authStore.setSession("readest", { baseUrl: "https://readest.example.com", token: "expired-tok" }, { persist: false });
+
+    const mockReadest = {
+      id: "readest",
+      kind: "remote",
+      name: "Readest",
+      shortDescription: "Readest cloud library",
+      authType: "token",
+      isConfigured: (_settings, session) => Boolean(session && session.token),
+      testConnection: async () => ({ ok: true }),
+      fetch: async () => {
+        const err = new Error("Your Readest session expired. Please sign in again.");
+        err.code = "SESSION_EXPIRED";
+        throw err;
+      }
+    };
+
+    const env = createBaseMockLogseq({ grimmoryEnabled: false });
+    env.mockLogseq.Editor.getCurrentPage = async () => ({
+      uuid: "p-1",
+      name: "dune",
+      originalName: "Dune",
+      properties: {}
+    });
+
+    const rt = createRuntime({
+      logseq: env.mockLogseq,
+      registry: createIsolatedRegistry([mockReadest]),
+      engine,
+      ui,
+      authStore
+    });
+    rt.start();
+
+    await rt.syncCurrentBook({ fromPanel: true });
+    assert.match(root.innerHTML, /Session expired — sign in again/);
+
+    // Also verify unconfigured remote copy in testRemoteConnection & runRemoteSync
+    const envUnconfigured = createBaseMockLogseq({ grimmoryEnabled: false });
+    const rtUnconfigured = createRuntime({
+      logseq: envUnconfigured.mockLogseq,
+      registry: createIsolatedRegistry([mockReadest]),
+      engine,
+      ui,
+      authStore: createMemoryAuthStore().store
+    });
+    rtUnconfigured.start();
+
+    await rtUnconfigured.testRemoteConnection({ fromPanel: true });
+    assert.match(root.innerHTML, /Connect a library server on the Library Server tab first\./);
+
+    root.innerHTML = "";
+    await rtUnconfigured.runRemoteSync({ fromPanel: true });
+    assert.match(root.innerHTML, /Connect a library server on the Library Server tab first\./);
+
+    rt.clearTimers();
+    rtUnconfigured.clearTimers();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("runRemoteSync preview forwards sampleNotes and adapterId so confirmPendingPreview syncs only that adapter", async () => {
+  const { doc, root } = createMockDocument();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+
+  try {
+    const fetchCalls = [];
+    const mockGrimmory = {
+      id: "grimmory",
+      kind: "remote",
+      name: "Grimmory",
+      shortDescription: "Grimmory library",
+      isConfigured: () => true,
+      testConnection: async () => ({ ok: true }),
+      fetch: async () => {
+        fetchCalls.push("grimmory");
+        return [
+          {
+            book: model.normalizeBook({
+              sourceId: "grimmory",
+              externalBookId: "grimmory:book:42",
+              title: "Meditations"
+            }),
+            entries: [
+              model.normalizeEntry({
+                sourceId: "grimmory",
+                syncId: "grimmory:HIGHLIGHT:42",
+                entryType: "HIGHLIGHT",
+                text: "You have power over your mind.",
+                note: "Stoic reminder"
+              })
+            ]
+          }
+        ];
+      }
+    };
+    const mockOther = {
+      id: "other-server",
+      kind: "remote",
+      name: "Other Server",
+      shortDescription: "Second library server",
+      isConfigured: () => true,
+      testConnection: async () => ({ ok: true }),
+      fetch: async () => {
+        fetchCalls.push("other-server");
+        return [
+          {
+            book: model.normalizeBook({
+              sourceId: "other-server",
+              externalBookId: "other:book:99",
+              title: "Other Book"
+            }),
+            entries: [
+              model.normalizeEntry({
+                sourceId: "other-server",
+                syncId: "other:HIGHLIGHT:99",
+                entryType: "HIGHLIGHT",
+                text: "Should not be fetched for Grimmory preview or confirm."
+              })
+            ]
+          }
+        ];
+      }
+    };
+
+    const env = createBaseMockLogseq({ grimmoryEnabled: true });
+    const rt = createRuntime({
+      logseq: env.mockLogseq,
+      registry: createIsolatedRegistry([mockGrimmory, mockOther]),
+      engine,
+      ui
+    });
+    rt.start();
+
+    const preview = await rt.runRemoteSync({ silent: false, dryRun: true, adapterId: "grimmory", fromPanel: true });
+    assert.deepEqual(fetchCalls, ["grimmory"]);
+    assert.equal(preview.added, 1);
+    assert.equal(preview.sampleNotes.length, 1);
+    assert.match(root.innerHTML, /lrs-preview-card/);
+    assert.match(root.innerHTML, /Sample formatted notes/);
+    assert.match(root.innerHTML, /You have power over your mind\./);
+    assert.match(root.innerHTML, /Stoic reminder/);
+
+    fetchCalls.length = 0;
+    const committed = await rt.confirmPendingPreview({ fromPanel: true });
+    assert.deepEqual(fetchCalls, ["grimmory"]);
+    assert.equal(committed.added, 1);
+    assert.doesNotMatch(root.innerHTML, /lrs-preview-card/);
+
+    rt.clearTimers();
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });

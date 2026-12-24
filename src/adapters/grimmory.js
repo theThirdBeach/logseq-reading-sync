@@ -29,12 +29,40 @@
     "In Readest, turn on Reading Sync (Settings → Integrations → Reading Sync → Grimmory) and push a highlight or note first. OPDS alone only downloads books.";
   const SHORT_DESCRIPTION =
     "Self-hosted ebook server (also supports Booklore & Readest Reading Sync).";
+  const TRUST_NOTE =
+    "Your password is never saved. Only a revocable sign-in session token is stored locally on this computer (outside your synced Logseq graph).";
   const QUICK_SETUP = {
     title: "Grimmory Quick Sign-In",
     urlPlaceholder: "https://books.example.com",
     usernamePlaceholder: "Your web login (not OPDS)",
     passwordPlaceholder: "Enter password",
-    note: "Saved unencrypted on this computer in Logseq's plugin settings."
+    note: TRUST_NOTE,
+    defaultKeepSignedIn: true,
+    trustNote: TRUST_NOTE,
+    fields: [
+      {
+        id: "url",
+        label: "Server URL",
+        type: "text",
+        placeholder: "https://books.example.com",
+        required: true
+      },
+      {
+        id: "username",
+        label: "Web Username",
+        type: "text",
+        placeholder: "Your web login (not OPDS)",
+        required: true
+      },
+      {
+        id: "password",
+        label: "Web Password",
+        type: "password",
+        placeholder: "Enter password",
+        required: true,
+        secret: true
+      }
+    ]
   };
 
   function getSecurityWarnings(settings) {
@@ -47,17 +75,30 @@
   }
 
   const tokenCache = new Map();
+  const refreshPromises = new Map();
+  const legacyPasswordHashes = new Map();
 
-  function getCacheKey(baseUrl, username, password) {
-    return `${baseUrl}\u0000${username}\u0000${model.stableHash(password)}`;
+  function getCacheKey(baseUrl, username) {
+    return `${baseUrl}\u0000${username}`;
   }
 
   function clearTokenCache() {
     tokenCache.clear();
+    refreshPromises.clear();
+    legacyPasswordHashes.clear();
   }
 
   function onSettingsChanged() {
     clearTokenCache();
+  }
+
+  function createSessionExpiredError(message) {
+    const err = new Error(
+      message || "Your Grimmory session expired. Sign in again from the Library Server tab."
+    );
+    err.code = "SESSION_EXPIRED";
+    err.isAuthError = true;
+    return err;
   }
 
   function createAbortError(message) {
@@ -263,10 +304,11 @@
     return /redirect/i.test(`${msg} ${causeMsg}`);
   }
 
-  function getConfig(settings) {
+  function getConfig(settings, session) {
     const s = settings || {};
-    const baseUrl = model.normalizeBaseUrl(s.grimmoryUrl || "");
-    const username = model.cleanText(s.grimmoryUsername || "");
+    const sess = session && typeof session === "object" ? session : null;
+    const baseUrl = model.normalizeBaseUrl(s.grimmoryUrl || (sess && sess.baseUrl) || "");
+    const username = model.cleanText(s.grimmoryUsername || (sess && sess.username) || "");
     const password = s.grimmoryPassword != null ? String(s.grimmoryPassword) : "";
     const includeBookmarks = Boolean(s.grimmoryIncludeBookmarks);
     const includeBookNotes = Boolean(s.grimmoryIncludeBookNotes);
@@ -284,17 +326,28 @@
     };
   }
 
-  function isConfigured(settings) {
+  function hasUsableSession(session) {
+    return Boolean(session && typeof session === "object" && (session.refreshToken || session.accessToken));
+  }
+
+  function isConfigured(settings, session) {
     try {
-      const cfg = getConfig(settings);
-      return Boolean(cfg.enabled && cfg.baseUrl && cfg.username && cfg.password);
+      const cfg = getConfig(settings, session);
+      if (!cfg.enabled || !cfg.baseUrl) return false;
+      return Boolean(hasUsableSession(session) || (cfg.username && cfg.password));
     } catch (_) {
       return false;
     }
   }
 
   function computeExpiresAt(tokenData) {
-    const expires = tokenData != null ? Number(tokenData.expires) : NaN;
+    const raw =
+      tokenData != null
+        ? tokenData.expires != null
+          ? tokenData.expires
+          : tokenData.expiresAt
+        : NaN;
+    const expires = Number(raw);
     if (Number.isFinite(expires) && expires > 0) {
       // Grimmory may return either epoch seconds/ms or TTL seconds
       if (expires > 1e12) return expires;
@@ -302,6 +355,66 @@
       return Date.now() + expires * 1000;
     }
     return Date.now() + 10 * 60 * 1000;
+  }
+
+  function getSessionExpiryMs(session) {
+    if (!session || typeof session !== "object") return 0;
+    const raw = session.expiresAt != null ? session.expiresAt : session.expires;
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    if (num > 1e12) return num;
+    if (num > 1e9) return num * 1000;
+    return 0;
+  }
+
+  function normalizeSession(baseUrl, username, rawSession) {
+    if (!rawSession || typeof rawSession !== "object") return null;
+    const accessToken = rawSession.accessToken ? String(rawSession.accessToken) : "";
+    const refreshToken = rawSession.refreshToken ? String(rawSession.refreshToken) : "";
+    if (!accessToken && !refreshToken) return null;
+    return {
+      baseUrl,
+      username,
+      accessToken,
+      refreshToken,
+      expires: getSessionExpiryMs(rawSession)
+    };
+  }
+
+  function isSessionFresh(session) {
+    if (!session || !session.accessToken) return false;
+    const expiresMs = getSessionExpiryMs(session);
+    return expiresMs - TOKEN_EXPIRY_SKEW_MS > Date.now();
+  }
+
+  function seedSessionCache(cfg, providedSession) {
+    const key = getCacheKey(cfg.baseUrl, cfg.username);
+    if (cfg.password) {
+      const nextHash = model.stableHash(cfg.password);
+      const prevHash = legacyPasswordHashes.get(key);
+      if (prevHash !== undefined && prevHash !== nextHash) {
+        tokenCache.delete(key);
+        refreshPromises.delete(key);
+      }
+      legacyPasswordHashes.set(key, nextHash);
+    }
+
+    const incoming = normalizeSession(cfg.baseUrl, cfg.username, providedSession);
+    if (!incoming) return tokenCache.get(key) || null;
+
+    const cached = tokenCache.get(key);
+    if (!cached) {
+      tokenCache.set(key, incoming);
+      return incoming;
+    }
+
+    const incomingExp = getSessionExpiryMs(incoming);
+    const cachedExp = getSessionExpiryMs(cached);
+    if ((!cached.refreshToken && incoming.refreshToken) || incomingExp > cachedExp) {
+      tokenCache.set(key, incoming);
+      return incoming;
+    }
+    return cached;
   }
 
   function verifySameOrigin(res, baseUrl, label) {
@@ -442,15 +555,16 @@
     }
   }
 
-  async function login(fetchFn, cfg, signal) {
+  async function login(fetchFn, cfg, signal, passwordOverride) {
     assertSecureTransport(cfg);
+    const pw = passwordOverride !== undefined ? String(passwordOverride) : cfg.password;
     const data = await safeFetch(
       fetchFn,
       `${cfg.baseUrl}/api/v1/auth/login`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: cfg.username, password: cfg.password }),
+        body: JSON.stringify({ username: cfg.username, password: pw }),
         redirect: "error"
       },
       signal,
@@ -469,18 +583,92 @@
       throw new Error(NON_GRIMMORY_ERROR);
     }
     const session = {
+      baseUrl: cfg.baseUrl,
+      username: cfg.username,
       accessToken: data.accessToken,
       refreshToken: data.refreshToken || "",
-      expiresAt: computeExpiresAt(data)
+      expires: computeExpiresAt(data)
     };
-    tokenCache.set(getCacheKey(cfg.baseUrl, cfg.username, cfg.password), session);
-    return session;
+    const key = getCacheKey(cfg.baseUrl, cfg.username);
+    tokenCache.set(key, session);
+    if (passwordOverride === undefined && cfg.password) {
+      legacyPasswordHashes.set(key, model.stableHash(cfg.password));
+    }
+    return { ...session };
   }
 
-  async function refreshToken(fetchFn, cfg, currentRefreshToken, signal) {
+  async function signIn(ctx = {}) {
+    try {
+      const fetchFn = ctx.fetchFn || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
+      if (!fetchFn) {
+        return { ok: false, session: null, error: "No fetch implementation available for Grimmory adapter." };
+      }
+      const settings = ctx.settings || {};
+      const baseUrl = model.normalizeBaseUrl(ctx.url != null ? ctx.url : settings.grimmoryUrl || "");
+      const username = model.cleanText(ctx.username != null ? ctx.username : settings.grimmoryUsername || "");
+      let pw = ctx.password != null ? String(ctx.password) : "";
+      if (!baseUrl || !username || !pw) {
+        pw = "";
+        return {
+          ok: false,
+          session: null,
+          error: "Grimmory server URL, username, and password are required."
+        };
+      }
+      const cfg = {
+        enabled: true,
+        baseUrl,
+        username,
+        password: "",
+        allowInsecureHttp: settings.allowInsecureHttp === true
+      };
+      const session = await login(fetchFn, cfg, ctx.signal, pw);
+      // Immediately discard password reference after login completes.
+      pw = "";
+      legacyPasswordHashes.delete(getCacheKey(baseUrl, username));
+      return {
+        ok: true,
+        session,
+        info: {
+          baseUrl,
+          username,
+          insecureHttp: model.isInsecureHttpUrl(baseUrl)
+        }
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        session: null,
+        error: err && err.message ? err.message : "Grimmory sign-in failed."
+      };
+    }
+  }
+
+  function signOut(ctx = {}) {
+    try {
+      const settings = ctx.settings || {};
+      const session = ctx.session && typeof ctx.session === "object" ? ctx.session : null;
+      const baseUrl = model.normalizeBaseUrl(settings.grimmoryUrl || (session && session.baseUrl) || "");
+      const username = model.cleanText(settings.grimmoryUsername || (session && session.username) || "");
+      if (baseUrl || username) {
+        const key = getCacheKey(baseUrl, username);
+        tokenCache.delete(key);
+        refreshPromises.delete(key);
+        legacyPasswordHashes.delete(key);
+        return;
+      }
+    } catch (_) {
+      // Fall through to clearTokenCache.
+    }
+    clearTokenCache();
+  }
+
+  async function refreshToken(fetchFn, cfg, currentRefreshToken, signal, authCtx) {
     assertSecureTransport(cfg);
-    if (!currentRefreshToken) return null;
-    const data = await safeFetch(
+    if (!currentRefreshToken) {
+      return { ok: false, expired: true, status: 401 };
+    }
+    const result = await safeFetch(
       fetchFn,
       `${cfg.baseUrl}/api/v1/auth/refresh`,
       {
@@ -492,51 +680,109 @@
       signal,
       async (res, reqSignal) => {
         verifySameOrigin(res, cfg.baseUrl, "token refresh");
+        if (res.status === 401 || res.status === 403) {
+          return { ok: false, expired: true, status: res.status };
+        }
         if (!res.ok) {
-          return null;
+          return { ok: false, expired: false, status: res.status };
         }
         try {
-          return await parseJsonSafe(res, reqSignal);
+          const data = await parseJsonSafe(res, reqSignal);
+          return { ok: true, data };
         } catch (err) {
           if (isAbortError(err) || (reqSignal && reqSignal.aborted)) {
             throw err;
           }
-          return null;
+          return { ok: false, expired: false, status: res.status };
         }
       }
     );
-    if (!data || !data.accessToken) return null;
-    const session = {
+    if (!result || !result.ok) {
+      return result || { ok: false, expired: false, status: 0 };
+    }
+    const data = result.data;
+    if (!data || !data.accessToken) {
+      return { ok: false, expired: false, status: 200 };
+    }
+    const nextSession = {
+      baseUrl: cfg.baseUrl,
+      username: cfg.username,
       accessToken: data.accessToken,
       refreshToken: data.refreshToken || currentRefreshToken,
-      expiresAt: computeExpiresAt(data)
+      expires: computeExpiresAt(data)
     };
-    tokenCache.set(getCacheKey(cfg.baseUrl, cfg.username, cfg.password), session);
-    return session;
+    const key = getCacheKey(cfg.baseUrl, cfg.username);
+    tokenCache.set(key, nextSession);
+    if (authCtx && typeof authCtx.onSessionUpdated === "function") {
+      try {
+        await authCtx.onSessionUpdated({ ...nextSession });
+      } catch (_) {
+        // Persistence callback errors should not break the active sync turn.
+      }
+    }
+    return { ok: true, session: { ...nextSession } };
   }
 
-  async function ensureSession(fetchFn, cfg, forceRefresh = false, signal) {
-    const key = getCacheKey(cfg.baseUrl, cfg.username, cfg.password);
-    const cached = tokenCache.get(key);
-    if (!forceRefresh && cached && cached.accessToken && cached.expiresAt - TOKEN_EXPIRY_SKEW_MS > Date.now()) {
-      return cached;
+  async function ensureSession(fetchFn, cfg, forceRefresh = false, signal, authCtx, failedAccessToken = "") {
+    const key = getCacheKey(cfg.baseUrl, cfg.username);
+    const cached = seedSessionCache(cfg, authCtx && authCtx.session);
+
+    if (!forceRefresh && isSessionFresh(cached)) {
+      return { ...cached };
     }
+
+    // If another concurrent request already rotated to a fresh token, reuse it immediately.
+    if (forceRefresh && failedAccessToken && cached && cached.accessToken && cached.accessToken !== failedAccessToken && isSessionFresh(cached)) {
+      return { ...cached };
+    }
+
+    // Single-flight refresh mutex per (baseUrl, username) so concurrent 401s share ONE refresh call.
+    if (refreshPromises.has(key)) {
+      return refreshPromises.get(key);
+    }
+
+    const promise = (async () => {
+      try {
+        const current = tokenCache.get(key) || cached;
+        if (current && current.refreshToken) {
+          const outcome = await refreshToken(fetchFn, cfg, current.refreshToken, signal, authCtx);
+          if (outcome && outcome.ok && outcome.session) {
+            return outcome.session;
+          }
+          if (!cfg.password) {
+            if (outcome && outcome.expired) {
+              throw createSessionExpiredError();
+            }
+            if (outcome && outcome.status) {
+              throw new Error(formatHttpStatusError(outcome.status, "token refresh"));
+            }
+            throw createSessionExpiredError();
+          }
+        }
+        if (cfg.password) {
+          return await login(fetchFn, cfg, signal);
+        }
+        throw createSessionExpiredError();
+      } catch (err) {
+        if (err && typeof err === "object") {
+          err.isAuthError = true;
+        }
+        throw err;
+      }
+    })();
+
+    refreshPromises.set(key, promise);
     try {
-      if (cached && cached.refreshToken) {
-        const refreshed = await refreshToken(fetchFn, cfg, cached.refreshToken, signal);
-        if (refreshed) return refreshed;
+      return await promise;
+    } finally {
+      if (refreshPromises.get(key) === promise) {
+        refreshPromises.delete(key);
       }
-      return await login(fetchFn, cfg, signal);
-    } catch (err) {
-      if (err && typeof err === "object") {
-        err.isAuthError = true;
-      }
-      throw err;
     }
   }
 
-  async function authFetch(fetchFn, cfg, path, options = {}, signal, consumeFn) {
-    let session = await ensureSession(fetchFn, cfg, false, signal);
+  async function authFetch(fetchFn, cfg, path, options = {}, signal, consumeFn, authCtx) {
+    let session = await ensureSession(fetchFn, cfg, false, signal, authCtx);
     const buildHeaders = (tok) => ({
       Accept: "application/json",
       ...(options.headers || {}),
@@ -592,7 +838,7 @@
           );
         }
         authRefreshed = true;
-        session = await ensureSession(fetchFn, cfg, true, signal);
+        session = await ensureSession(fetchFn, cfg, true, signal, authCtx, session.accessToken);
         continue;
       }
       if (outcome.needsTransientRetry) {
@@ -604,7 +850,7 @@
     }
   }
 
-  async function fetchBookMetadataMap(fetchFn, cfg, bookIds, logger, signal) {
+  async function fetchBookMetadataMap(fetchFn, cfg, bookIds, logger, signal, authCtx) {
     const map = new Map();
     const uniqueIds = Array.from(
       new Set(
@@ -622,7 +868,8 @@
           `/api/v1/books/batch?ids=${chunk.join(",")}`,
           { method: "GET" },
           signal,
-          parseJsonSafe
+          parseJsonSafe,
+          authCtx
         );
         if (Array.isArray(books)) {
           for (const b of books) {
@@ -632,7 +879,7 @@
           }
         }
       } catch (err) {
-        if (isAbortError(err)) throw err;
+        if (isAbortError(err) || (err && err.isAuthError)) throw err;
         if (logger && typeof logger.warn === "function") {
           logger.warn("Grimmory batch metadata fetch failed; falling back to entry bookTitle", err);
         }
@@ -641,7 +888,7 @@
     return map;
   }
 
-  async function fetchPaginatedNotebookEntries(fetchFn, cfg, typesQs, logger, signal) {
+  async function fetchPaginatedNotebookEntries(fetchFn, cfg, typesQs, logger, signal, authCtx) {
     const all = [];
     for (let page = 0; page < MAX_PAGES; page++) {
       const data = await authFetch(
@@ -650,7 +897,8 @@
         `/api/v1/notebook?page=${page}&size=${PAGE_SIZE}&${typesQs}&sort=asc`,
         { method: "GET" },
         signal,
-        parseJsonSafe
+        parseJsonSafe,
+        authCtx
       );
       const items = Array.isArray(data)
         ? data
@@ -671,7 +919,9 @@
         all.push(item);
       }
       const isPageObject = !Array.isArray(data) && Boolean(data) && typeof data === "object";
-      if (isPageObject && typeof data.last === "boolean") {
+      // Plain-array response means server ignored pagination; do not loop.
+      if (!isPageObject) break;
+      if (typeof data.last === "boolean") {
         if (data.last) break;
         if (
           typeof data.totalPages === "number" &&
@@ -680,7 +930,7 @@
         ) {
           break;
         }
-      } else if (isPageObject && typeof data.totalPages === "number" && Number.isFinite(data.totalPages)) {
+      } else if (typeof data.totalPages === "number" && Number.isFinite(data.totalPages)) {
         if (page + 1 >= data.totalPages) break;
       } else if (items.length < PAGE_SIZE) {
         break;
@@ -694,7 +944,7 @@
     return all;
   }
 
-  async function fetchNotebookEntries(fetchFn, cfg, typesQs, logger, signal) {
+  async function fetchNotebookEntries(fetchFn, cfg, typesQs, logger, signal, authCtx) {
     let exported;
     try {
       exported = await authFetch(
@@ -703,7 +953,8 @@
         `/api/v1/notebook/export?${typesQs}&sort=asc`,
         { method: "GET" },
         signal,
-        parseJsonSafe
+        parseJsonSafe,
+        authCtx
       );
     } catch (err) {
       if (isTimeoutOrInternalAbort(err, signal) && !(err && err.isAuthError)) {
@@ -713,7 +964,7 @@
             err
           );
         }
-        return fetchPaginatedNotebookEntries(fetchFn, cfg, typesQs, logger, signal);
+        return fetchPaginatedNotebookEntries(fetchFn, cfg, typesQs, logger, signal, authCtx);
       }
       throw err;
     }
@@ -727,12 +978,12 @@
       throw new Error(NON_GRIMMORY_ERROR);
     }
     if (entries.length >= EXPORT_CAP) {
-      return fetchPaginatedNotebookEntries(fetchFn, cfg, typesQs, logger, signal);
+      return fetchPaginatedNotebookEntries(fetchFn, cfg, typesQs, logger, signal, authCtx);
     }
     return entries;
   }
 
-  async function fetchAllBooksForNotes(fetchFn, cfg, metaMap, logger, signal) {
+  async function fetchAllBooksForNotes(fetchFn, cfg, metaMap, logger, signal, authCtx) {
     const extraIds = [];
     const seenIds = new Set();
     try {
@@ -743,7 +994,8 @@
           `/api/v1/books?page=${page}&size=${BOOKS_PAGE_SIZE}`,
           { method: "GET" },
           signal,
-          parseJsonSafe
+          parseJsonSafe,
+          authCtx
         );
         const isPageObject = !Array.isArray(data) && Boolean(data) && typeof data === "object";
         const list = Array.isArray(data)
@@ -789,7 +1041,7 @@
         }
       }
     } catch (err) {
-      if (isAbortError(err)) throw err;
+      if (isAbortError(err) || (err && err.isAuthError)) throw err;
       if (logger && typeof logger.warn === "function") {
         logger.warn("Grimmory books list fetch failed while loading book notes", err);
       }
@@ -823,7 +1075,7 @@
     });
   }
 
-  async function fetchBookNotesForBook(fetchFn, cfg, bookKey, logger, signal) {
+  async function fetchBookNotesForBook(fetchFn, cfg, bookKey, logger, signal, authCtx) {
     try {
       const data = await authFetch(
         fetchFn,
@@ -831,11 +1083,12 @@
         `/api/v1/book-notes/book/${encodeURIComponent(bookKey)}`,
         { method: "GET" },
         signal,
-        parseJsonSafe
+        parseJsonSafe,
+        authCtx
       );
       return Array.isArray(data) ? data : data && Array.isArray(data.content) ? data.content : [];
     } catch (err) {
-      if (isAbortError(err)) throw err;
+      if (isAbortError(err) || (err && err.isAuthError)) throw err;
       if (logger && typeof logger.warn === "function") {
         logger.warn(`Grimmory book notes fetch failed for book ${bookKey}`, err);
       }
@@ -848,9 +1101,14 @@
     if (!fetchFn) {
       throw new Error("No fetch implementation available for Grimmory adapter.");
     }
-    const cfg = getConfig(ctx.settings);
-    if (!cfg.baseUrl || !cfg.username || !cfg.password) {
-      throw new Error("Grimmory server URL, username, and password are required.");
+    const cfg = getConfig(ctx.settings, ctx.session);
+    const authCtx = {
+      session: ctx.session,
+      onSessionUpdated: ctx.onSessionUpdated
+    };
+    const cachedSession = cfg.baseUrl ? seedSessionCache(cfg, ctx.session) : null;
+    if (!cfg.baseUrl || (!hasUsableSession(cachedSession) && !(cfg.username && cfg.password))) {
+      throw new Error("Grimmory sign-in required. Sign in from the Library Server tab.");
     }
     assertSecureTransport(cfg);
 
@@ -866,7 +1124,7 @@
       types.push("BOOKMARK");
     }
     const typesQs = types.map((t) => `types=${encodeURIComponent(t)}`).join("&");
-    const rawEntries = await fetchNotebookEntries(fetchFn, cfg, typesQs, ctx.logger, signal);
+    const rawEntries = await fetchNotebookEntries(fetchFn, cfg, typesQs, ctx.logger, signal, authCtx);
 
     if ((!Array.isArray(rawEntries) || rawEntries.length === 0) && !cfg.includeBookNotes) {
       if (returnEnvelope) {
@@ -879,7 +1137,7 @@
     }
 
     const bookIds = rawEntries.map((e) => e && e.bookId).filter((id) => id != null);
-    const metaMap = await fetchBookMetadataMap(fetchFn, cfg, bookIds, ctx.logger, signal);
+    const metaMap = await fetchBookMetadataMap(fetchFn, cfg, bookIds, ctx.logger, signal, authCtx);
 
     const grouped = new Map();
     const seenBookKeys = new Set();
@@ -948,7 +1206,7 @@
     }
 
     if (cfg.includeBookNotes) {
-      const extraBookIds = await fetchAllBooksForNotes(fetchFn, cfg, metaMap, ctx.logger, signal);
+      const extraBookIds = await fetchAllBooksForNotes(fetchFn, cfg, metaMap, ctx.logger, signal, authCtx);
       for (const id of extraBookIds) {
         seenBookKeys.add(id);
       }
@@ -959,7 +1217,7 @@
         MAX_CONCURRENT_NOTES,
         async (bookKey) => ({
           bookKey,
-          notes: await fetchBookNotesForBook(fetchFn, cfg, bookKey, ctx.logger, signal)
+          notes: await fetchBookNotesForBook(fetchFn, cfg, bookKey, ctx.logger, signal, authCtx)
         }),
         signal
       );
@@ -1006,14 +1264,18 @@
   }
 
   async function testConnection(ctx = {}) {
-    clearTokenCache();
     const fetchFn = ctx.fetchFn || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
     if (!fetchFn) {
       throw new Error("No fetch implementation available for Grimmory adapter.");
     }
-    const cfg = getConfig(ctx.settings);
-    if (!cfg.baseUrl || !cfg.username || !cfg.password) {
-      throw new Error("Grimmory server URL, username, and password are required.");
+    const cfg = getConfig(ctx.settings, ctx.session);
+    const authCtx = {
+      session: ctx.session,
+      onSessionUpdated: ctx.onSessionUpdated
+    };
+    const cachedSession = cfg.baseUrl ? seedSessionCache(cfg, ctx.session) : null;
+    if (!cfg.baseUrl || (!hasUsableSession(cachedSession) && !(cfg.username && cfg.password))) {
+      throw new Error("Grimmory sign-in required. Sign in from the Library Server tab.");
     }
     assertSecureTransport(cfg);
 
@@ -1030,7 +1292,8 @@
       `/api/v1/notebook?page=0&size=1&${typesQs}`,
       { method: "GET" },
       signal,
-      parseJsonSafe
+      parseJsonSafe,
+      authCtx
     );
     const entryCount = Array.isArray(countData)
       ? countData.length
@@ -1046,7 +1309,8 @@
       "/api/v1/notebook/books",
       { method: "GET" },
       signal,
-      parseJsonSafe
+      parseJsonSafe,
+      authCtx
     );
     const bookCount = Array.isArray(booksData)
       ? booksData.length
@@ -1071,7 +1335,8 @@
         type: "heading",
         title: "Grimmory Server",
         default: null,
-        description: "Connect to your self-hosted Grimmory server (e.g., https://books.example.com)."
+        description:
+          "Connect to your self-hosted Grimmory server (e.g., https://books.example.com). Sign in from the Library Server tab — your password is never saved."
       },
       {
         key: "grimmoryEnabled",
@@ -1085,22 +1350,16 @@
         type: "string",
         default: "",
         title: "Grimmory server URL",
-        description: "The web address of your Grimmory library (e.g., https://books.example.com)."
+        description:
+          "The web address of your Grimmory library (e.g., https://books.example.com). You can also set this when signing in from the Library Server tab."
       },
       {
         key: "grimmoryUsername",
         type: "string",
         default: "",
         title: "Grimmory username",
-        description: "The username you use to sign in to Grimmory in a web browser (not your OPDS e-reader download login)."
-      },
-      {
-        key: "grimmoryPassword",
-        type: "string",
-        default: "",
-        title: "Grimmory password",
         description:
-          "Tip: instead of typing it here, use 'Set Up Grimmory' (or 'Update Login') in the Reading Sync toolbar panel so your password stays hidden while you type. Saved unencrypted on this computer in Logseq's plugin settings."
+          "The username you use to sign in to Grimmory in a web browser (not your OPDS e-reader download login). Manage your session in the Library Server tab."
       },
       {
         key: "grimmoryIncludeBookmarks",
@@ -1131,11 +1390,14 @@
     id: "grimmory",
     name: "Grimmory",
     kind: "remote",
+    authType: "login-refresh",
     shortDescription: SHORT_DESCRIPTION,
     quickSetup: QUICK_SETUP,
     emptyHint: EMPTY_HINT,
     isConfigured,
     getSecurityWarnings,
+    signIn,
+    signOut,
     fetch: fetchPayloads,
     testConnection,
     getSettingsSchema,

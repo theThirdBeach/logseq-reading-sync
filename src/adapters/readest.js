@@ -271,7 +271,7 @@
       return parseBookObject(data, fileName, options);
     }
 
-    throw new Error("This JSON file does not match a recognized Readest export format.");
+    throw new Error("This file doesn't look like a Readest export. Try exporting it again from Readest as .json or .md.");
   }
 
   // ---------------------------------------------------------------------------
