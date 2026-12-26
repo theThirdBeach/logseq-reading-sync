@@ -6,23 +6,28 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  build-and-test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
+
+      - name: Type check (JSDoc + tsc)
+        run: npm run typecheck
 
       - name: Run tests
         run: npm test
@@ -30,7 +35,7 @@ jobs:
       - name: Verify release tag matches package.json version
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
-          PKG_VERSION="$(node -p "require('./package.json').version")"
+          PKG_VERSION="$(node --input-type=module -e 'import fs from "node:fs"; console.log(JSON.parse(fs.readFileSync("package.json", "utf8")).version);')"
           echo "Tag version: ${TAG_VERSION}"
           echo "package.json version: ${PKG_VERSION}"
           if [ "${TAG_VERSION}" != "${PKG_VERSION}" ]; then
@@ -41,13 +46,44 @@ jobs:
       - name: Build dist package
         run: npm run build
 
-      - name: Package dist zip
+      - name: Verify dist/index.html has no node_modules references
         run: |
-          cd dist
-          zip -r "../logseq-reading-sync-${GITHUB_REF_NAME}.zip" .
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const html = fs.readFileSync("dist/index.html", "utf8");
+            if (html.includes("node_modules/")) {
+              console.error("ERROR: dist/index.html still references node_modules/");
+              process.exit(1);
+            }
+          '
+
+      - name: Stage and zip plugin package
+        run: |
+          mkdir -p stage/logseq-reading-sync
+          cp -r dist/* stage/logseq-reading-sync/
+          (cd stage && zip -r "../logseq-reading-sync-${GITHUB_REF_NAME}.zip" logseq-reading-sync)
+
+      - name: Upload release zip artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-zip
+          path: logseq-reading-sync-${{ github.ref_name }}.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release zip artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-zip
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: logseq-reading-sync-${{ github.ref_name }}.zip
           generate_release_notes: true

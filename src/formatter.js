@@ -1,13 +1,10 @@
-(function (root, factory) {
-  if (typeof module === "object" && module.exports) {
-    module.exports = factory();
-  } else {
-    root.ReadingSyncFormatter = factory();
-  }
-})(typeof globalThis !== "undefined" ? globalThis : this, function () {
-  "use strict";
+// @ts-check
 
-  function formatQuote(text) {
+/**
+ * @param {unknown} text
+ * @returns {string}
+ */
+export function formatQuote(text) {
     const cleaned = String(text == null ? "" : text).replace(/\r\n/g, "\n").trim();
     if (!cleaned) return "";
     return cleaned
@@ -16,7 +13,11 @@
       .join("\n");
   }
 
-  function formatLocatorPrefix(locator) {
+/**
+ * @param {unknown} locator
+ * @returns {string}
+ */
+export function formatLocatorPrefix(locator) {
     const cleaned = String(locator == null ? "" : locator).trim();
     return cleaned ? `${cleaned} — ` : "";
   }
@@ -31,7 +32,103 @@
       .trim();
   }
 
-  function formatEntryBlocks(entry, options = {}) {
+const UNSAFE_SCHEME_RE = /^(?:javascript|data|vbscript):/i;
+const SAFE_HTTP_URL_RE = /^https?:\/\//i;
+const CONTROL_AND_WS_RE = /[\u0000-\u0020\u007f]+/g;
+
+/**
+ * @param {string} text
+ * @returns {string}
+ */
+function neutralizeDelimiters(text) {
+  return text
+    .replace(/\{(?=\{)/g, "{\u200b")
+    .replace(/\}(?=\})/g, "}\u200b")
+    .replace(/\((?=\()/g, "(\u200b")
+    .replace(/\)(?=\))/g, ")\u200b");
+}
+
+/**
+ * Strips executable link targets (javascript:, data:, vbscript:) from markdown links
+ * and neutralizes Logseq macros/block-refs outside safe http(s) link targets,
+ * in linear time without backtracking risk.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function neutralizeUnsafeMarkdownLinksAndDelimiters(text) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const openBracket = text.indexOf("[", i);
+    if (openBracket === -1) {
+      out += neutralizeDelimiters(text.slice(i));
+      break;
+    }
+    const closeBracket = text.indexOf("](", openBracket + 1);
+    if (closeBracket === -1) {
+      out += neutralizeDelimiters(text.slice(i));
+      break;
+    }
+    const labelStart = text.lastIndexOf("[", closeBracket);
+    if (labelStart > openBracket) {
+      out += neutralizeDelimiters(text.slice(i, labelStart));
+      i = labelStart;
+      continue;
+    }
+    const label = text.slice(openBracket + 1, closeBracket);
+    const targetStart = closeBracket + 2;
+    let depth = 1;
+    let j = targetStart;
+    while (j < text.length && depth > 0) {
+      const ch = text.charCodeAt(j);
+      if (ch === 40) depth += 1;
+      else if (ch === 41) depth -= 1;
+      j += 1;
+    }
+    if (depth !== 0) {
+      out += neutralizeDelimiters(text.slice(i, targetStart));
+      i = targetStart;
+      continue;
+    }
+    const rawTarget = text.slice(targetStart, j - 1);
+    const normalizedTarget = rawTarget.replace(CONTROL_AND_WS_RE, "");
+    const safeLabel = neutralizeDelimiters(label);
+    out += neutralizeDelimiters(text.slice(i, openBracket));
+    if (UNSAFE_SCHEME_RE.test(normalizedTarget)) {
+      out += `[${safeLabel}](#blocked-unsafe-link)`;
+    } else if (SAFE_HTTP_URL_RE.test(normalizedTarget) && !/\{\{|\}\}/.test(rawTarget)) {
+      out += `[${safeLabel}](${rawTarget})`;
+    } else {
+      out += `[${safeLabel}](${neutralizeDelimiters(rawTarget)})`;
+    }
+    i = j;
+  }
+  return out;
+}
+
+/**
+ * Neutralizes Logseq macros/embeds ({{...}}), block references ((...)), and
+ * unsafe markdown link schemes (javascript:, data:, vbscript:) in imported
+ * text while keeping normal reading prose, single braces, single parentheses,
+ * [[wikilinks]], and http(s) links intact.
+ *
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function sanitizeImportedText(raw) {
+  if (raw == null) return "";
+  const str = String(raw);
+  if (!str) return "";
+  return neutralizeUnsafeMarkdownLinksAndDelimiters(str);
+}
+
+/**
+ * @param {Partial<import("./types.js").Entry> | null | undefined} entry
+ * @param {import("./types.js").FormatEntryOptions} [options]
+ * @returns {import("./types.js").FormattedEntryBlocks}
+ */
+export function formatEntryBlocks(entry, options = {}) {
     const layout =
       options.entryLayout === "quote-first" || options.entryLayout === "flat"
         ? options.entryLayout
@@ -43,9 +140,9 @@
     const safeSourceTitle = sanitizeWikiLinkText(options.sourceTitle || "");
 
     const type = String((entry && entry.entryType) || "HIGHLIGHT").toUpperCase();
-    const text = String((entry && entry.text) || "").replace(/\r\n/g, "\n").trim();
-    const note = String((entry && entry.note) || "").replace(/\r\n/g, "\n").trim();
-    const rawLocator = String((entry && entry.locator) || "").trim();
+    const text = sanitizeImportedText(String((entry && entry.text) || "").replace(/\r\n/g, "\n").trim());
+    const note = sanitizeImportedText(String((entry && entry.note) || "").replace(/\r\n/g, "\n").trim());
+    const rawLocator = sanitizeImportedText(String((entry && entry.locator) || "").trim());
     const effectiveLocator = suppressLocator ? "" : rawLocator;
     const locatorPrefix = formatLocatorPrefix(effectiveLocator);
 
@@ -169,13 +266,16 @@
   const STRIPPED_COMPARE_PROP_RE =
     /^(?:reading-sync-[a-z0-9-]+|id|collapsed|heading|logseq\.order-list-type)::\s*/i;
 
-  /**
-   * Normalizes block text for safe local-edit comparison by removing inline
-   * plugin tracking property lines (reading-sync-*:: ...) and Logseq system
-   * inline properties (id::, collapsed::, heading::, logseq.order-list-type::),
-   * and trimming per-line trailing whitespace and CRLF.
-   */
-  function normalizeBlockTextForCompare(raw) {
+/**
+ * Normalizes block text for safe local-edit comparison by removing inline
+ * plugin tracking property lines (reading-sync-*:: ...) and Logseq system
+ * inline properties (id::, collapsed::, heading::, logseq.order-list-type::),
+ * and trimming per-line trailing whitespace and CRLF.
+ *
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function normalizeBlockTextForCompare(raw) {
     if (raw == null) return "";
     return String(raw)
       .replace(/\r\n/g, "\n")
@@ -186,11 +286,14 @@
       .trim();
   }
 
-  /**
-   * Strips leading Markdown heading markers (e.g. "## Reference Jots" -> "Reference Jots")
-   * for matching configurable section headings reliably.
-   */
-  function normalizeHeadingText(raw) {
+/**
+ * Strips leading Markdown heading markers (e.g. "## Reference Jots" -> "Reference Jots")
+ * for matching configurable section headings reliably.
+ *
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function normalizeHeadingText(raw) {
     if (raw == null) return "";
     return String(raw)
       .replace(/\r\n/g, "\n")
@@ -200,11 +303,11 @@
       .toLowerCase();
   }
 
-  return {
-    formatQuote,
-    formatLocatorPrefix,
-    formatEntryBlocks,
-    normalizeBlockTextForCompare,
-    normalizeHeadingText
-  };
-});
+export default {
+  formatQuote,
+  formatLocatorPrefix,
+  sanitizeImportedText,
+  formatEntryBlocks,
+  normalizeBlockTextForCompare,
+  normalizeHeadingText
+};

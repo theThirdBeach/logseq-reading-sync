@@ -1,6 +1,7 @@
 {
   "name": "logseq-reading-sync",
-  "version": "0.2.0",
+  "version": "0.3.0",
+  "type": "module",
   "title": "Reading Sync",
   "description": "Universal, non-destructive reading highlights and notes sync for Logseq DB and Markdown graphs. Supports Kindle, Libby, KOReader, Kobo, Readest, Moon+ Reader, CSV exports, Grimmory/Booklore, Readwise, Kavita, Wallabag, Karakeep/Hoarder, and WebDAV folders.",
   "author": "theThirdBeach",
@@ -39,6 +40,9 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.js",
+    "test:coverage": "node --test --experimental-test-coverage test/*.test.js",
+    "test:real-graph": "node --test test/e2e/real-logseq-graph.test.js",
+    "typecheck": "tsc --noEmit",
     "build": "node scripts/build.js"
   },
   "logseq": {
@@ -49,5 +53,9 @@
   },
   "dependencies": {
     "@logseq/libs": "^0.3.6"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
   }
 }

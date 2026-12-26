@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "skipLibCheck": true
+  },
+  "include": [
+    "src/types.d.ts",
+    "src/model.js",
+    "src/formatter.js",
+    "src/auth-store.js",
+    "src/adapters/registry.js",
+    "src/adapters/http.js"
+  ]
+}

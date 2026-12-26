@@ -1,8 +1,6 @@
-"use strict";
-
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const authStoreModule = require("../src/auth-store");
+import test from "node:test";
+import assert from "node:assert/strict";
+import authStoreModule from "../src/auth-store.js";
 
 function createMemoryStorage() {
   const data = new Map();
@@ -209,9 +207,85 @@ test("auth-store default singleton works safely in Node without localStorage", (
   authStoreModule.clearAllMemory();
   assert.equal(authStoreModule.getSession("grimmory"), null);
   assert.equal(authStoreModule.hasPersistedSession("grimmory"), false);
+  assert.equal(authStoreModule.isPersistent("grimmory"), false);
   assert.equal(authStoreModule.isSignedIn("grimmory"), false);
   authStoreModule.setSession("grimmory", { accessToken: "mem-tok" });
   assert.equal(authStoreModule.isSignedIn("grimmory"), true);
+  assert.equal(authStoreModule.isPersistent("grimmory"), false);
   authStoreModule.clearAllMemory();
   assert.equal(authStoreModule.isSignedIn("grimmory"), false);
+});
+
+test("auth-store isPersistent tracks WebDAV session-only default vs explicit persist and strips invalid password fields", () => {
+  const storage = createMemoryStorage();
+  const store = authStoreModule.createAuthStore({ storage });
+
+  assert.equal(store.isPersistent(""), false);
+  assert.equal(store.isPersistent("webdav"), false);
+
+  // Default (no persist flag) keeps WebDAV password in RAM only
+  const memOnly = store.setSession(
+    "webdav",
+    {
+      baseUrl: "https://dav.example.com",
+      username: "dav-user",
+      password: "ram-only-password"
+    },
+    { allowBasicSecret: true }
+  );
+  assert.equal(memOnly.password, "ram-only-password");
+  assert.equal(store.isSignedIn("webdav"), true);
+  assert.equal(store.isPersistent("webdav"), false);
+  assert.equal(store.hasPersistedSession("webdav"), false);
+  assert.equal(storage.data.size, 0);
+
+  // Explicit persist: true writes to storage and reports isPersistent() === true
+  store.setSession(
+    "webdav",
+    {
+      baseUrl: "https://dav.example.com",
+      username: "dav-user",
+      password: "persisted-password"
+    },
+    { persist: true, allowBasicSecret: true }
+  );
+  assert.equal(store.isPersistent("webdav"), true);
+  assert.equal(store.hasPersistedSession("webdav"), true);
+
+  // Cold reload preserves isPersistent() === true and password
+  const reloaded = authStoreModule.createAuthStore({ storage });
+  assert.equal(reloaded.isPersistent("webdav"), true);
+  assert.equal(reloaded.getSession("webdav").password, "persisted-password");
+
+  // Downgrading to persist: false clears storage and sets isPersistent() === false
+  reloaded.setSession(
+    "webdav",
+    { baseUrl: "https://dav.example.com", username: "dav-user", password: "ram-again" },
+    { persist: false, allowBasicSecret: true }
+  );
+  assert.equal(reloaded.isPersistent("webdav"), false);
+  assert.equal(reloaded.hasPersistedSession("webdav"), false);
+
+  // Empty/non-string password in localStorage is stripped on read
+  storage.setItem(
+    `${authStoreModule.STORAGE_PREFIX}empty-pw`,
+    JSON.stringify({ accessToken: "tok", password: "" })
+  );
+  storage.setItem(
+    `${authStoreModule.STORAGE_PREFIX}null-pw`,
+    JSON.stringify({ accessToken: "tok", password: null })
+  );
+  const fresh = authStoreModule.createAuthStore({ storage });
+  assert.equal("password" in fresh.getSession("empty-pw"), false);
+  assert.equal("password" in fresh.getSession("null-pw"), false);
+  assert.equal(fresh.isPersistent("empty-pw"), true);
+
+  // Clear removes persistence
+  reloaded.clearSession("webdav");
+  assert.equal(reloaded.isPersistent("webdav"), false);
+
+  // Default trust note clearly discloses plaintext localStorage in Logseq profile
+  assert.match(authStoreModule.DEFAULT_PERSIST_TRUST_NOTE, /plaintext/i);
+  assert.match(authStoreModule.DEFAULT_PERSIST_TRUST_NOTE, /localStorage/);
+  assert.match(authStoreModule.DEFAULT_PERSIST_TRUST_NOTE, /outside your synced graph/i);
 });

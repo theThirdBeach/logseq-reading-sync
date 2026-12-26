@@ -1,11 +1,11 @@
-"use strict";
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import ui from "../src/ui.js";
 
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const ui = require("../src/ui");
-
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 
 test("XSS escaping protects titles, server cards, setup fields, sample notes, errors, and guides", () => {
@@ -435,7 +435,7 @@ test("dynamic Sign-In drawer renders custom fields, never pre-fills secrets, and
   assert.match(defaultPersistHtml, /id="lrs-setup-keep-signed-in"[^>]*checked/);
   assert.ok(
     defaultPersistHtml.includes(
-      "Your credentials are never written to Logseq Settings. Only a revocable sign-in token is stored locally on this computer (outside your synced Logseq graph)."
+      "Your credentials are never written to Logseq Settings. Session tokens are stored locally in plain browser storage (localStorage) in Logseq&#39;s profile on this computer (outside your synced graph folder)."
     )
   );
   assert.equal(defaultPersistHtml.includes("Logseq's plugin settings"), false);
@@ -783,4 +783,287 @@ test("dist/index.html smoke check exists and has zero node_modules references", 
   const content = fs.readFileSync(distHtmlPath, "utf8");
   assert.equal(content.includes("node_modules/"), false, "dist/index.html must not reference node_modules/");
   assert.ok(content.includes("./vendor/lsplugin.user.js"));
+  assert.ok(content.includes("./index.js"));
+});
+
+test("html and trustedHtml tagged template helpers auto-escape values and flatten arrays safely", () => {
+  const hostile = `<img src=x onerror=alert(1)>"><script>alert(1)</script>`;
+  const rendered = ui.html`<div title="${hostile}">${[
+    "plain",
+    0,
+    null,
+    undefined,
+    false,
+    true,
+    [hostile],
+    { __html: hostile },
+    ui.trustedHtml(`<em>ok</em>`)
+  ]}</div>`;
+
+  assert.equal(typeof rendered, "string");
+  assert.equal(rendered.includes("<img"), false);
+  assert.equal(rendered.includes("<script>"), false);
+  assert.ok(rendered.includes("plain0"));
+  assert.ok(rendered.includes("[object Object]"));
+  assert.ok(rendered.includes("<em>ok</em>"));
+  assert.ok(rendered.includes("&lt;img src=x onerror=alert(1)&gt;"));
+});
+
+test("renderServerCard shows stability pill for beta/unofficial with metadata tooltip, clean for stable", () => {
+  const html = ui.renderPanelHtml({
+    activeTab: "server",
+    remoteAdapters: [
+      {
+        id: "srv-stable",
+        name: "Stable Server",
+        configured: true,
+        stability: "stable",
+        apiVersionTested: "v2",
+        lastVerified: "2026-12-01"
+      },
+      {
+        id: "srv-beta",
+        name: "Beta Server",
+        configured: true,
+        stability: "beta",
+        apiVersionTested: "v1.4",
+        lastVerified: "2026-12-10"
+      },
+      {
+        id: "srv-unofficial",
+        name: "Unofficial Server",
+        configured: true,
+        stability: "unofficial"
+      }
+    ]
+  });
+
+  // Stable card gets tooltip on name without cluttering pill
+  assert.equal(html.includes("lrs-stability-pill-stable"), false);
+  assert.ok(html.includes('title="API tested: v2 · Verified: 2026-12-01">Stable Server</span>'));
+
+  // Beta and unofficial pills rendered cleanly
+  assert.ok(
+    html.includes(
+      '<span class="lrs-stability-pill lrs-stability-pill-beta" title="API tested: v1.4 · Verified: 2026-12-10">beta</span>'
+    )
+  );
+  assert.ok(
+    html.includes('<span class="lrs-stability-pill lrs-stability-pill-unofficial">unofficial</span>')
+  );
+
+  const css = ui.getIframeStyles();
+  assert.ok(css.includes(".lrs-stability-pill"));
+  assert.ok(css.includes(".lrs-stability-pill-beta"));
+  assert.ok(css.includes(".lrs-stability-pill-unofficial"));
+});
+
+test("preview card renders filter input only when books.length > 3 and sets data-book-title", () => {
+  const threeBooksHtml = ui.renderPanelHtml({
+    preview: {
+      sourceType: "file",
+      syncedBooks: [
+        { externalBookId: "1", title: "Alpha Book", added: 1 },
+        { externalBookId: "2", title: "Beta Book", added: 1 },
+        { externalBookId: "3", title: "Gamma Book", added: 1 }
+      ]
+    }
+  });
+  assert.equal(threeBooksHtml.includes('id="lrs-preview-filter"'), false);
+  assert.ok(threeBooksHtml.includes('data-book-title="alpha book"'));
+  assert.ok(threeBooksHtml.includes('data-book-title="beta book"'));
+  assert.ok(threeBooksHtml.includes('data-book-title="gamma book"'));
+
+  const fourBooksHtml = ui.renderPanelHtml({
+    preview: {
+      sourceType: "remote",
+      syncedBooks: [
+        { externalBookId: "1", title: "Dune", added: 2 },
+        { externalBookId: "2", title: "Focus", added: 1 },
+        { externalBookId: "3", title: "Meditations", added: 3 },
+        { externalBookId: "4", title: "Clean Code", added: 1 }
+      ]
+    }
+  });
+  assert.match(
+    fourBooksHtml,
+    /<input type="search" id="lrs-preview-filter" class="lrs-input lrs-preview-filter" placeholder="Filter books…" aria-label="Filter preview books" \/>/
+  );
+  assert.ok(fourBooksHtml.includes('data-book-title="meditations"'));
+  assert.ok(fourBooksHtml.includes('data-book-title="clean code"'));
+
+  const css = ui.getIframeStyles();
+  assert.ok(css.includes(".lrs-preview-filter"));
+});
+
+test("sync history renders optional non-destructive manifest details without delete/undo controls", () => {
+  const html = ui.renderPanelHtml({
+    syncHistory: [
+      {
+        timestamp: "2026-12-20T10:15:00Z",
+        source: "Kindle",
+        bookCount: 2,
+        added: 4,
+        ok: true,
+        createdCount: 6,
+        manifestSummary: "Added blocks to Dune and Focus.",
+        details: [
+          { title: "Dune", added: 4 },
+          "Focus (2 added)"
+        ]
+      },
+      {
+        timestamp: "2026-12-21T11:00:00Z",
+        source: "Readwise",
+        bookCount: 1,
+        added: 1,
+        ok: true,
+        details: "Single note appended to Meditations."
+      }
+    ]
+  });
+
+  assert.ok(html.includes('class="lrs-history-manifest"'));
+  assert.ok(html.includes("<summary>Last sync details</summary>"));
+  assert.ok(html.includes("6 blocks added"));
+  assert.ok(html.includes("Added blocks to Dune and Focus."));
+  assert.ok(html.includes("<li>Dune (4 added)</li>"));
+  assert.ok(html.includes("<li>Focus (2 added)</li>"));
+  assert.ok(html.includes("Single note appended to Meditations."));
+  assert.equal(/undo|remove|delete/i.test(html.match(/class="lrs-history-manifest"[\s\S]*?<\/details>/)[0]), false);
+
+  const css = ui.getIframeStyles();
+  assert.ok(css.includes(".lrs-history-manifest"));
+});
+
+test("panel XSS regression test escapes <img onerror> and <script> across every rendered field", () => {
+  const payloads = [
+    `<img src=x onerror=alert(1)>`,
+    `"><script>alert(1)</script>`
+  ];
+
+  for (const payload of payloads) {
+    const mainHtml = ui.renderPanelHtml({
+      activeTab: "server",
+      statusText: payload,
+      lastSummary: payload,
+      autoSyncNotice: payload,
+      selectedServerId: payload,
+      remoteAdapters: [
+        {
+          id: payload,
+          name: payload,
+          configured: true,
+          connectionLabel: payload,
+          authStatusLabel: payload,
+          shortDescription: payload,
+          stability: "beta",
+          apiVersionTested: payload,
+          lastVerified: payload,
+          sessionExpired: true,
+          hasCursor: true
+        },
+        {
+          id: `unconn-${payload}`,
+          name: payload,
+          configured: false,
+          shortDescription: payload
+        }
+      ],
+      fileAdapters: [
+        {
+          id: payload,
+          name: payload,
+          fileAccept: ".json",
+          exportGuide: payload,
+          shortDescription: payload
+        }
+      ],
+      showQuickSetup: true,
+      quickSetupKeepSignedIn: true,
+      quickSetupTargetName: payload,
+      quickSetup: {
+        title: payload,
+        trustNote: payload,
+        fields: [
+          {
+            id: "custom",
+            label: payload,
+            type: "text",
+            placeholder: payload,
+            helpText: payload
+          }
+        ]
+      },
+      quickSetupValues: { custom: payload },
+      quickSetupError: payload,
+      errors: [payload, payload],
+      warnings: [payload, payload, payload],
+      ignoredBooks: [{ id: payload, title: payload }],
+      recentBooks: [{ title: payload, pageName: payload, added: 1, updated: 1 }],
+      syncHistory: [
+        {
+          timestamp: "2026-12-25T12:00:00Z",
+          source: payload,
+          error: payload,
+          ok: false,
+          createdCount: 2,
+          manifestSummary: payload,
+          details: [payload, { title: payload, added: 1 }]
+        },
+        {
+          timestamp: "2026-12-25T12:05:00Z",
+          source: payload,
+          ok: true,
+          details: payload
+        }
+      ]
+    });
+
+    assert.equal(/<img\b/i.test(mainHtml), false, `Unescaped <img tag found in main panel for ${payload}`);
+    assert.equal(/<script\b/i.test(mainHtml), false, `Unescaped <script tag found in main panel for ${payload}`);
+
+    const previewHtml = ui.renderPanelHtml({
+      statusText: payload,
+      lastSummary: payload,
+      graphName: payload,
+      preview: {
+        sourceType: "remote",
+        sourceLabel: payload,
+        graphName: payload,
+        emptyHint: payload,
+        schemaReport: {
+          isDbGraph: true,
+          bookTag: payload,
+          matchedBookTag: false,
+          matchedProperties: [payload],
+          missingProperties: [payload],
+          quoteTagMatched: true,
+          quoteTagName: payload,
+          locationMatched: true,
+          locationPropertyName: payload,
+          sourceMatched: true,
+          sourcePropertyName: payload
+        },
+        sampleNotes: [
+          {
+            bookTitle: payload,
+            pageName: payload,
+            isNewPage: true,
+            parentText: payload,
+            childText: payload
+          }
+        ],
+        syncedBooks: [
+          { externalBookId: payload, title: payload, pageName: payload, disambiguated: true, added: 1 },
+          { externalBookId: `b2-${payload}`, title: payload, pageName: payload, added: 1 },
+          { externalBookId: `b3-${payload}`, title: payload, pageName: payload, added: 1 },
+          { externalBookId: `b4-${payload}`, title: payload, pageName: payload, added: 1 }
+        ]
+      }
+    });
+
+    assert.equal(/<img\b/i.test(previewHtml), false, `Unescaped <img tag found in preview panel for ${payload}`);
+    assert.equal(/<script\b/i.test(previewHtml), false, `Unescaped <script tag found in preview panel for ${payload}`);
+  }
 });

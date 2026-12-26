@@ -5,21 +5,27 @@
  * Logseq DB and Markdown graphs.
  */
 
-/* global logseq, ReadingSyncRegistry, ReadingSyncEngine, ReadingSyncUI, ReadingSyncModel, ReadingSyncAuthStore */
+import registry from "./src/adapters/registry.js";
+import model from "./src/model.js";
+import authStore from "./src/auth-store.js";
+import { redactError, detectCorsError } from "./src/adapters/http.js";
 
 const MAX_IMPORT_FILE_BYTES = 25 * 1024 * 1024; // 25 MB safety cap per file
 const MAX_IMPORT_BATCH_BYTES = 50 * 1024 * 1024; // 50 MB safety cap per import batch
 const MIN_AUTO_SYNC_MINUTES = 1;
 const MAX_AUTO_SYNC_MINUTES = 10080; // 1 week (prevents 32-bit setInterval overflow)
+const MAX_BACKOFF_MULTIPLIER = 8;
 const STARTUP_JITTER_MIN_MS = 8000;
 const STARTUP_JITTER_MAX_MS = 15000;
 const SETTINGS_DEBOUNCE_MS = 500;
 const STORAGE_KEY_PREFIX = "logseq-reading-sync:state:";
+const TOMBSTONES_KEY_PREFIX = "logseq-reading-sync:tombstones:v1:";
 const ACTIVE_TAB_STORAGE_KEY = "logseq-reading-sync:ui:v1:activeTab";
 const SESSION_ONLY_TRUST_NOTE =
   "Session-only: nothing is saved to disk. You'll sign in again after restarting Logseq.";
 const DEFAULT_PERSIST_TRUST_NOTE =
-  "Saved locally on this computer in Logseq's plugin settings.";
+  (authStore && authStore.DEFAULT_PERSIST_TRUST_NOTE) ||
+  "Your credentials are never written to Logseq Settings. Session tokens are stored locally in plaintext browser storage (localStorage) in Logseq's local Electron profile on this computer (outside your synced graph folder).";
 const AUTO_DETECT_ORDER = [
   "kindle",
   "koreader",
@@ -27,6 +33,7 @@ const AUTO_DETECT_ORDER = [
   "readest",
   "moonreader",
   "libby",
+  "generic-json",
   "readwise-csv"
 ];
 const NON_HIGHLIGHT_EXTENSIONS = new Set([
@@ -57,16 +64,50 @@ const NON_HIGHLIGHT_EXTENSIONS = new Set([
   ".mp3",
   ".m4b"
 ]);
-const MAX_TOMBSTONES = 50000;
+const MAX_TOMBSTONES = 100000;
 const MAX_SYNC_HISTORY = 10;
-const UNIFIED_DEFAULT_ACCEPT = ".txt,.html,.htm,.csv,.json,.lua,.annot,.xml,.md,.markdown,.mrexpt";
+const MAX_MANIFEST_BOOKS = 20;
+const MAX_CREATED_BLOCKS = 500;
+const UNIFIED_DEFAULT_ACCEPT =
+  ".txt,.html,.htm,.csv,.json,.jsonld,.lua,.annot,.xml,.md,.markdown,.mrexpt";
 const SECRET_FIELD_KEY_RE = /password|token|apikey|api_key|clientsecret|client_secret|secret/i;
+
+const STARTER_QUERIES = [
+  ";; Reading Sync — Recent Synced Highlights (Markdown & Datalog)",
+  "#+BEGIN_QUERY",
+  '{:title "Recent Reading Sync Highlights"',
+  " :query [:find (pull ?b [*])",
+  "         :where",
+  "         [?b :block/properties ?p]",
+  "         [(get ?p :reading-sync-id)]",
+  "         [(get ?p :reading-sync-role) ?role]",
+  '         [(= ?role "entry")]]',
+  " :result-transform (fn [result] (take 25 (reverse result)))}",
+  "#+END_QUERY",
+  "",
+  ";; Reading Sync — Unreviewed Highlights (with Processed? property enabled)",
+  "#+BEGIN_QUERY",
+  '{:title "Unreviewed Highlights"',
+  " :query [:find (pull ?b [*])",
+  "         :where",
+  "         [?b :block/properties ?p]",
+  "         [(get ?p :reading-sync-id)]",
+  "         [(get ?p :processed?) ?done]",
+  "         [(not= ?done true)]]}",
+  "#+END_QUERY",
+  "",
+  ";; Reading Sync — All Synced Books (Logseq DB / Tag-based)",
+  "{{query (page-tags #Book)}}",
+  "",
+  ";; Reading Sync — All Synced Books (Logseq Markdown)",
+  '{{query (page-property :tags "Book")}}'
+].join("\n");
 
 const FALLBACK_CONNECTION_SCHEMA = [
   {
     key: "grimmoryEnabled",
     type: "boolean",
-    default: true,
+    default: false,
     title: "Enable Grimmory sync",
     description: "When enabled, Grimmory highlights and notes are synced automatically and on demand."
   },
@@ -142,7 +183,7 @@ function buildAutoSyncSafetySchema() {
     {
       key: "skipDeletedEntries",
       type: "boolean",
-      default: false,
+      default: true,
       title: "Don't re-import notes you delete in Logseq",
       description:
         "Remembers notes that have already been synced so deleting one in Logseq won't bring it back on the next sync."
@@ -470,48 +511,16 @@ function buildSettingsSchema(registry) {
   ];
 }
 
-const initialRegistry =
-  typeof ReadingSyncRegistry !== "undefined"
-    ? ReadingSyncRegistry
-    : typeof require === "function"
-      ? (() => {
-          try {
-            return require("./src/adapters/registry");
-          } catch (_) {
-            return null;
-          }
-        })()
-      : null;
+const initialRegistry = registry;
 
 const SETTINGS_SCHEMA = buildSettingsSchema(initialRegistry);
 
 function getModelHelper() {
-  if (typeof ReadingSyncModel !== "undefined") return ReadingSyncModel;
-  if (typeof require === "function") {
-    try {
-      return require("./src/model");
-    } catch (_) {
-      return null;
-    }
-  }
-  return null;
+  return model;
 }
 
 function getDefaultAuthStore() {
-  if (typeof ReadingSyncAuthStore !== "undefined" && ReadingSyncAuthStore) {
-    return ReadingSyncAuthStore;
-  }
-  if (typeof globalThis !== "undefined" && globalThis.ReadingSyncAuthStore) {
-    return globalThis.ReadingSyncAuthStore;
-  }
-  if (typeof require === "function") {
-    try {
-      return require("./src/auth-store");
-    } catch (_) {
-      return null;
-    }
-  }
-  return null;
+  return authStore;
 }
 
 function isNonHighlightFileName(fileName) {
@@ -840,6 +849,7 @@ function createRuntime(deps) {
   let selfSettingsUpdateUntil = 0;
   let pendingSettingsPatch = null;
   let pendingFilePayloads = null;
+  let pendingPreviewCache = null;
   let hasCompletedManualSync = false;
   let selectedBookIds = new Set();
   let ignoredBooks = [];
@@ -847,6 +857,10 @@ function createRuntime(deps) {
   let sessionExpiredMap = {};
   let legacyMigrationPromise = null;
   let tombstoneSyncIds = [];
+  let tombstoneSet = new Set();
+  let storageWarnings = [];
+  let autoSyncConsecutiveFailures = 0;
+  let autoSyncSkipTicksRemaining = 0;
   let syncHistory = [];
   let panelOpen = false;
   let keydownBound = false;
@@ -870,7 +884,7 @@ function createRuntime(deps) {
     selectedFileSource: "auto",
     ignoredBooks: [],
     hasCursor: false,
-    skipDeletedEntries: false,
+    skipDeletedEntries: true,
     tombstoneCount: 0,
     syncHistory: [],
     autoSyncNotice: "",
@@ -887,6 +901,85 @@ function createRuntime(deps) {
     fileAdapters: []
   };
 
+  function safeLogError(prefix, err) {
+    if (typeof console !== "undefined" && typeof console.error === "function") {
+      console.error(prefix, redactError(err));
+    }
+  }
+
+  function safeLogWarn(prefix, err) {
+    if (typeof console !== "undefined" && typeof console.warn === "function") {
+      console.warn(prefix, redactError(err));
+    }
+  }
+
+  function formatErrorWithCorsHint(err, url) {
+    const rawMsg = err && err.message ? String(err.message) : String(err || "");
+    if (!url || /cors|cross-origin/i.test(rawMsg)) {
+      return rawMsg;
+    }
+    const hint = detectCorsError(err, url);
+    if (!hint) return rawMsg;
+    return rawMsg ? `${rawMsg} ${hint}` : hint;
+  }
+
+  function appendAll(target, source) {
+    if (!Array.isArray(target) || !Array.isArray(source)) return;
+    for (let i = 0; i < source.length; i++) {
+      target.push(source[i]);
+    }
+  }
+
+  function addStorageWarning(msg) {
+    const clean = String(msg || "").trim();
+    if (!clean) return;
+    if (!storageWarnings.includes(clean)) {
+      storageWarnings.push(clean);
+    }
+    if (!Array.isArray(uiState.warnings)) {
+      uiState.warnings = [];
+    }
+    if (!uiState.warnings.includes(clean)) {
+      uiState.warnings.push(clean);
+    }
+  }
+
+  function mergeStorageWarnings(warnings) {
+    const out = [];
+    if (Array.isArray(warnings)) {
+      for (let i = 0; i < warnings.length; i++) {
+        const w = String(warnings[i] || "").trim();
+        if (w && !out.includes(w)) out.push(w);
+      }
+    }
+    for (let i = 0; i < storageWarnings.length; i++) {
+      const w = storageWarnings[i];
+      if (w && !out.includes(w)) out.push(w);
+    }
+    return out;
+  }
+
+  function clearPendingPreviewCache() {
+    pendingPreviewCache = null;
+  }
+
+  function computeSettingsHash(settings) {
+    const s = settings && typeof settings === "object" ? settings : {};
+    const keys = Object.keys(s)
+      .filter((k) => !SECRET_FIELD_KEY_RE.test(k))
+      .sort();
+    const normalized = {};
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      normalized[k] = s[k];
+    }
+    try {
+      return JSON.stringify(normalized);
+    } catch (_) {
+      return String(keys.length);
+    }
+  }
+
   function hasAnyCursor() {
     return Object.keys(adapterCursors).some((k) => Boolean(adapterCursors[k]));
   }
@@ -897,27 +990,72 @@ function createRuntime(deps) {
 
   function getTombstoneSetForSettings(settings) {
     if (!settings || settings.skipDeletedEntries !== true) return null;
-    if (tombstoneSyncIds.length === 0) return null;
-    return tombstoneSyncIds.slice();
+    if (tombstoneSet.size === 0) return null;
+    return tombstoneSet;
   }
 
-  function recordTombstones(entryIds, settings) {
-    if (!settings || settings.skipDeletedEntries !== true) return false;
+  function recordTombstones(entryIds) {
     if (!Array.isArray(entryIds) || entryIds.length === 0) return false;
-    const seen = new Set(tombstoneSyncIds);
     let added = false;
-    for (const raw of entryIds) {
+    for (let i = 0; i < entryIds.length; i++) {
+      const raw = entryIds[i];
       const id = String(raw == null ? "" : raw).trim();
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
+      if (!id || tombstoneSet.has(id)) continue;
+      tombstoneSet.add(id);
       tombstoneSyncIds.push(id);
       added = true;
     }
     if (tombstoneSyncIds.length > MAX_TOMBSTONES) {
-      tombstoneSyncIds = tombstoneSyncIds.slice(tombstoneSyncIds.length - MAX_TOMBSTONES);
+      const overflow = tombstoneSyncIds.length - MAX_TOMBSTONES;
+      const evicted = tombstoneSyncIds.splice(0, overflow);
+      for (let i = 0; i < evicted.length; i++) {
+        tombstoneSet.delete(evicted[i]);
+      }
+      const warnMsg = `Deleted-note memory reached ${MAX_TOMBSTONES.toLocaleString()} entries; dropped ${evicted.length} oldest ${
+        evicted.length === 1 ? "ID" : "IDs"
+      }. Older deleted notes could reappear on a full resync.`;
+      safeLogWarn("[Reading Sync]", warnMsg);
+      addStorageWarning(warnMsg);
     }
-    uiState.tombstoneCount = tombstoneSyncIds.length;
+    uiState.tombstoneCount = tombstoneSet.size;
     return added;
+  }
+
+  function buildHistoryManifest(stats) {
+    const s = stats && typeof stats === "object" ? stats : {};
+    const createdBlocks = Array.isArray(s.createdBlocks) ? s.createdBlocks : [];
+    const totalFromStats = Number(s.createdBlocksTotal);
+    const createdCount =
+      Number.isFinite(totalFromStats) && totalFromStats > 0
+        ? totalFromStats
+        : createdBlocks.length;
+    if (createdCount <= 0 && createdBlocks.length === 0) {
+      return null;
+    }
+    const byBook = new Map();
+    for (let i = 0; i < createdBlocks.length; i++) {
+      const block = createdBlocks[i];
+      if (!block || typeof block !== "object") continue;
+      const label = String(block.bookTitle || block.pageName || "Untitled").trim();
+      if (!label) continue;
+      byBook.set(label, (byBook.get(label) || 0) + 1);
+    }
+    let bookCount = byBook.size;
+    if (bookCount === 0 && Array.isArray(s.syncedBooks)) {
+      bookCount = s.syncedBooks.filter((b) => (Number(b && b.added) || 0) > 0).length;
+    }
+    const manifestSummary =
+      bookCount > 0
+        ? `${createdCount} ${createdCount === 1 ? "block" : "blocks"} added across ${bookCount} ${
+            bookCount === 1 ? "book" : "books"
+          }`
+        : `${createdCount} ${createdCount === 1 ? "block" : "blocks"} added`;
+    const details = [];
+    for (const [title, added] of byBook.entries()) {
+      details.push({ title, added });
+      if (details.length >= MAX_MANIFEST_BOOKS) break;
+    }
+    return { createdCount, manifestSummary, details };
   }
 
   function recordSyncHistory(entry) {
@@ -936,6 +1074,15 @@ function createRuntime(deps) {
     if (entry.error) {
       rec.error = String(entry.error);
     }
+    if (Number.isFinite(Number(entry.createdCount)) && Number(entry.createdCount) > 0) {
+      rec.createdCount = Number(entry.createdCount);
+    }
+    if (typeof entry.manifestSummary === "string" && entry.manifestSummary.trim()) {
+      rec.manifestSummary = entry.manifestSummary.trim();
+    }
+    if (Array.isArray(entry.details) && entry.details.length > 0) {
+      rec.details = entry.details.slice(0, MAX_MANIFEST_BOOKS);
+    }
     syncHistory.unshift(rec);
     if (syncHistory.length > MAX_SYNC_HISTORY) {
       syncHistory.length = MAX_SYNC_HISTORY;
@@ -953,65 +1100,124 @@ function createRuntime(deps) {
     return `${STORAGE_KEY_PREFIX}${suffix}`;
   }
 
+  function getTombstonesStorageKey(graphName) {
+    const suffix = String(graphName || currentGraphName || "default").trim().toLowerCase() || "default";
+    return `${TOMBSTONES_KEY_PREFIX}${suffix}`;
+  }
+
+  function loadTombstoneArray(rawList) {
+    tombstoneSyncIds = [];
+    tombstoneSet = new Set();
+    if (!Array.isArray(rawList)) return;
+    for (let i = 0; i < rawList.length; i++) {
+      const id = String(rawList[i] == null ? "" : rawList[i]).trim();
+      if (!id || tombstoneSet.has(id)) continue;
+      tombstoneSet.add(id);
+      tombstoneSyncIds.push(id);
+    }
+    if (tombstoneSyncIds.length > MAX_TOMBSTONES) {
+      const overflow = tombstoneSyncIds.length - MAX_TOMBSTONES;
+      const evicted = tombstoneSyncIds.splice(0, overflow);
+      for (let i = 0; i < evicted.length; i++) {
+        tombstoneSet.delete(evicted[i]);
+      }
+      addStorageWarning(
+        `Deleted-note memory exceeded ${MAX_TOMBSTONES.toLocaleString()} entries; dropped ${evicted.length} oldest ${
+          evicted.length === 1 ? "ID" : "IDs"
+        }.`
+      );
+    }
+  }
+
+  function saveTombstones() {
+    try {
+      const ls = getSafeLocalStorage();
+      if (!ls) return;
+      ls.setItem(
+        getTombstonesStorageKey(currentGraphName),
+        JSON.stringify(tombstoneSyncIds)
+      );
+    } catch (err) {
+      safeLogWarn("[Reading Sync] Could not save deleted-note memory:", err);
+      addStorageWarning(
+        "Browser storage is full — deleted-note memory could not be saved. Free storage space or reset deleted-note memory in Reading Sync."
+      );
+    }
+  }
+
   function loadPersistedState(graphName) {
     try {
       const ls = getSafeLocalStorage();
       if (!ls) return;
-      const raw = ls.getItem(getStorageKey(graphName));
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") {
-        if (typeof parsed.lastSyncedAt === "string") uiState.lastSyncedAt = parsed.lastSyncedAt;
-        if (typeof parsed.lastSummary === "string") uiState.lastSummary = parsed.lastSummary;
-        if (typeof parsed.hasCompletedManualSync === "boolean") {
-          hasCompletedManualSync = parsed.hasCompletedManualSync;
-        }
-        if (Array.isArray(parsed.lastSyncedBooks)) {
-          uiState.recentBooks = parsed.lastSyncedBooks.slice(0, 12);
-        }
-        if (Array.isArray(parsed.ignoredBooks)) {
-          const seen = new Set();
-          ignoredBooks = [];
-          for (const item of parsed.ignoredBooks) {
-            if (!item || typeof item !== "object") continue;
-            const id = normalizeBookId(item.id);
-            if (!id || seen.has(id)) continue;
-            seen.add(id);
-            ignoredBooks.push({ id, title: String(item.title || id).trim() });
+      const tombRaw = ls.getItem(getTombstonesStorageKey(graphName));
+      let hasDedicatedTombstones = false;
+      if (tombRaw !== null && tombRaw !== undefined) {
+        try {
+          const parsedTomb = JSON.parse(tombRaw);
+          if (Array.isArray(parsedTomb)) {
+            loadTombstoneArray(parsedTomb);
+            hasDedicatedTombstones = true;
           }
+        } catch (err) {
+          safeLogWarn("[Reading Sync] Could not parse stored tombstones:", err);
         }
-        if (parsed.adapterCursors && typeof parsed.adapterCursors === "object" && !Array.isArray(parsed.adapterCursors)) {
-          adapterCursors = {};
-          for (const [k, v] of Object.entries(parsed.adapterCursors)) {
-            if (typeof k === "string" && typeof v === "string" && v.trim()) {
-              adapterCursors[k] = v.trim();
+      }
+
+      const raw = ls.getItem(getStorageKey(graphName));
+      let migratedLegacyTombstones = false;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          if (typeof parsed.lastSyncedAt === "string") uiState.lastSyncedAt = parsed.lastSyncedAt;
+          if (typeof parsed.lastSummary === "string") uiState.lastSummary = parsed.lastSummary;
+          if (typeof parsed.hasCompletedManualSync === "boolean") {
+            hasCompletedManualSync = parsed.hasCompletedManualSync;
+          }
+          if (Array.isArray(parsed.lastSyncedBooks)) {
+            uiState.recentBooks = parsed.lastSyncedBooks.slice(0, 12);
+          }
+          if (Array.isArray(parsed.ignoredBooks)) {
+            const seen = new Set();
+            ignoredBooks = [];
+            for (const item of parsed.ignoredBooks) {
+              if (!item || typeof item !== "object") continue;
+              const id = normalizeBookId(item.id);
+              if (!id || seen.has(id)) continue;
+              seen.add(id);
+              ignoredBooks.push({ id, title: String(item.title || id).trim() });
             }
           }
-        }
-        if (Array.isArray(parsed.tombstoneSyncIds)) {
-          const seenIds = new Set();
-          const cleaned = [];
-          for (const rawId of parsed.tombstoneSyncIds) {
-            const id = String(rawId == null ? "" : rawId).trim();
-            if (!id || seenIds.has(id)) continue;
-            seenIds.add(id);
-            cleaned.push(id);
+          if (parsed.adapterCursors && typeof parsed.adapterCursors === "object" && !Array.isArray(parsed.adapterCursors)) {
+            adapterCursors = {};
+            for (const [k, v] of Object.entries(parsed.adapterCursors)) {
+              if (typeof k === "string" && typeof v === "string" && v.trim()) {
+                adapterCursors[k] = v.trim();
+              }
+            }
           }
-          tombstoneSyncIds =
-            cleaned.length > MAX_TOMBSTONES ? cleaned.slice(cleaned.length - MAX_TOMBSTONES) : cleaned;
+          if (!hasDedicatedTombstones && Array.isArray(parsed.tombstoneSyncIds)) {
+            loadTombstoneArray(parsed.tombstoneSyncIds);
+            migratedLegacyTombstones = true;
+          }
+          if (Array.isArray(parsed.syncHistory)) {
+            syncHistory = parsed.syncHistory
+              .filter((item) => item && typeof item === "object")
+              .slice(0, MAX_SYNC_HISTORY);
+          }
         }
-        if (Array.isArray(parsed.syncHistory)) {
-          syncHistory = parsed.syncHistory
-            .filter((item) => item && typeof item === "object")
-            .slice(0, MAX_SYNC_HISTORY);
-        }
-        uiState.ignoredBooks = ignoredBooks.slice();
-        uiState.hasCursor = hasAnyCursor();
-        uiState.tombstoneCount = tombstoneSyncIds.length;
-        uiState.syncHistory = syncHistory.slice();
       }
-    } catch (_) {
-      // Ignore storage access/parse errors
+
+      uiState.ignoredBooks = ignoredBooks.slice();
+      uiState.hasCursor = hasAnyCursor();
+      uiState.tombstoneCount = tombstoneSet.size;
+      uiState.syncHistory = syncHistory.slice();
+
+      if (migratedLegacyTombstones) {
+        saveTombstones();
+        savePersistedState();
+      }
+    } catch (err) {
+      safeLogWarn("[Reading Sync] Could not load persisted state:", err);
     }
   }
 
@@ -1028,12 +1234,14 @@ function createRuntime(deps) {
           lastSyncedBooks: Array.isArray(uiState.recentBooks) ? uiState.recentBooks.slice(0, 12) : [],
           ignoredBooks: ignoredBooks.slice(),
           adapterCursors: { ...adapterCursors },
-          tombstoneSyncIds: tombstoneSyncIds.slice(-MAX_TOMBSTONES),
           syncHistory: syncHistory.slice(0, MAX_SYNC_HISTORY)
         })
       );
-    } catch (_) {
-      // Ignore storage quota/access errors
+    } catch (err) {
+      safeLogWarn("[Reading Sync] Could not save sync state:", err);
+      addStorageWarning(
+        "Browser storage is full — sync cursors and history could not be saved. Free storage space or reset deleted-note memory in Reading Sync."
+      );
     }
   }
 
@@ -1140,6 +1348,9 @@ function createRuntime(deps) {
         emptyHint: a.emptyHint || "",
         quickSetup: a.quickSetup || null,
         authType: a.authType || "",
+        stability: a.stability || "",
+        apiVersionTested: a.apiVersionTested || "",
+        lastVerified: a.lastVerified || "",
         connectionLabel: extractConnectionLabel(a, settings, session),
         authStatusLabel: formatAuthStatusLabel(a, configured, session, expired, settings),
         sessionExpired: expired,
@@ -1152,7 +1363,10 @@ function createRuntime(deps) {
       shortDescription: a.shortDescription || "",
       fileAccept: a.fileAccept || ".json,.csv",
       multipleFiles: Boolean(a.multipleFiles),
-      exportGuide: a.exportGuide || ""
+      exportGuide: a.exportGuide || "",
+      stability: a.stability || "",
+      apiVersionTested: a.apiVersionTested || "",
+      lastVerified: a.lastVerified || ""
     }));
 
     if (!activeTabInitialized) {
@@ -1192,7 +1406,7 @@ function createRuntime(deps) {
     uiState.ignoredBooks = ignoredBooks.slice();
     uiState.hasCursor = hasAnyCursor();
     uiState.skipDeletedEntries = settings.skipDeletedEntries === true;
-    uiState.tombstoneCount = tombstoneSyncIds.length;
+    uiState.tombstoneCount = tombstoneSet.size;
     uiState.syncHistory = syncHistory.slice();
   }
 
@@ -1887,7 +2101,7 @@ function createRuntime(deps) {
       btn.addEventListener("click", () => {
         const adapterId = btn.getAttribute("data-signout-adapter-id") || "";
         if (adapterId) {
-          signOutAdapter(adapterId).catch((e) => console.error("[Reading Sync]", e));
+          signOutAdapter(adapterId).catch((e) => safeLogError("[Reading Sync]", e));
         }
       });
     });
@@ -1929,7 +2143,7 @@ function createRuntime(deps) {
       const adapterId = activeAdapter ? activeAdapter.id : "grimmory";
       const { values, keepSignedIn } = readQuickSetupFormValues(activeAdapter);
       saveQuickSetup(adapterId, values, keepSignedIn).catch((e) =>
-        console.error("[Reading Sync]", e)
+        safeLogError("[Reading Sync]", e)
       );
     };
 
@@ -1974,7 +2188,7 @@ function createRuntime(deps) {
       btn.addEventListener("click", () => {
         const adapterId = btn.getAttribute("data-remote-sync-id") || undefined;
         runRemoteSync({ silent: false, adapterId, fromPanel: true }).catch((e) =>
-          console.error("[Reading Sync]", e)
+          safeLogError("[Reading Sync]", e)
         );
       });
     });
@@ -1984,7 +2198,7 @@ function createRuntime(deps) {
       btn.addEventListener("click", () => {
         const adapterId = btn.getAttribute("data-remote-preview-id") || undefined;
         runRemoteSync({ silent: false, dryRun: true, adapterId, fromPanel: true }).catch((e) =>
-          console.error("[Reading Sync]", e)
+          safeLogError("[Reading Sync]", e)
         );
       });
     });
@@ -1992,7 +2206,7 @@ function createRuntime(deps) {
     if (previewBtn) {
       previewBtn.addEventListener("click", () => {
         runRemoteSync({ silent: false, dryRun: true, fromPanel: true }).catch((e) =>
-          console.error("[Reading Sync]", e)
+          safeLogError("[Reading Sync]", e)
         );
       });
     }
@@ -2001,6 +2215,7 @@ function createRuntime(deps) {
       previewDismissBtn.addEventListener("click", () => {
         uiState.preview = null;
         pendingFilePayloads = null;
+        clearPendingPreviewCache();
         selectedBookIds = new Set();
         uiState.statusText = "Preview discarded — no changes were made to Logseq.";
         uiState.statusLevel = "info";
@@ -2010,7 +2225,27 @@ function createRuntime(deps) {
 
     if (confirmSyncBtn) {
       confirmSyncBtn.addEventListener("click", () => {
-        confirmPendingPreview({ fromPanel: true }).catch((e) => console.error("[Reading Sync]", e));
+        confirmPendingPreview({ fromPanel: true }).catch((e) => safeLogError("[Reading Sync]", e));
+      });
+    }
+
+    const previewFilterInput = document.getElementById("lrs-preview-filter");
+    if (previewFilterInput) {
+      previewFilterInput.addEventListener("input", () => {
+        const query = String(previewFilterInput.value || "").trim().toLowerCase();
+        const items = document.querySelectorAll(".lrs-preview-item");
+        items.forEach((item) => {
+          if (!item) return;
+          const titleAttr =
+            typeof item.getAttribute === "function"
+              ? String(item.getAttribute("data-book-title") || "").toLowerCase()
+              : "";
+          const visible = !query || titleAttr.includes(query);
+          if (item.style) {
+            item.style.display = visible ? "" : "none";
+          }
+          item.hidden = !visible;
+        });
       });
     }
 
@@ -2121,7 +2356,7 @@ function createRuntime(deps) {
       btn.addEventListener("click", () => {
         const adapterId = btn.getAttribute("data-full-resync-id") || undefined;
         runRemoteSync({ silent: false, fullResync: true, adapterId, fromPanel: true }).catch((e) =>
-          console.error("[Reading Sync]", e)
+          safeLogError("[Reading Sync]", e)
         );
       });
     });
@@ -2130,7 +2365,7 @@ function createRuntime(deps) {
     if (fullResyncBtn) {
       fullResyncBtn.addEventListener("click", () => {
         runRemoteSync({ silent: false, fullResync: true, fromPanel: true }).catch((e) =>
-          console.error("[Reading Sync]", e)
+          safeLogError("[Reading Sync]", e)
         );
       });
     }
@@ -2181,7 +2416,7 @@ function createRuntime(deps) {
           try {
             await handleFolderOrDropImport(files, { fromFolder: true });
           } catch (err) {
-            console.error("[Reading Sync] Folder import failed:", err);
+            safeLogError("[Reading Sync] Folder import failed:", err);
           }
         };
         folderInput.click();
@@ -2219,7 +2454,7 @@ function createRuntime(deps) {
             if (files.length === 0) return;
             return handleFolderOrDropImport(files, { fromFolder: hasDirectory || files.length > 1 });
           })
-          .catch((err) => console.error("[Reading Sync] Drop import failed:", err));
+          .catch((err) => safeLogError("[Reading Sync] Drop import failed:", err));
       });
     }
 
@@ -2228,14 +2463,14 @@ function createRuntime(deps) {
       btn.addEventListener("click", () => {
         const adapterId = btn.getAttribute("data-remote-test-id") || undefined;
         testRemoteConnection({ adapterId, fromPanel: true }).catch((e) =>
-          console.error("[Reading Sync]", e)
+          safeLogError("[Reading Sync]", e)
         );
       });
     });
 
     if (testBtn) {
       testBtn.addEventListener("click", () => {
-        testRemoteConnection({ fromPanel: true }).catch((e) => console.error("[Reading Sync]", e));
+        testRemoteConnection({ fromPanel: true }).catch((e) => safeLogError("[Reading Sync]", e));
       });
     }
 
@@ -2244,7 +2479,7 @@ function createRuntime(deps) {
       btn.addEventListener("click", () => {
         const pageName = btn.getAttribute("data-page-name");
         if (pageName) {
-          navigateToBookPage(pageName).catch((e) => console.error("[Reading Sync]", e));
+          navigateToBookPage(pageName).catch((e) => safeLogError("[Reading Sync]", e));
         }
       });
     });
@@ -2392,7 +2627,7 @@ function createRuntime(deps) {
       try {
         await api.App.pushState("page", { name: pageName });
       } catch (err) {
-        console.error("[Reading Sync] Could not navigate to page:", err);
+        safeLogError("[Reading Sync] Could not navigate to page:", err);
       }
     }
   }
@@ -2431,8 +2666,15 @@ function createRuntime(deps) {
 
   function resetTombstones() {
     tombstoneSyncIds = [];
+    tombstoneSet = new Set();
     uiState.tombstoneCount = 0;
-    savePersistedState();
+    storageWarnings = storageWarnings.filter(
+      (w) => !/deleted-note memory/i.test(w)
+    );
+    uiState.warnings = mergeStorageWarnings(
+      (uiState.warnings || []).filter((w) => !/deleted-note memory/i.test(w))
+    );
+    saveTombstones();
     uiState.statusText =
       "Deleted-note memory cleared. Notes deleted in Logseq can be re-imported on the next sync.";
     uiState.statusLevel = "info";
@@ -2455,7 +2697,7 @@ function createRuntime(deps) {
           await autoDetectAndImportFiles(files, { dryRun: true, fromPanel: true });
         }
       } catch (err) {
-        console.error("[Reading Sync] File import failed:", err);
+        safeLogError("[Reading Sync] File import failed:", err);
       }
     };
     input.click();
@@ -2499,7 +2741,7 @@ function createRuntime(deps) {
           await autoDetectAndImportFiles(files, { dryRun: true, fromPanel: true });
         }
       } catch (err) {
-        console.error(`[Reading Sync] ${selected} import failed:`, err);
+        safeLogError(`[Reading Sync] ${selected} import failed:`, err);
       }
     };
     input.click();
@@ -2664,12 +2906,7 @@ function createRuntime(deps) {
         }
         return { migrated: true };
       } catch (err) {
-        if (typeof console !== "undefined" && typeof console.warn === "function") {
-          console.warn(
-            "[Reading Sync] Legacy Grimmory password migration deferred:",
-            err && err.message ? err.message : String(err)
-          );
-        }
+        safeLogWarn("[Reading Sync] Legacy Grimmory password migration deferred:", err);
         return { migrated: false };
       } finally {
         legacyMigrationPromise = null;
@@ -2905,7 +3142,7 @@ function createRuntime(deps) {
           uiState.quickSetupError = "Sign-in cancelled.";
           return { ok: false, aborted: true, error: "Sign-in cancelled." };
         }
-        const errMsg = err && err.message ? err.message : String(err);
+        const errMsg = formatErrorWithCorsHint(err, values.url || "");
         uiState.showQuickSetup = true;
         uiState.quickSetupError = errMsg;
         return [{ adapter: adapterName, id: adapterId, ok: false, error: errMsg }];
@@ -3050,7 +3287,7 @@ function createRuntime(deps) {
     if (!suppressFeedback) {
       uiState.statusText = "Testing connection to " + remotes.map((r) => r.name).join(", ") + "…";
       uiState.statusLevel = "info";
-      uiState.warnings = collectInsecureHttpWarnings(settings, remotes);
+      uiState.warnings = mergeStorageWarnings(collectInsecureHttpWarnings(settings, remotes));
       uiState.errors = [];
     }
     renderPanel();
@@ -3063,8 +3300,12 @@ function createRuntime(deps) {
         if (graphEpoch !== myEpoch || (controller && controller.signal.aborted)) {
           break;
         }
+        const adapterSession = resolveSession(adapter.id);
+        const adapterUrl =
+          (adapterSession && adapterSession.baseUrl) ||
+          (settings && settings[`${adapter.id}Url`]) ||
+          "";
         try {
-          const adapterSession = resolveSession(adapter.id);
           const onSessionUpdated = (next) => updateAuthSessionTokens(adapter.id, next);
           let info;
           if (typeof adapter.testConnection === "function") {
@@ -3121,10 +3362,10 @@ function createRuntime(deps) {
           }
           const msg =
             err && err.message
-              ? err.message
+              ? formatErrorWithCorsHint(err, adapterUrl)
               : isSessionExpiredError(err)
                 ? getSessionExpiredFallbackMsg(adapter)
-                : String(err);
+                : formatErrorWithCorsHint(err, adapterUrl);
           results.push({
             adapter: adapter.name,
             id: adapter.id,
@@ -3218,6 +3459,10 @@ function createRuntime(deps) {
     const isSilent = Boolean(opts && opts.silent);
     const isDryRun = Boolean(opts && opts.dryRun);
     const isFullResync = Boolean(opts && opts.fullResync);
+    const providedPrefetchedState =
+      opts && opts.prefetchedState && typeof opts.prefetchedState === "object"
+        ? opts.prefetchedState
+        : null;
     const hasExplicitSelectedIds = Boolean(opts && Array.isArray(opts.selectedBookIds));
     const explicitSelectedIds = hasExplicitSelectedIds ? opts.selectedBookIds : null;
     const targetAdapterId = opts && opts.adapterId ? String(opts.adapterId) : "";
@@ -3265,9 +3510,13 @@ function createRuntime(deps) {
     activeAbortController = controller;
     const shouldAbort = () => graphEpoch !== myEpoch || Boolean(controller && controller.signal.aborted);
 
+    if (isDryRun || !providedPrefetchedState) {
+      clearPendingPreviewCache();
+    }
+
     syncInProgress = true;
     uiState.busy = true;
-    uiState.warnings = collectInsecureHttpWarnings(settings, remotes);
+    uiState.warnings = mergeStorageWarnings(collectInsecureHttpWarnings(settings, remotes));
     uiState.errors = [];
     uiState.statusLevel = "info";
     uiState.statusText =
@@ -3285,6 +3534,8 @@ function createRuntime(deps) {
       skippedLocalEdit: 0,
       skippedDeleted: 0,
       syncedEntryIds: [],
+      createdBlocks: [],
+      createdBlocksTotal: 0,
       fetchedEntries: 0,
       aborted: false,
       syncedBooks: [],
@@ -3297,6 +3548,7 @@ function createRuntime(deps) {
     const pendingCursors = {};
     const onProgress = createProgressHandler(isDryRun ? "Previewing" : "Syncing");
     let succeededAdapters = 0;
+    let cachedDryRunPrefetch = null;
     const ignoredBookIds = Array.from(getIgnoredBookIdSet());
     const tombstoneIds = getTombstoneSetForSettings(settings);
     try {
@@ -3305,6 +3557,11 @@ function createRuntime(deps) {
           combined.aborted = true;
           break;
         }
+        const adapterSession = getAuthSession(adapter.id);
+        const adapterUrl =
+          (adapterSession && adapterSession.baseUrl) ||
+          (settings && settings[`${adapter.id}Url`]) ||
+          "";
         try {
           updateStatusInPlace(
             `${isDryRun ? "Fetching preview from" : "Fetching from"} ${adapter.name}…`,
@@ -3314,7 +3571,7 @@ function createRuntime(deps) {
             !isFullResync && adapterCursors[adapter.id] ? adapterCursors[adapter.id] : undefined;
           const fetchResult = await adapter.fetch({
             settings,
-            session: getAuthSession(adapter.id),
+            session: adapterSession,
             onSessionUpdated: (next) => updateAuthSessionTokens(adapter.id, next),
             fetchFn,
             logger: console,
@@ -3331,6 +3588,7 @@ function createRuntime(deps) {
           delete sessionExpiredMap[adapter.id];
           let payloads;
           let nextCursor = null;
+          let envelopeWarnings = [];
           if (Array.isArray(fetchResult)) {
             payloads = fetchResult;
           } else if (fetchResult && typeof fetchResult === "object") {
@@ -3338,10 +3596,20 @@ function createRuntime(deps) {
             if (typeof fetchResult.nextCursor === "string" && fetchResult.nextCursor.trim()) {
               nextCursor = fetchResult.nextCursor.trim();
             }
+            if (Array.isArray(fetchResult.warnings)) {
+              envelopeWarnings = fetchResult.warnings;
+            }
           } else {
             payloads = [];
           }
-          for (const p of payloads || []) {
+          for (let i = 0; i < envelopeWarnings.length; i++) {
+            const w = String(envelopeWarnings[i] || "").trim();
+            if (w && !combined.warnings.includes(w)) {
+              combined.warnings.push(w);
+            }
+          }
+          for (let i = 0; i < payloads.length; i++) {
+            const p = payloads[i];
             combined.fetchedEntries += Array.isArray(p && p.entries) ? p.entries.length : 0;
           }
           const stats = await engine.syncPayloads(api, payloads, settings, {
@@ -3350,9 +3618,16 @@ function createRuntime(deps) {
             onProgress,
             selectedBookIds: !isDryRun && hasExplicitSelectedIds ? explicitSelectedIds : undefined,
             ignoredBookIds: ignoredBookIds.length > 0 ? ignoredBookIds : undefined,
-            tombstoneSyncIds: tombstoneIds || undefined
+            tombstoneSyncIds: tombstoneIds || undefined,
+            prefetchedState:
+              !isDryRun && remotes.length === 1 && providedPrefetchedState
+                ? providedPrefetchedState
+                : undefined
           });
           succeededAdapters++;
+          if (isDryRun && remotes.length === 1 && stats && stats.prefetchedState) {
+            cachedDryRunPrefetch = stats.prefetchedState;
+          }
           combined.booksProcessed += stats.booksProcessed || 0;
           combined.added += stats.added || 0;
           combined.updated += stats.updated || 0;
@@ -3360,21 +3635,35 @@ function createRuntime(deps) {
           combined.skippedLocalEdit += stats.skippedLocalEdit || 0;
           combined.skippedDeleted += stats.skippedDeleted || 0;
           if (Array.isArray(stats.syncedEntryIds) && stats.syncedEntryIds.length > 0) {
-            combined.syncedEntryIds.push(...stats.syncedEntryIds);
+            appendAll(combined.syncedEntryIds, stats.syncedEntryIds);
+          }
+          if (Array.isArray(stats.createdBlocks) && stats.createdBlocks.length > 0) {
+            const remaining = MAX_CREATED_BLOCKS - combined.createdBlocks.length;
+            if (remaining > 0) {
+              const limit = Math.min(remaining, stats.createdBlocks.length);
+              for (let i = 0; i < limit; i++) {
+                combined.createdBlocks.push(stats.createdBlocks[i]);
+              }
+            }
+          }
+          if (Number.isFinite(Number(stats.createdBlocksTotal)) && Number(stats.createdBlocksTotal) > 0) {
+            combined.createdBlocksTotal += Number(stats.createdBlocksTotal);
+          } else if (Array.isArray(stats.createdBlocks)) {
+            combined.createdBlocksTotal += stats.createdBlocks.length;
           }
           if (stats.aborted) combined.aborted = true;
           if (stats.schemaReport && !combined.schemaReport) {
             combined.schemaReport = stats.schemaReport;
           }
-          if (Array.isArray(stats.syncedBooks)) {
-            combined.syncedBooks.push(...stats.syncedBooks);
+          if (Array.isArray(stats.syncedBooks) && stats.syncedBooks.length > 0) {
+            appendAll(combined.syncedBooks, stats.syncedBooks);
           }
           if (
             Array.isArray(stats.sampleNotes) &&
             stats.sampleNotes.length > 0 &&
             combined.sampleNotes.length < 3
           ) {
-            combined.sampleNotes.push(...stats.sampleNotes.slice(0, 3 - combined.sampleNotes.length));
+            appendAll(combined.sampleNotes, stats.sampleNotes.slice(0, 3 - combined.sampleNotes.length));
           }
           if (Array.isArray(stats.warnings)) {
             for (const w of stats.warnings) {
@@ -3383,7 +3672,7 @@ function createRuntime(deps) {
           }
           const adapterHadErrors = Array.isArray(stats.errors) && stats.errors.length > 0;
           if (adapterHadErrors) {
-            combined.errors.push(...stats.errors);
+            appendAll(combined.errors, stats.errors);
           } else if (!isDryRun && !stats.aborted && nextCursor) {
             let allNonIgnoredSelected = true;
             if (hasExplicitSelectedIds) {
@@ -3415,10 +3704,10 @@ function createRuntime(deps) {
           combined.errors.push(
             `${adapter.name}: ${
               err && err.message
-                ? err.message
+                ? formatErrorWithCorsHint(err, adapterUrl)
                 : isSessionExpiredError(err)
                   ? getSessionExpiredFallbackMsg(adapter)
-                  : String(err)
+                  : formatErrorWithCorsHint(err, adapterUrl)
             }`
           );
         }
@@ -3426,15 +3715,17 @@ function createRuntime(deps) {
 
       if (graphEpoch !== myEpoch) {
         combined.aborted = true;
+        clearPendingPreviewCache();
         uiState.statusText = "Sync cancelled because the graph changed.";
         uiState.statusLevel = "warning";
         return combined;
       }
 
-      uiState.warnings = combined.warnings;
+      uiState.warnings = mergeStorageWarnings(combined.warnings);
       uiState.errors = combined.errors;
 
       if (combined.aborted) {
+        clearPendingPreviewCache();
         uiState.statusText = "Sync cancelled.";
         uiState.statusLevel = "warning";
         if (!isSilent) await notify("Reading Sync cancelled.", "warning", notifyOpts);
@@ -3444,6 +3735,7 @@ function createRuntime(deps) {
       if (isDryRun) {
         pendingFilePayloads = null;
         if (succeededAdapters === 0 && combined.errors.length > 0) {
+          clearPendingPreviewCache();
           uiState.preview = null;
           selectedBookIds = new Set();
           uiState.statusText = "Preview failed.";
@@ -3453,6 +3745,16 @@ function createRuntime(deps) {
             await notify(`Reading Sync preview failed: ${combined.errors[0]}`, "error", notifyOpts);
           }
           return combined;
+        }
+
+        if (cachedDryRunPrefetch) {
+          pendingPreviewCache = {
+            prefetchedState: cachedDryRunPrefetch,
+            graphEpoch: myEpoch,
+            settingsHash: computeSettingsHash(settings),
+            sourceType: "remote",
+            adapterId: targetAdapterId || (remotes[0] && remotes[0].id) || ""
+          };
         }
 
         if (combined.fetchedEntries === 0) {
@@ -3497,7 +3799,21 @@ function createRuntime(deps) {
       // Real sync completed
       uiState.preview = null;
       pendingFilePayloads = null;
+      clearPendingPreviewCache();
       selectedBookIds = new Set();
+
+      if (succeededAdapters === 0 && combined.errors.length > 0) {
+        if (isSilent) {
+          autoSyncConsecutiveFailures++;
+          autoSyncSkipTicksRemaining = Math.min(
+            MAX_BACKOFF_MULTIPLIER,
+            Math.pow(2, autoSyncConsecutiveFailures - 1)
+          );
+        }
+      } else if (succeededAdapters > 0 && combined.errors.length === 0) {
+        autoSyncConsecutiveFailures = 0;
+        autoSyncSkipTicksRemaining = 0;
+      }
 
       const cursorKeys = Object.keys(pendingCursors);
       if (cursorKeys.length > 0) {
@@ -3506,8 +3822,11 @@ function createRuntime(deps) {
         }
         uiState.hasCursor = hasAnyCursor();
       }
-      recordTombstones(combined.syncedEntryIds, settings);
+      if (recordTombstones(combined.syncedEntryIds)) {
+        saveTombstones();
+      }
 
+      const manifest = buildHistoryManifest(combined);
       const sourceLabel = remotes.map((r) => r.name).join(", ");
       recordSyncHistory({
         source: sourceLabel,
@@ -3518,7 +3837,8 @@ function createRuntime(deps) {
         skippedDeleted: combined.skippedDeleted,
         bookCount: combined.booksProcessed,
         ok: combined.errors.length === 0,
-        error: combined.errors.length > 0 ? combined.errors[0] : undefined
+        error: combined.errors.length > 0 ? combined.errors[0] : undefined,
+        ...(manifest || {})
       });
 
       if (combined.errors.length === 0 && combined.fetchedEntries === 0) {
@@ -3530,6 +3850,8 @@ function createRuntime(deps) {
           hasCompletedManualSync = true;
         }
         savePersistedState();
+        combined.warnings = mergeStorageWarnings(combined.warnings);
+        uiState.warnings = combined.warnings;
         if (!isSilent) {
           await notify(
             `Reading Sync: Connected to ${sourceLabel}, but found 0 highlights/notes on the server. ${hint}`,
@@ -3562,6 +3884,8 @@ function createRuntime(deps) {
       }
       recordSyncedBooks(combined.syncedBooks);
       savePersistedState();
+      combined.warnings = mergeStorageWarnings(combined.warnings);
+      uiState.warnings = combined.warnings;
 
       if (combined.errors.length > 0) {
         uiState.statusText = "Completed with warnings.";
@@ -3569,7 +3893,7 @@ function createRuntime(deps) {
         await notify(`Reading Sync: ${summary}. ${combined.errors[0]}`, "warning", notifyOpts);
       } else {
         uiState.statusText = "Sync complete.";
-        uiState.statusLevel = combined.warnings.length > 0 ? "warning" : "success";
+        uiState.statusLevel = uiState.warnings.length > 0 ? "warning" : "success";
         if (!isSilent || combined.added > 0 || combined.updated > 0) {
           await notify(`Reading Sync — ${toastDetails}`, uiState.statusLevel, notifyOpts);
         }
@@ -3587,6 +3911,10 @@ function createRuntime(deps) {
     const notifyOpts = { fromPanel: Boolean(opts && opts.fromPanel), forceToast: Boolean(opts && opts.forceToast) };
     const hasExplicitSelectedIds = Boolean(opts && Array.isArray(opts.selectedBookIds));
     const explicitSelectedIds = hasExplicitSelectedIds ? opts.selectedBookIds : null;
+    const providedPrefetchedState =
+      opts && opts.prefetchedState && typeof opts.prefetchedState === "object"
+        ? opts.prefetchedState
+        : null;
     if (syncInProgress) {
       await notify("Reading Sync is already running.", "info", notifyOpts);
       return null;
@@ -3598,7 +3926,7 @@ function createRuntime(deps) {
 
     syncInProgress = true;
     uiState.busy = true;
-    uiState.warnings = [];
+    uiState.warnings = mergeStorageWarnings([]);
     uiState.errors = [];
     uiState.statusLevel = "info";
     uiState.statusText = `Importing ${pending.adapterName}…`;
@@ -3616,16 +3944,18 @@ function createRuntime(deps) {
         onProgress,
         selectedBookIds: hasExplicitSelectedIds ? explicitSelectedIds : undefined,
         ignoredBookIds: ignoredBookIds.length > 0 ? ignoredBookIds : undefined,
-        tombstoneSyncIds: tombstoneIds || undefined
+        tombstoneSyncIds: tombstoneIds || undefined,
+        prefetchedState: providedPrefetchedState || undefined
       });
       const allErrors = [...(pending.fileErrors || []), ...(stats.errors || [])];
       stats.errors = allErrors;
-      uiState.warnings = stats.warnings || [];
+      uiState.warnings = mergeStorageWarnings(stats.warnings || []);
       uiState.errors = allErrors;
 
       if (stats.aborted || graphEpoch !== myEpoch) {
         uiState.preview = null;
         pendingFilePayloads = null;
+        clearPendingPreviewCache();
         selectedBookIds = new Set();
         uiState.statusText = "Import cancelled.";
         uiState.statusLevel = "warning";
@@ -3634,9 +3964,13 @@ function createRuntime(deps) {
 
       uiState.preview = null;
       pendingFilePayloads = null;
+      clearPendingPreviewCache();
       selectedBookIds = new Set();
 
-      recordTombstones(stats.syncedEntryIds, settings);
+      if (recordTombstones(stats.syncedEntryIds)) {
+        saveTombstones();
+      }
+      const manifest = buildHistoryManifest(stats);
       recordSyncHistory({
         source: pending.adapterName,
         added: stats.added,
@@ -3646,7 +3980,8 @@ function createRuntime(deps) {
         skippedDeleted: stats.skippedDeleted,
         bookCount: stats.booksProcessed,
         ok: allErrors.length === 0,
-        error: allErrors.length > 0 ? allErrors[0] : undefined
+        error: allErrors.length > 0 ? allErrors[0] : undefined,
+        ...(manifest || {})
       });
 
       const timeStr = new Date().toLocaleTimeString();
@@ -3661,6 +3996,8 @@ function createRuntime(deps) {
       }
       recordSyncedBooks(stats.syncedBooks);
       savePersistedState();
+      stats.warnings = mergeStorageWarnings(stats.warnings || []);
+      uiState.warnings = stats.warnings;
 
       const toastMsg =
         stats.added > 0 && bookTitlesHint
@@ -3709,8 +4046,25 @@ function createRuntime(deps) {
       renderPanel();
       return null;
     }
-    if (uiState.preview && uiState.preview.sourceType === "file" && pendingFilePayloads) {
-      return commitFilePayloads(pendingFilePayloads, { ...opts, selectedBookIds: chosenIds });
+    const sourceType = uiState.preview && uiState.preview.sourceType === "file" ? "file" : "remote";
+    const currentSettingsHash = computeSettingsHash(getSettings());
+    let reusablePrefetch = null;
+    if (
+      pendingPreviewCache &&
+      pendingPreviewCache.graphEpoch === graphEpoch &&
+      pendingPreviewCache.settingsHash === currentSettingsHash &&
+      pendingPreviewCache.sourceType === sourceType
+    ) {
+      reusablePrefetch = pendingPreviewCache.prefetchedState;
+    }
+    clearPendingPreviewCache();
+
+    if (sourceType === "file" && pendingFilePayloads) {
+      return commitFilePayloads(pendingFilePayloads, {
+        ...opts,
+        selectedBookIds: chosenIds,
+        prefetchedState: reusablePrefetch || undefined
+      });
     }
     const previewAdapterId =
       uiState.preview && uiState.preview.adapterId ? String(uiState.preview.adapterId) : undefined;
@@ -3720,6 +4074,7 @@ function createRuntime(deps) {
       dryRun: false,
       adapterId: previewAdapterId,
       selectedBookIds: chosenIds,
+      prefetchedState: reusablePrefetch || undefined,
       fromPanel: Boolean(opts && opts.fromPanel),
       forceToast: Boolean(opts && opts.forceToast)
     });
@@ -3738,6 +4093,7 @@ function createRuntime(deps) {
     if (fileList.length === 0) return null;
 
     pendingFilePayloads = null;
+    clearPendingPreviewCache();
     uiState.preview = null;
     selectedBookIds = new Set();
 
@@ -3771,7 +4127,7 @@ function createRuntime(deps) {
 
     syncInProgress = true;
     uiState.busy = true;
-    uiState.warnings = [];
+    uiState.warnings = mergeStorageWarnings([]);
     uiState.errors = [];
     uiState.statusLevel = "info";
     uiState.statusText =
@@ -3863,7 +4219,7 @@ function createRuntime(deps) {
               logger: console
             });
             if (Array.isArray(payloads)) {
-              combinedPayloads.push(...payloads);
+              appendAll(combinedPayloads, payloads);
             }
           } catch (parseErr) {
             errors.push(
@@ -3875,6 +4231,7 @@ function createRuntime(deps) {
 
       if (shouldAbort()) {
         pendingFilePayloads = null;
+        clearPendingPreviewCache();
         uiState.preview = null;
         selectedBookIds = new Set();
         uiState.statusText = "Import cancelled.";
@@ -3893,6 +4250,7 @@ function createRuntime(deps) {
 
       if (combinedPayloads.length === 0) {
         pendingFilePayloads = null;
+        clearPendingPreviewCache();
         uiState.preview = null;
         selectedBookIds = new Set();
         uiState.errors = errors;
@@ -3929,11 +4287,12 @@ function createRuntime(deps) {
       });
       const allErrors = [...errors, ...(stats.errors || [])];
       stats.errors = allErrors;
-      uiState.warnings = stats.warnings || [];
+      uiState.warnings = mergeStorageWarnings(stats.warnings || []);
       uiState.errors = allErrors;
 
       if (stats.aborted) {
         pendingFilePayloads = null;
+        clearPendingPreviewCache();
         uiState.preview = null;
         selectedBookIds = new Set();
         uiState.statusText = "Import cancelled.";
@@ -3963,6 +4322,15 @@ function createRuntime(deps) {
                 fileErrors: errors
               }
             : null;
+        if (pendingFilePayloads && stats && stats.prefetchedState) {
+          pendingPreviewCache = {
+            prefetchedState: stats.prefetchedState,
+            graphEpoch: myEpoch,
+            settingsHash: computeSettingsHash(settings),
+            sourceType: "file",
+            adapterId: preview.adapterId
+          };
+        }
         uiState.preview = preview;
         uiState.statusText = `Preview ready (${adapterLabel}) — ${stats.added} new, ${stats.updated} updated across ${stats.booksProcessed} book${
           stats.booksProcessed === 1 ? "" : "s"
@@ -3974,9 +4342,13 @@ function createRuntime(deps) {
       }
 
       pendingFilePayloads = null;
+      clearPendingPreviewCache();
       uiState.preview = null;
       selectedBookIds = new Set();
-      recordTombstones(stats.syncedEntryIds, settings);
+      if (recordTombstones(stats.syncedEntryIds)) {
+        saveTombstones();
+      }
+      const manifest = buildHistoryManifest(stats);
       recordSyncHistory({
         source: adapterLabel,
         added: stats.added,
@@ -3986,7 +4358,8 @@ function createRuntime(deps) {
         skippedDeleted: stats.skippedDeleted,
         bookCount: stats.booksProcessed,
         ok: allErrors.length === 0,
-        error: allErrors.length > 0 ? allErrors[0] : undefined
+        error: allErrors.length > 0 ? allErrors[0] : undefined,
+        ...(manifest || {})
       });
 
       const timeStr = new Date().toLocaleTimeString();
@@ -4001,6 +4374,8 @@ function createRuntime(deps) {
       }
       recordSyncedBooks(stats.syncedBooks);
       savePersistedState();
+      stats.warnings = mergeStorageWarnings(stats.warnings || []);
+      uiState.warnings = stats.warnings;
 
       const toastMsg =
         stats.added > 0 && bookTitlesHint
@@ -4041,6 +4416,7 @@ function createRuntime(deps) {
     if (fileList.length === 0) return null;
 
     pendingFilePayloads = null;
+    clearPendingPreviewCache();
     uiState.preview = null;
     selectedBookIds = new Set();
 
@@ -4074,7 +4450,7 @@ function createRuntime(deps) {
 
     syncInProgress = true;
     uiState.busy = true;
-    uiState.warnings = [];
+    uiState.warnings = mergeStorageWarnings([]);
     uiState.errors = [];
     uiState.statusLevel = "info";
     uiState.statusText =
@@ -4137,7 +4513,7 @@ function createRuntime(deps) {
             logger: console
           });
           if (Array.isArray(payloads)) {
-            combinedPayloads.push(...payloads);
+            appendAll(combinedPayloads, payloads);
           }
         } catch (fileErr) {
           errors.push(`${fileName}: ${fileErr && fileErr.message ? fileErr.message : String(fileErr)}`);
@@ -4146,6 +4522,7 @@ function createRuntime(deps) {
 
       if (shouldAbort()) {
         pendingFilePayloads = null;
+        clearPendingPreviewCache();
         uiState.preview = null;
         selectedBookIds = new Set();
         uiState.statusText = "Import cancelled.";
@@ -4164,6 +4541,7 @@ function createRuntime(deps) {
 
       if (combinedPayloads.length === 0) {
         pendingFilePayloads = null;
+        clearPendingPreviewCache();
         uiState.preview = null;
         selectedBookIds = new Set();
         uiState.errors = errors;
@@ -4198,11 +4576,12 @@ function createRuntime(deps) {
       });
       const allErrors = [...errors, ...(stats.errors || [])];
       stats.errors = allErrors;
-      uiState.warnings = stats.warnings || [];
+      uiState.warnings = mergeStorageWarnings(stats.warnings || []);
       uiState.errors = allErrors;
 
       if (stats.aborted) {
         pendingFilePayloads = null;
+        clearPendingPreviewCache();
         uiState.preview = null;
         selectedBookIds = new Set();
         uiState.statusText = "Import cancelled.";
@@ -4231,6 +4610,15 @@ function createRuntime(deps) {
                 fileErrors: errors
               }
             : null;
+        if (pendingFilePayloads && stats && stats.prefetchedState) {
+          pendingPreviewCache = {
+            prefetchedState: stats.prefetchedState,
+            graphEpoch: myEpoch,
+            settingsHash: computeSettingsHash(settings),
+            sourceType: "file",
+            adapterId
+          };
+        }
         uiState.preview = preview;
         uiState.statusText = `Preview ready — ${stats.added} new, ${stats.updated} updated across ${stats.booksProcessed} book${
           stats.booksProcessed === 1 ? "" : "s"
@@ -4242,9 +4630,13 @@ function createRuntime(deps) {
       }
 
       pendingFilePayloads = null;
+      clearPendingPreviewCache();
       uiState.preview = null;
       selectedBookIds = new Set();
-      recordTombstones(stats.syncedEntryIds, settings);
+      if (recordTombstones(stats.syncedEntryIds)) {
+        saveTombstones();
+      }
+      const manifest = buildHistoryManifest(stats);
       recordSyncHistory({
         source: adapter.name,
         added: stats.added,
@@ -4254,7 +4646,8 @@ function createRuntime(deps) {
         skippedDeleted: stats.skippedDeleted,
         bookCount: stats.booksProcessed,
         ok: allErrors.length === 0,
-        error: allErrors.length > 0 ? allErrors[0] : undefined
+        error: allErrors.length > 0 ? allErrors[0] : undefined,
+        ...(manifest || {})
       });
 
       const timeStr = new Date().toLocaleTimeString();
@@ -4269,6 +4662,8 @@ function createRuntime(deps) {
       }
       recordSyncedBooks(stats.syncedBooks);
       savePersistedState();
+      stats.warnings = mergeStorageWarnings(stats.warnings || []);
+      uiState.warnings = stats.warnings;
 
       const toastMsg =
         stats.added > 0 && bookTitlesHint
@@ -4355,7 +4750,7 @@ function createRuntime(deps) {
 
     syncInProgress = true;
     uiState.busy = true;
-    uiState.warnings = collectInsecureHttpWarnings(settings, remotes);
+    uiState.warnings = mergeStorageWarnings(collectInsecureHttpWarnings(settings, remotes));
     uiState.errors = [];
     uiState.statusLevel = "info";
     uiState.statusText = `Looking for "${pageTitle || "current page"}"…`;
@@ -4368,10 +4763,15 @@ function createRuntime(deps) {
 
       for (const adapter of remotes) {
         if (shouldAbort()) break;
+        const adapterSession = getAuthSession(adapter.id);
+        const adapterUrl =
+          (adapterSession && adapterSession.baseUrl) ||
+          (settings && settings[`${adapter.id}Url`]) ||
+          "";
         try {
           const fetchResult = await adapter.fetch({
             settings,
-            session: getAuthSession(adapter.id),
+            session: adapterSession,
             onSessionUpdated: (next) => updateAuthSessionTokens(adapter.id, next),
             fetchFn,
             logger: console,
@@ -4384,6 +4784,9 @@ function createRuntime(deps) {
             : fetchResult && Array.isArray(fetchResult.payloads)
               ? fetchResult.payloads
               : [];
+          if (fetchResult && !Array.isArray(fetchResult) && Array.isArray(fetchResult.warnings)) {
+            uiState.warnings = mergeStorageWarnings([...uiState.warnings, ...fetchResult.warnings]);
+          }
           for (const p of payloads) {
             if (!p || !p.book) continue;
             const extId = normalizeBookId(p.book.externalBookId).toLowerCase();
@@ -4414,10 +4817,10 @@ function createRuntime(deps) {
           errors.push(
             `${adapter.name}: ${
               err && err.message
-                ? err.message
+                ? formatErrorWithCorsHint(err, adapterUrl)
                 : isSessionExpiredError(err)
                   ? getSessionExpiredFallbackMsg(adapter)
-                  : String(err)
+                  : formatErrorWithCorsHint(err, adapterUrl)
             }`
           );
         }
@@ -4460,7 +4863,10 @@ function createRuntime(deps) {
         await notify(`Reading Sync: ${ignoredMsg}`, uiState.statusLevel, notifyOpts);
         return stats;
       }
-      recordTombstones(stats.syncedEntryIds, settings);
+      if (recordTombstones(stats.syncedEntryIds)) {
+        saveTombstones();
+      }
+      const manifest = buildHistoryManifest(stats);
       recordSyncHistory({
         source: `${matchedAdapter.name} (${matchedPayload.book.title || pageTitle})`,
         added: stats.added,
@@ -4470,7 +4876,8 @@ function createRuntime(deps) {
         skippedDeleted: stats.skippedDeleted,
         bookCount: stats.booksProcessed,
         ok: stats.errors.length === 0,
-        error: stats.errors.length > 0 ? stats.errors[0] : undefined
+        error: stats.errors.length > 0 ? stats.errors[0] : undefined,
+        ...(manifest || {})
       });
       recordSyncedBooks(stats.syncedBooks);
       const timeStr = new Date().toLocaleTimeString();
@@ -4480,6 +4887,8 @@ function createRuntime(deps) {
       uiState.statusText = stats.errors.length > 0 ? "Completed with warnings." : "Sync complete.";
       uiState.statusLevel = stats.errors.length > 0 ? "warning" : "success";
       savePersistedState();
+      stats.warnings = mergeStorageWarnings([...uiState.warnings, ...(stats.warnings || [])]);
+      uiState.warnings = stats.warnings;
       await notify(`Reading Sync — ${summary}`, uiState.statusLevel, notifyOpts);
       return stats;
     } finally {
@@ -4521,6 +4930,32 @@ function createRuntime(deps) {
     }
   }
 
+  async function copyStarterQueries() {
+    try {
+      const clip =
+        typeof navigator !== "undefined" && navigator && navigator.clipboard
+          ? navigator.clipboard
+          : null;
+      if (clip && typeof clip.writeText === "function") {
+        await clip.writeText(STARTER_QUERIES);
+        await notify(
+          "Reading Sync: Copied starter Logseq queries to your clipboard.",
+          "success",
+          { forceToast: true }
+        );
+        return { ok: true, copied: true, text: STARTER_QUERIES };
+      }
+    } catch (err) {
+      safeLogWarn("[Reading Sync] Could not copy starter queries:", err);
+    }
+    await notify(
+      "Reading Sync: Clipboard unavailable in this window. Copy the starter queries from README.md.",
+      "info",
+      { forceToast: true }
+    );
+    return { ok: false, copied: false, text: STARTER_QUERIES };
+  }
+
   function configureSchedule() {
     clearIntervalTimer();
     const settings = getSettings();
@@ -4531,7 +4966,18 @@ function createRuntime(deps) {
         Math.max(MIN_AUTO_SYNC_MINUTES, rawMinutes)
       );
       intervalTimer = setInterval(() => {
-        runRemoteSync({ silent: true }).catch((e) => console.error("[Reading Sync]", e));
+        if (autoSyncSkipTicksRemaining > 0) {
+          autoSyncSkipTicksRemaining--;
+          return;
+        }
+        runRemoteSync({ silent: true }).catch((e) => {
+          autoSyncConsecutiveFailures++;
+          autoSyncSkipTicksRemaining = Math.min(
+            MAX_BACKOFF_MULTIPLIER,
+            Math.pow(2, autoSyncConsecutiveFailures - 1)
+          );
+          safeLogError("[Reading Sync]", e);
+        });
       }, clampedMinutes * 60 * 1000);
     }
   }
@@ -4544,7 +4990,7 @@ function createRuntime(deps) {
         try {
           adapter.onSettingsChanged();
         } catch (err) {
-          console.warn(`[Reading Sync] onSettingsChanged failed for ${adapter.id}:`, err);
+          safeLogWarn(`[Reading Sync] onSettingsChanged failed for ${adapter.id}:`, err);
         }
       }
     }
@@ -4583,15 +5029,15 @@ function createRuntime(deps) {
           closePanel();
         },
         syncRemoteNow() {
-          runRemoteSync({ silent: false, forceToast: true }).catch((e) => console.error("[Reading Sync]", e));
+          runRemoteSync({ silent: false, forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
         },
         previewSync() {
           runRemoteSync({ silent: false, dryRun: true, forceToast: true }).catch((e) =>
-            console.error("[Reading Sync]", e)
+            safeLogError("[Reading Sync]", e)
           );
         },
         testConnection() {
-          testRemoteConnection({ forceToast: true }).catch((e) => console.error("[Reading Sync]", e));
+          testRemoteConnection({ forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
         },
         openFilePicker(adapterId) {
           const safeId =
@@ -4628,7 +5074,7 @@ function createRuntime(deps) {
         api.App.registerCommandPalette(
           { key: "reading-sync-run", label: "Reading Sync: Sync Highlights Now" },
           () => {
-            runRemoteSync({ silent: false, forceToast: true }).catch((e) => console.error("[Reading Sync]", e));
+            runRemoteSync({ silent: false, forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
           }
         )
       );
@@ -4638,7 +5084,7 @@ function createRuntime(deps) {
           () => {
             openPanel();
             runRemoteSync({ silent: false, dryRun: true, forceToast: true }).catch((e) =>
-              console.error("[Reading Sync]", e)
+              safeLogError("[Reading Sync]", e)
             );
           }
         )
@@ -4647,7 +5093,15 @@ function createRuntime(deps) {
         api.App.registerCommandPalette(
           { key: "reading-sync-current-book", label: "Reading Sync: Sync Current Book" },
           () => {
-            syncCurrentBook({ forceToast: true }).catch((e) => console.error("[Reading Sync]", e));
+            syncCurrentBook({ forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
+          }
+        )
+      );
+      trackDisposer(
+        api.App.registerCommandPalette(
+          { key: "reading-sync-starter-queries", label: "Reading Sync: Copy Starter Queries" },
+          () => {
+            copyStarterQueries().catch((e) => safeLogError("[Reading Sync]", e));
           }
         )
       );
@@ -4710,11 +5164,16 @@ function createRuntime(deps) {
           }
           pendingSettingsPatch = null;
           pendingFilePayloads = null;
+          clearPendingPreviewCache();
           hasCompletedManualSync = false;
           selectedBookIds = new Set();
           ignoredBooks = [];
           adapterCursors = {};
           tombstoneSyncIds = [];
+          tombstoneSet = new Set();
+          storageWarnings = [];
+          autoSyncConsecutiveFailures = 0;
+          autoSyncSkipTicksRemaining = 0;
           syncHistory = [];
           uiState.preview = null;
           uiState.warnings = [];
@@ -4768,6 +5227,7 @@ function createRuntime(deps) {
       trackDisposer(
         api.onSettingsChanged(() => {
           pendingSettingsPatch = null;
+          clearPendingPreviewCache();
           const isSelfUpdate = Date.now() < selfSettingsUpdateUntil;
           if (isSelfUpdate) {
             selfSettingsUpdateUntil = 0;
@@ -4794,7 +5254,7 @@ function createRuntime(deps) {
         Math.floor(Math.random() * (STARTUP_JITTER_MAX_MS - STARTUP_JITTER_MIN_MS + 1));
       startupTimer = setTimeout(() => {
         startupTimer = null;
-        runRemoteSync({ silent: true }).catch((e) => console.error("[Reading Sync]", e));
+        runRemoteSync({ silent: true }).catch((e) => safeLogError("[Reading Sync]", e));
       }, jitterMs);
     }
 
@@ -4802,6 +5262,7 @@ function createRuntime(deps) {
       api.beforeunload(async () => {
         pendingSettingsPatch = null;
         pendingFilePayloads = null;
+        clearPendingPreviewCache();
         clearTimers();
         if (activeAbortController) {
           try {
@@ -4848,6 +5309,7 @@ function createRuntime(deps) {
     ignoreBook,
     clearIgnoredBooks,
     resetTombstones,
+    copyStarterQueries,
     getSettings,
     saveQuickSetup,
     signOutAdapter,
@@ -4860,26 +5322,32 @@ function createRuntime(deps) {
   };
 }
 
-if (typeof module === "object" && module.exports) {
-  module.exports = {
-    AUTO_DETECT_ORDER,
-    ACTIVE_TAB_STORAGE_KEY,
-    NON_HIGHLIGHT_EXTENSIONS,
-    SETTINGS_SCHEMA,
-    buildSettingsSchema,
-    filterFolderFiles,
-    computeAutoSyncNotice,
-    formatConfirmActionLabel,
-    createRuntime
-  };
-} else if (typeof logseq !== "undefined" && typeof logseq.ready === "function") {
-  logseq.ready(() => {
-    const runtime = createRuntime({
-      logseq,
-      registry: ReadingSyncRegistry,
-      engine: ReadingSyncEngine,
-      ui: ReadingSyncUI
-    });
-    runtime.start();
-  }).catch(console.error);
-}
+export {
+  AUTO_DETECT_ORDER,
+  ACTIVE_TAB_STORAGE_KEY,
+  TOMBSTONES_KEY_PREFIX,
+  MAX_TOMBSTONES,
+  STARTER_QUERIES,
+  NON_HIGHLIGHT_EXTENSIONS,
+  SETTINGS_SCHEMA,
+  buildSettingsSchema,
+  filterFolderFiles,
+  computeAutoSyncNotice,
+  formatConfirmActionLabel,
+  createRuntime
+};
+
+export default {
+  AUTO_DETECT_ORDER,
+  ACTIVE_TAB_STORAGE_KEY,
+  TOMBSTONES_KEY_PREFIX,
+  MAX_TOMBSTONES,
+  STARTER_QUERIES,
+  NON_HIGHLIGHT_EXTENSIONS,
+  SETTINGS_SCHEMA,
+  buildSettingsSchema,
+  filterFolderFiles,
+  computeAutoSyncNotice,
+  formatConfirmActionLabel,
+  createRuntime
+};

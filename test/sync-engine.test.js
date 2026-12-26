@@ -1,9 +1,14 @@
-"use strict";
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+import model from "../src/model.js";
+import engine from "../src/sync-engine.js";
+import { createGraphWriter } from "../src/graph-writer.js";
 
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const model = require("../src/model");
-const engine = require("../src/sync-engine");
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const PLUGIN_ID = "logseq-reading-sync";
 
@@ -984,6 +989,7 @@ function createMarkdownLogseqMock(opts = {}) {
       async datascriptQuery(query, target) {
         const q = String(query || "");
         if (!q.includes(":reading-sync-id")) return [];
+        const hasTargetParam = q.includes(":in $ ?target");
         const out = [];
         for (const b of blocks.values()) {
           if (b["preBlock?"] === true) continue;
@@ -991,17 +997,17 @@ function createMarkdownLogseqMock(opts = {}) {
           const sid =
             (b.properties && (b.properties["reading-sync-id"] || b.properties.readingSyncId)) ||
             inline["reading-sync-id"];
-          if (sid && String(sid) === String(target)) {
-            out.push([
-              {
-                "block/uuid": b.uuid,
-                "block/content": b.content,
-                "block/properties": { ...(b.properties || {}), ...inline },
-                "block/properties-text-values": { ...(b.propertiesTextValues || {}), ...inline },
-                "block/pre-block?": Boolean(b["preBlock?"])
-              }
-            ]);
-          }
+          if (!sid) continue;
+          if (hasTargetParam && String(sid) !== String(target)) continue;
+          out.push([
+            {
+              "block/uuid": b.uuid,
+              "block/content": b.content,
+              "block/properties": { ...(b.properties || {}), ...inline },
+              "block/properties-text-values": { ...(b.propertiesTextValues || {}), ...inline },
+              "block/pre-block?": Boolean(b["preBlock?"])
+            }
+          ]);
         }
         return out;
       }
@@ -4989,9 +4995,6 @@ test("dryRun on Markdown graph performs zero writes and collects accurate sample
 });
 
 test("createReadOnlyLogseqProxy and dryRun support private fields, internal getters, and real LSPluginUser", async () => {
-  const fs = require("node:fs");
-  const path = require("node:path");
-  const vm = require("node:vm");
 
   // 1. Native ES #private fields and internal _baseInfo / settings getters
   class PrivateFieldLogseq {
@@ -5166,4 +5169,719 @@ test("createReadOnlyLogseqProxy and dryRun support private fields, internal gett
   assert.equal(realPreview.sampleNotes.length, 1);
   assert.equal(realPreview.sampleNotes[0].bookTitle, "Real LSPluginUser Book");
   assert.ok(calls.length > 0, "Expected read RPC calls through real LSPluginUser");
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2: Graph Writer, Parity Suite, Scale Test & Deterministic Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test("createGraphWriter insertBatchBlock uses native method when available and falls back sequentially otherwise", async () => {
+  // 1. Native Editor.insertBatchBlock path
+  const nativeCalls = [];
+  const nativeApi = {
+    Editor: {
+      async insertBatchBlock(srcBlock, batch, opts) {
+        nativeCalls.push({ srcBlock, batch, opts });
+        return [{ uuid: "native-1" }];
+      },
+      async insertBlock() {
+        throw new Error("Should not fall back when insertBatchBlock is present");
+      }
+    }
+  };
+  const nativeWriter = createGraphWriter(nativeApi, true);
+  assert.equal(nativeWriter.isDbGraph, true);
+  const nativeRes = await nativeWriter.insertBatchBlock(
+    "parent-1",
+    [{ content: "Hello" }],
+    { sibling: false }
+  );
+  assert.deepEqual(nativeRes, [{ uuid: "native-1" }]);
+  assert.equal(nativeCalls.length, 1);
+  assert.equal(nativeCalls[0].srcBlock, "parent-1");
+
+  // 2. Fallback sequential insertBlock path (children + properties + sibling ordering)
+  let seq = 1;
+  const inserted = [];
+  const propWrites = [];
+  const fallbackApi = {
+    Editor: {
+      async insertBlock(targetUuid, content, opts) {
+        const blk = { uuid: `seq-${seq++}`, targetUuid, content, opts };
+        inserted.push(blk);
+        return { ...blk };
+      },
+      async upsertBlockProperty(uuid, key, value) {
+        propWrites.push({ uuid, key, value });
+      }
+    }
+  };
+  const fallbackWriter = createGraphWriter(fallbackApi, false);
+  assert.equal(fallbackWriter.isDbGraph, false);
+
+  const batchRes = await fallbackWriter.insertBatchBlock(
+    "sec-1",
+    [
+      {
+        content: "Parent A",
+        properties: { "reading-sync-id": "a1" },
+        children: [{ content: "Child A1" }]
+      },
+      { content: "Parent B" }
+    ],
+    { sibling: false }
+  );
+  assert.equal(batchRes.length, 2);
+  assert.equal(batchRes[0].content, "Parent A");
+  assert.equal(batchRes[0].children[0].content, "Child A1");
+  assert.equal(batchRes[1].content, "Parent B");
+  assert.deepEqual(propWrites, [{ uuid: "seq-1", key: "reading-sync-id", value: "a1" }]);
+
+  // 3. Sibling chaining keeps natural order [X, Y, Z]
+  inserted.length = 0;
+  const sibRes = await fallbackWriter.insertBatchBlock(
+    "anchor-0",
+    [{ content: "X" }, { content: "Y" }, { content: "Z" }],
+    { sibling: true, before: false }
+  );
+  assert.deepEqual(sibRes.map((b) => b.content), ["X", "Y", "Z"]);
+  assert.equal(inserted[0].targetUuid, "anchor-0");
+  assert.equal(inserted[1].targetUuid, inserted[0].uuid);
+  assert.equal(inserted[2].targetUuid, inserted[1].uuid);
+
+  // 4. Before=true inserts in reverse so natural order is preserved
+  inserted.length = 0;
+  const beforeRes = await fallbackWriter.insertBatchBlock(
+    "sec-before",
+    [{ content: "First" }, { content: "Second" }],
+    { sibling: false, before: true }
+  );
+  assert.deepEqual(beforeRes.map((b) => b.content), ["First", "Second"]);
+  assert.equal(inserted[0].content, "Second");
+  assert.equal(inserted[1].content, "First");
+
+  // 5. Preview proxy blocks insertBatchBlock through createGraphWriter
+  const proxy = engine.createReadOnlyLogseqProxy(nativeApi);
+  const proxyWriter = createGraphWriter(proxy, true);
+  await assert.rejects(
+    () => proxyWriter.insertBatchBlock("parent-1", [{ content: "Blocked" }], { sibling: false }),
+    /Blocked write attempt during preview:.*Editor\.insertBatchBlock/
+  );
+});
+
+test("prefetchGlobalDbSyncIdMap narrows pull attributes by excluding :block/content", async () => {
+  const mock = createStrictDbLogseqMock(makeLegacyDemoPreset());
+  const globalQueries = [];
+  const origQuery = mock.api.DB.datascriptQuery;
+  mock.api.DB.datascriptQuery = async (query, ...args) => {
+    const q = String(query || "");
+    if (q.includes(":where [?b :plugin.property.logseq-reading-sync/reading-sync-id _]") ||
+        q.includes(":where [?b :reading-sync-id _]")) {
+      globalQueries.push(q);
+    }
+    return origQuery(query, ...args);
+  };
+
+  await engine.syncPayloads(
+    mock.api,
+    [
+      {
+        book: model.normalizeBook({
+          sourceId: "grimmory",
+          externalBookId: "grimmory:book:narrow",
+          title: "Narrow Pull Book"
+        }),
+        entries: [
+          model.normalizeEntry({
+            sourceId: "grimmory",
+            syncId: "narrow:1",
+            entryType: "HIGHLIGHT",
+            text: "Small pull spec test"
+          })
+        ]
+      }
+    ],
+    {}
+  );
+
+  assert.ok(globalQueries.length >= 1, "Expected at least one global DB prefetch query");
+  for (const q of globalQueries) {
+    assert.ok(q.includes(":db/id"), "Expected :db/id in global pull");
+    assert.ok(q.includes(":block/uuid"), "Expected :block/uuid in global pull");
+    assert.ok(q.includes(":block/title"), "Expected :block/title in global pull");
+    assert.ok(q.includes(":block/name"), "Expected :block/name in global pull");
+    assert.ok(q.includes(":block/properties"), "Expected :block/properties in global pull");
+    assert.equal(q.includes(":block/content"), false, "Expected heavy :block/content omitted from global pull");
+  }
+});
+
+test("Markdown prefetch falls back cleanly to targeted lookup when single-pass query throws", async () => {
+  const md = createMarkdownLogseqMock();
+  const book = model.normalizeBook({
+    sourceId: "grimmory",
+    externalBookId: "grimmory:book:md-fallback",
+    title: "MD Fallback Book"
+  });
+  const entry = model.normalizeEntry({
+    sourceId: "grimmory",
+    syncId: "md-fb:1",
+    entryType: "NOTE",
+    note: "Moved fallback note",
+    text: "Quote"
+  });
+
+  await engine.syncPayloads(md.api, [{ book, entries: [entry] }], {});
+  const otherPage = await md.api.Editor.createPage("Other Fallback Page");
+  const blk = Array.from(md.blocks.values()).find((b) => b.content.includes("Moved fallback note"));
+  assert.ok(blk);
+  blk.parentUuid = otherPage.uuid;
+
+  const origQuery = md.api.DB.datascriptQuery;
+  let unparamThrows = 0;
+  let targetedCalls = 0;
+  md.api.DB.datascriptQuery = async (query, target) => {
+    const q = String(query || "");
+    if (!q.includes(":in $ ?target")) {
+      unparamThrows++;
+      throw new Error("Unsupported unparameterized query syntax");
+    }
+    targetedCalls++;
+    return origQuery(query, target);
+  };
+
+  const s2 = await engine.syncPayloads(md.api, [{ book, entries: [entry] }], {});
+  assert.ok(unparamThrows >= 1);
+  assert.ok(targetedCalls >= 1);
+  assert.equal(s2.added, 0);
+  assert.equal(s2.unchanged, 1);
+  assert.equal(s2.errors.length, 0);
+});
+
+// Parameterized DB vs. Markdown parity suite
+for (const graphKind of ["db", "markdown"]) {
+  test(`DB vs. Markdown parity (${graphKind}): fresh import, idempotency, update, local edit, tombstone, hostile macros, dryRun + prefetchedState`, async () => {
+    let api;
+    let getWriteCount;
+    let getBlockTextBySyncId;
+    let editBlockLocally;
+    let getQueryCount;
+    let resetQueryCount;
+
+    if (graphKind === "db") {
+      const mock = createStrictDbLogseqMock(makeLegacyDemoPreset());
+      let queries = 0;
+      const origQuery = mock.api.DB.datascriptQuery;
+      mock.api.DB.datascriptQuery = async (q, ...args) => {
+        queries++;
+        return origQuery(q, ...args);
+      };
+      api = mock.api;
+      getWriteCount = () => mock.writeCalls.length;
+      getQueryCount = () => queries;
+      resetQueryCount = () => {
+        queries = 0;
+      };
+      getBlockTextBySyncId = (sid) => {
+        const refId = Array.from(mock.entitiesById.values()).find(
+          (e) => e.kind === "ref-value" && e.title === sid
+        )?.id;
+        for (const b of mock.blocks.values()) {
+          const val = b.properties["plugin.property.logseq-reading-sync/reading-sync-id"];
+          if (val === sid || (val && val["db/id"] === refId)) {
+            return b.title;
+          }
+        }
+        return "";
+      };
+      editBlockLocally = (sid, newText) => {
+        const refId = Array.from(mock.entitiesById.values()).find(
+          (e) => e.kind === "ref-value" && e.title === sid
+        )?.id;
+        for (const b of mock.blocks.values()) {
+          const val = b.properties["plugin.property.logseq-reading-sync/reading-sync-id"];
+          if (val === sid || (val && val["db/id"] === refId)) {
+            b.title = newText;
+            b.content = newText;
+            return;
+          }
+        }
+        throw new Error(`Block not found for ${sid}`);
+      };
+    } else {
+      const mock = createMarkdownLogseqMock();
+      let queries = 0;
+      const origQuery = mock.api.DB.datascriptQuery;
+      mock.api.DB.datascriptQuery = async (q, ...args) => {
+        queries++;
+        return origQuery(q, ...args);
+      };
+      api = mock.api;
+      getWriteCount = () => mock.propWrites.length + mock.pages.size + mock.blocks.size;
+      getQueryCount = () => queries;
+      resetQueryCount = () => {
+        queries = 0;
+      };
+      getBlockTextBySyncId = (sid) => {
+        for (const b of mock.blocks.values()) {
+          if (b["preBlock?"] === true) continue;
+          if (b.properties?.["reading-sync-id"] === sid || String(b.content || "").includes(`reading-sync-id:: ${sid}`)) {
+            return b.content;
+          }
+        }
+        return "";
+      };
+      editBlockLocally = (sid, newText) => {
+        for (const b of mock.blocks.values()) {
+          if (b["preBlock?"] === true) continue;
+          if (b.properties?.["reading-sync-id"] === sid || String(b.content || "").includes(`reading-sync-id:: ${sid}`)) {
+            const propLines = String(b.content || "")
+              .split("\n")
+              .filter((l) => /^reading-sync-/i.test(l));
+            b.content = [newText, ...propLines].join("\n");
+            b.title = b.content;
+            return;
+          }
+        }
+        throw new Error(`Block not found for ${sid}`);
+      };
+    }
+
+    const settings = {
+      syncSectionHeading: "Synced Highlights",
+      entryLayout: "note-first",
+      updateEditedEntries: true,
+      skipDeletedEntries: true
+    };
+    const book = model.normalizeBook({
+      sourceId: "grimmory",
+      externalBookId: "grimmory:book:parity",
+      title: "Parity Book",
+      authors: ["Ursula K. Le Guin"],
+      year: "1969"
+    });
+    const macroText = "Hostile {{renderer :foo}} {{embed ((abc-123))}} [click](javascript:alert(1))";
+    const v1Entries = [
+      model.normalizeEntry({
+        sourceId: "grimmory",
+        syncId: "parity:1",
+        entryType: "NOTE",
+        note: "Note 1",
+        text: "Quote 1"
+      }),
+      model.normalizeEntry({
+        sourceId: "grimmory",
+        syncId: "parity:2",
+        entryType: "NOTE",
+        note: "Note 2",
+        text: "Quote 2"
+      }),
+      model.normalizeEntry({
+        sourceId: "grimmory",
+        syncId: "parity:macro",
+        entryType: "HIGHLIGHT",
+        text: macroText
+      })
+    ];
+
+    // 1. dryRun: zero writes and returns reusable prefetchedState
+    const writesBeforePreview = getWriteCount();
+    const preview1 = await engine.syncPayloads(
+      api,
+      [{ book, entries: v1Entries }],
+      settings,
+      { dryRun: true }
+    );
+    assert.equal(getWriteCount(), writesBeforePreview, `${graphKind}: dryRun must perform zero writes`);
+    assert.equal(preview1.added, 3);
+    assert.equal(preview1.createdBlocksTotal, 0);
+    assert.deepEqual(preview1.createdBlocks, []);
+    assert.ok(preview1.prefetchedState, `${graphKind}: dryRun must return prefetchedState`);
+    assert.equal(preview1.prefetchedState.isDbGraph, graphKind === "db");
+    assert.ok(preview1.prefetchedState.schema);
+
+    // 2. Confirm reusing prefetchedState: fresh import without re-running global prefetch queries
+    resetQueryCount();
+    const s1 = await engine.syncPayloads(
+      api,
+      [{ book, entries: v1Entries }],
+      settings,
+      { prefetchedState: preview1.prefetchedState }
+    );
+    assert.equal(s1.added, 3);
+    assert.equal(s1.errors.length, 0);
+    assert.equal(s1.createdBlocksTotal, 3);
+    assert.equal(s1.createdBlocks.length, 3);
+    assert.ok(s1.createdBlocks.every((c) => c.bookTitle === "Parity Book" && c.uuid && c.syncId && c.entryType));
+    if (graphKind === "markdown") {
+      assert.equal(getQueryCount(), 0, "Markdown confirm with prefetchedState must execute 0 datascript queries");
+    } else {
+      // Fresh DB legacy preset already has tracking props + Book tag, so confirm runs 0 prefetch queries
+      assert.equal(getQueryCount(), 0, "DB confirm with prefetchedState must execute 0 datascript queries");
+    }
+
+    // Hostile macro text stored identically (no crash, preserves parity with formatter output)
+    const macroStored = getBlockTextBySyncId("parity:macro");
+    assert.ok(macroStored.includes("Hostile"), `${graphKind}: macro entry must be written`);
+
+    // 3. Idempotent re-sync
+    const s2 = await engine.syncPayloads(api, [{ book, entries: v1Entries }], settings);
+    assert.equal(s2.added, 0);
+    assert.equal(s2.updated, 0);
+    assert.equal(s2.unchanged, 3);
+    assert.equal(s2.createdBlocksTotal, 0);
+
+    // 4. Local edit on parity:2 + remote updates on parity:1 and parity:2 + tombstoned parity:tomb
+    editBlockLocally("parity:2", "User local annotation");
+    const v2Entries = [
+      model.normalizeEntry({
+        sourceId: "grimmory",
+        syncId: "parity:1",
+        entryType: "NOTE",
+        note: "Note 1 remote update",
+        text: "Quote 1"
+      }),
+      model.normalizeEntry({
+        sourceId: "grimmory",
+        syncId: "parity:2",
+        entryType: "NOTE",
+        note: "Note 2 remote update",
+        text: "Quote 2"
+      }),
+      model.normalizeEntry({
+        sourceId: "grimmory",
+        syncId: "parity:tomb",
+        entryType: "HIGHLIGHT",
+        text: "Deleted by user"
+      }),
+      v1Entries[2]
+    ];
+    const s3 = await engine.syncPayloads(
+      api,
+      [{ book, entries: v2Entries }],
+      settings,
+      { tombstoneSyncIds: new Set(["parity:tomb"]) }
+    );
+    assert.equal(s3.added, 0);
+    assert.equal(s3.updated, 1);
+    assert.equal(s3.skippedLocalEdit, 1);
+    assert.equal(s3.skippedDeleted, 1);
+    assert.equal(s3.unchanged, 1);
+    assert.ok(getBlockTextBySyncId("parity:1").includes("Note 1 remote update"));
+    assert.ok(getBlockTextBySyncId("parity:2").includes("User local annotation"));
+  });
+}
+
+test("Scale test: fresh DB dryRun prefetchedState still creates missing schema on Confirm", async () => {
+  const freshMock = createStrictDbLogseqMock({ tags: [], properties: [] });
+  const payloads = [
+    {
+      book: model.normalizeBook({
+        sourceId: "grimmory",
+        externalBookId: "grimmory:book:fresh-confirm",
+        title: "Fresh Confirm Book"
+      }),
+      entries: [
+        model.normalizeEntry({
+          sourceId: "grimmory",
+          syncId: "fc:1",
+          entryType: "HIGHLIGHT",
+          text: "First highlight"
+        })
+      ]
+    }
+  ];
+
+  const preview = await engine.syncPayloads(freshMock.api, payloads, {}, { dryRun: true });
+  assert.equal(freshMock.writeCalls.length, 0);
+  assert.ok(preview.prefetchedState);
+
+  const real = await engine.syncPayloads(
+    freshMock.api,
+    payloads,
+    {},
+    { prefetchedState: preview.prefetchedState }
+  );
+  assert.equal(real.added, 1);
+  assert.equal(real.createdBlocksTotal, 1);
+  assert.equal(real.errors.length, 0);
+  // Tracking props and Book tag were created during Confirm
+  assert.ok(freshMock.createdProps.some((p) => p.key === "reading-sync-id"));
+  assert.ok(freshMock.createdTags.includes("Book"));
+});
+
+function createFastIndexedMock(isDbGraph) {
+  let nextId = 1;
+  let queryCount = 0;
+  const pagesByUuid = new Map();
+  const pagesByName = new Map();
+  const blocksByUuid = new Map();
+  const childrenByParent = new Map();
+  const properties = isDbGraph
+    ? [
+        ["reading-sync-id", "plugin.property.logseq-reading-sync/reading-sync-id"],
+        ["reading-sync-hash", "plugin.property.logseq-reading-sync/reading-sync-hash"],
+        ["reading-sync-rendered-hash", "plugin.property.logseq-reading-sync/reading-sync-rendered-hash"],
+        ["reading-sync-role", "plugin.property.logseq-reading-sync/reading-sync-role"]
+      ].map(([title, ident]) => ({
+        id: nextId++,
+        uuid: `prop-${title}`,
+        title,
+        "block/title": title,
+        ident,
+        "db/ident": `:${ident}`,
+        type: "property",
+        "logseq.property/type": "string",
+        "db/cardinality": "db.cardinality/one",
+        "db/valueType": "db.type/string"
+      }))
+    : [];
+  const tags = isDbGraph
+    ? [{ id: nextId++, uuid: "tag-book", title: "Book", "block/title": "Book", ident: "user.class/Book", "db/ident": ":user.class/Book" }]
+    : [];
+
+  function addChild(parentUuid, blk) {
+    let list = childrenByParent.get(parentUuid);
+    if (!list) {
+      list = [];
+      childrenByParent.set(parentUuid, list);
+    }
+    list.push(blk);
+  }
+
+  const api = {
+    baseInfo: { id: PLUGIN_ID },
+    App: { async checkCurrentIsDbGraph() { return isDbGraph; } },
+    DB: {
+      async datascriptQuery(query) {
+        queryCount++;
+        const q = String(query || "");
+        if (isDbGraph && q.includes(":logseq.class/Property")) {
+          return properties.map((p) => [p]);
+        }
+        return [];
+      }
+    },
+    Editor: {
+      async getAllTags() { return tags; },
+      async getAllProperties() { return properties; },
+      async getAllPages() { return Array.from(pagesByUuid.values()); },
+      async getPage(nameOrUuid) {
+        return pagesByUuid.get(nameOrUuid) || pagesByName.get(String(nameOrUuid || "").toLowerCase()) || null;
+      },
+      async createPage(name, initialProps) {
+        const id = nextId++;
+        const page = {
+          id,
+          "db/id": id,
+          uuid: `p-${id}`,
+          title: name,
+          name: name.toLowerCase(),
+          properties: { ...(initialProps || {}) },
+          tags: []
+        };
+        pagesByUuid.set(page.uuid, page);
+        pagesByName.set(page.name, page);
+        return page;
+      },
+      async addBlockTag(uuid, tagId) {
+        const p = pagesByUuid.get(uuid);
+        if (p) p.tags.push(tagId);
+      },
+      async getPageProperties(uuidOrName) {
+        const p = pagesByUuid.get(uuidOrName) || pagesByName.get(String(uuidOrName || "").toLowerCase());
+        return p ? p.properties : {};
+      },
+      async getPageBlocksTree(pageUuid) {
+        return childrenByParent.get(pageUuid) || [];
+      },
+      async getBlock(uuid) {
+        return blocksByUuid.get(uuid) || null;
+      },
+      async getBlockProperties(uuid) {
+        return blocksByUuid.get(uuid)?.properties || {};
+      },
+      async upsertBlockProperty(uuid, key, value) {
+        const target = pagesByUuid.get(uuid) || blocksByUuid.get(uuid);
+        if (target) {
+          target.properties = target.properties || {};
+          target.properties[key] = value;
+        }
+      },
+      async appendBlockInPage(pageUuid, content) {
+        const id = nextId++;
+        const blk = { id, uuid: `b-${id}`, parentUuid: pageUuid, title: content, content, properties: {}, children: [] };
+        blocksByUuid.set(blk.uuid, blk);
+        addChild(pageUuid, blk);
+        return blk;
+      },
+      async insertBlock(targetUuid, content, insOpts) {
+        const id = nextId++;
+        const parentUuid = insOpts && insOpts.sibling === false ? targetUuid : blocksByUuid.get(targetUuid)?.parentUuid || targetUuid;
+        const blk = { id, uuid: `b-${id}`, parentUuid, title: content, content, properties: {}, children: [] };
+        blocksByUuid.set(blk.uuid, blk);
+        addChild(parentUuid, blk);
+        return blk;
+      },
+      async updateBlock(uuid, content) {
+        const blk = blocksByUuid.get(uuid);
+        if (blk) {
+          blk.title = content;
+          blk.content = content;
+        }
+      }
+    }
+  };
+
+  return { api, getQueryCount: () => queryCount, pagesByUuid, blocksByUuid };
+}
+
+for (const isDbGraph of [true, false]) {
+  test(`Scale test (${isDbGraph ? "DB" : "Markdown"}): 1,000 books x 20 highlights = 20,000 highlights with O(1) queries and capped createdBlocks`, async () => {
+    const fast = createFastIndexedMock(isDbGraph);
+    const payloads = [];
+    for (let b = 0; b < 1000; b++) {
+      const entries = [];
+      for (let h = 0; h < 20; h++) {
+        entries.push(
+          model.normalizeEntry({
+            sourceId: "grimmory",
+            syncId: `scale:b${b}:h${h}`,
+            entryType: h % 5 === 0 ? "NOTE" : "HIGHLIGHT",
+            text: `Highlight text ${b}-${h}`,
+            note: h % 5 === 0 ? `Note ${b}-${h}` : ""
+          })
+        );
+      }
+      payloads.push({
+        book: model.normalizeBook({
+          sourceId: "grimmory",
+          externalBookId: `grimmory:book:scale-${b}`,
+          title: `Scale Book ${b}`
+        }),
+        entries
+      });
+    }
+
+    const start = Date.now();
+    const stats = await engine.syncPayloads(fast.api, payloads, { syncSectionHeading: "Synced Highlights" });
+    const elapsedMs = Date.now() - start;
+
+    assert.equal(stats.errors.length, 0);
+    assert.equal(stats.booksProcessed, 1000);
+    assert.equal(stats.added, 20000);
+    assert.equal(stats.createdBlocksTotal, 20000);
+    assert.equal(stats.createdBlocks.length, 500, "createdBlocks must be capped at 500 entries");
+    assert.ok(fast.getQueryCount() <= 10, `Expected O(1) datascript queries, got ${fast.getQueryCount()}`);
+    assert.ok(elapsedMs < 15000, `Scale test took too long: ${elapsedMs}ms`);
+  });
+}
+
+function makeSeededPrng(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    return state / 0x100000000;
+  };
+}
+
+function shuffleWithPrng(arr, rand) {
+  const out = arr.slice();
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    const tmp = out[i];
+    out[i] = out[j];
+    out[j] = tmp;
+  }
+  return out;
+}
+
+test("Deterministic property/fuzz: idempotency, dedupe-key stability across re-ordering, and malformed entry resilience", async () => {
+  const rand = makeSeededPrng(0x51a7c0de);
+  const layouts = ["note-first", "quote-first", "flat"];
+
+  for (let trial = 0; trial < 5; trial++) {
+    const layout = layouts[trial % layouts.length];
+    const settings = { syncSectionHeading: "Synced Highlights", entryLayout: layout };
+    const bookCount = 2 + Math.floor(rand() * 3);
+    const payloads = [];
+
+    for (let b = 0; b < bookCount; b++) {
+      const entryCount = 4 + Math.floor(rand() * 8);
+      const entries = [];
+      for (let e = 0; e < entryCount; e++) {
+        const hasNote = rand() > 0.5;
+        entries.push(
+          model.normalizeEntry({
+            sourceId: "grimmory",
+            syncId: `fuzz:t${trial}:b${b}:e${e}`,
+            entryType: hasNote ? "NOTE" : "HIGHLIGHT",
+            text: `Text ${trial}-${b}-${e}`,
+            note: hasNote ? `Note ${trial}-${b}-${e}` : "",
+            locator: rand() > 0.4 ? `Ch ${1 + Math.floor(rand() * 5)}` : ""
+          })
+        );
+      }
+      // Inject intentional duplicates with same syncId
+      if (entries.length > 1) entries.push(entries[0]);
+      payloads.push({
+        book: model.normalizeBook({
+          sourceId: "grimmory",
+          externalBookId: `grimmory:book:fuzz-${trial}-${b}`,
+          title: `Fuzz Book ${trial}-${b}`
+        }),
+        entries: shuffleWithPrng(entries, rand)
+      });
+    }
+
+    // 1. Idempotency: sync twice == sync once
+    const mock = createStrictDbLogseqMock(makeLegacyDemoPreset());
+    const s1 = await engine.syncPayloads(mock.api, payloads, settings);
+    assert.equal(s1.errors.length, 0);
+    const pageCount1 = mock.pages.size;
+    const blockCount1 = mock.blocks.size;
+
+    const s2 = await engine.syncPayloads(mock.api, payloads, settings);
+    assert.equal(s2.added, 0);
+    assert.equal(s2.updated, 0);
+    assert.equal(s2.unchanged, s1.added);
+    assert.equal(mock.pages.size, pageCount1);
+    assert.equal(mock.blocks.size, blockCount1);
+
+    // 2. Dedupe-key stability across re-ordering (both entry order & book order)
+    const reordered = shuffleWithPrng(
+      payloads.map((p) => ({ book: p.book, entries: shuffleWithPrng(p.entries, rand) })),
+      rand
+    );
+    const s3 = await engine.syncPayloads(mock.api, reordered, settings);
+    assert.equal(s3.added, 0);
+    assert.equal(s3.updated, 0);
+    assert.equal(s3.unchanged, s1.added);
+    assert.deepEqual(
+      new Set(s3.syncedEntryIds),
+      new Set(s1.syncedEntryIds)
+    );
+  }
+
+  // 3. Malformed / empty entries never crash sync engine on either DB or Markdown graphs
+  const weirdPayloads = [
+    null,
+    undefined,
+    {},
+    { book: null, entries: [] },
+    {
+      book: model.normalizeBook({ sourceId: "grimmory", externalBookId: "grimmory:book:weird", title: "" }),
+      entries: [
+        null,
+        undefined,
+        {},
+        { syncId: "", text: "", note: "" },
+        { syncId: "weird:1", text: 12345, note: null, locator: undefined, entryType: "" },
+        model.normalizeEntry({ sourceId: "grimmory", syncId: "weird:2", text: "   \n\t  " })
+      ]
+    }
+  ];
+  for (const mockApi of [createStrictDbLogseqMock(makeLegacyDemoPreset()).api, createMarkdownLogseqMock().api]) {
+    const res = await engine.syncPayloads(mockApi, weirdPayloads, {});
+    assert.equal(res.errors.length, 0);
+  }
 });

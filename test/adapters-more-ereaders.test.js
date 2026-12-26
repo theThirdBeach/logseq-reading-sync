@@ -1,18 +1,22 @@
-"use strict";
-
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const registry = require("../src/adapters/registry");
-const kobo = require("../src/adapters/kobo");
-const readest = require("../src/adapters/readest");
-const moonreader = require("../src/adapters/moonreader");
-const readwiseCsv = require("../src/adapters/readwise-csv");
+import test from "node:test";
+import assert from "node:assert/strict";
+import registry from "../src/adapters/registry.js";
+import kobo from "../src/adapters/kobo.js";
+import readest from "../src/adapters/readest.js";
+import moonreader from "../src/adapters/moonreader.js";
+import readwiseCsv from "../src/adapters/readwise-csv.js";
 
 // ---------------------------------------------------------------------------
 // Registration & metadata contract
 // ---------------------------------------------------------------------------
 
 test("all four adapters register cleanly with valid contract metadata", () => {
+  const expectedMeta = {
+    kobo: { apiVersionTested: ".annot / JSON / CSV / TXT", stability: "beta" },
+    readest: { apiVersionTested: "JSON / Markdown export", stability: "stable" },
+    moonreader: { apiVersionTested: ".mrexpt / TXT", stability: "stable" },
+    "readwise-csv": { apiVersionTested: "Readwise CSV / generic CSV", stability: "stable" }
+  };
   for (const [id, adapter] of [
     ["kobo", kobo],
     ["readest", readest],
@@ -25,6 +29,9 @@ test("all four adapters register cleanly with valid contract metadata", () => {
     assert.equal(typeof adapter.shortDescription, "string");
     assert.equal(typeof adapter.exportGuide, "string");
     assert.equal(typeof adapter.fileAccept, "string");
+    assert.equal(adapter.apiVersionTested, expectedMeta[id].apiVersionTested);
+    assert.equal(adapter.stability, expectedMeta[id].stability);
+    assert.equal(adapter.lastVerified, "2026-12-26");
     assert.equal(adapter.isConfigured({}), true);
     assert.equal(registry.getAdapter(id), adapter);
     assert.equal(typeof adapter.canHandleFile, "function");

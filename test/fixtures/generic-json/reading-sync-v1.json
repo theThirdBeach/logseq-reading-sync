@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "exportedAt": "2026-12-26T00:00:00Z",
+  "payloads": [
+    {
+      "book": {
+        "sourceId": "custom-reader",
+        "externalBookId": "custom-reader:book:ddia-001",
+        "title": "Designing Data-Intensive Applications",
+        "authors": ["Martin Kleppmann"],
+        "isbn": "9781449373320",
+        "publisher": "O'Reilly Media",
+        "year": "2017",
+        "externalUrl": "https://books.example.com/ddia"
+      },
+      "entries": [
+        {
+          "syncId": "custom-reader:HIGHLIGHT:ddia-1",
+          "entryType": "HIGHLIGHT",
+          "text": "The major difference between a thing that might go wrong and a thing that cannot possibly go wrong is that when a thing that cannot possibly go wrong goes wrong it usually turns out to be impossible to get at or repair.",
+          "note": "Fault-tolerance mindset for distributed sync engines.",
+          "locator": "Chapter 1 · p. 11",
+          "chapter": "Chapter 1",
+          "color": "yellow",
+          "createdAt": "2026-01-10T09:00:00Z",
+          "updatedAt": "2026-01-10T09:05:00Z"
+        },
+        {
+          "syncId": "custom-reader:NOTE:ddia-2",
+          "entryType": "NOTE",
+          "text": "",
+          "note": "Re-read Chapter 5 on replication lag and idempotency.",
+          "locator": "Chapter 5 · p. 162",
+          "chapter": "Chapter 5",
+          "createdAt": "2026-01-11T14:30:00Z",
+          "updatedAt": "2026-01-11T14:30:00Z"
+        },
+        {
+          "syncId": "custom-reader:BOOKMARK:ddia-3",
+          "entryType": "BOOKMARK",
+          "text": "",
+          "note": "",
+          "locator": "Chapter 7 · p. 221",
+          "createdAt": "2026-01-12T08:00:00Z"
+        }
+      ]
+    }
+  ]
+}

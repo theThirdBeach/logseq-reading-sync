@@ -1,11 +1,9 @@
-"use strict";
-
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const model = require("../src/model");
-const grimmory = require("../src/adapters/grimmory");
-const libby = require("../src/adapters/libby");
-const registry = require("../src/adapters/registry");
+import test from "node:test";
+import assert from "node:assert/strict";
+import model from "../src/model.js";
+import grimmory from "../src/adapters/grimmory.js";
+import libby from "../src/adapters/libby.js";
+import registry from "../src/adapters/registry.js";
 
 function makeResponse(status, body, opts = {}) {
   const rawText =
@@ -2192,4 +2190,106 @@ test("Grimmory mid-sync 401 on /api/v1/book-notes/book/:id with failed refresh t
     }
   );
   assert.equal(refreshCalled, true);
+});
+
+test("Grimmory exposes adapter metadata, defaults grimmoryEnabled to false, and filters soft-deleted entries", async () => {
+  assert.equal(grimmory.apiVersionTested, "v1");
+  assert.equal(grimmory.stability, "beta");
+  assert.equal(grimmory.lastVerified, "2026-12-26");
+
+  const schema = grimmory.getSettingsSchema();
+  const enabledItem = schema.find((item) => item.key === "grimmoryEnabled");
+  assert.ok(enabledItem);
+  assert.equal(enabledItem.default, false);
+
+  grimmory.clearTokenCache();
+  const fetchFn = async (url) => {
+    if (url.endsWith("/api/v1/auth/login")) {
+      return makeResponse(200, { accessToken: "tok", refreshToken: "", expires: 3600 });
+    }
+    if (url.includes("/api/v1/notebook/export")) {
+      return makeResponse(200, [
+        { id: 1, type: "HIGHLIGHT", bookId: 10, bookTitle: "Keep Book", text: "Visible highlight" },
+        { id: 2, type: "HIGHLIGHT", bookId: 10, bookTitle: "Keep Book", text: "Soft deleted flag", deleted: true },
+        {
+          id: 3,
+          type: "NOTE",
+          bookId: 10,
+          bookTitle: "Keep Book",
+          text: "Soft deleted timestamp",
+          note: "Deleted note",
+          deletedAt: "2026-01-01T00:00:00Z"
+        }
+      ]);
+    }
+    if (url.includes("/api/v1/books/batch")) {
+      return makeResponse(200, [{ id: 10, metadata: { title: "Keep Book" } }]);
+    }
+    if (url.includes("/api/v1/books?page=0&size=100")) {
+      return makeResponse(200, [{ id: 10, metadata: { title: "Keep Book" } }]);
+    }
+    if (url.endsWith("/api/v1/book-notes/book/10")) {
+      return makeResponse(200, [
+        { id: 100, title: "Live", content: "Active book note" },
+        { id: 101, title: "Gone", content: "Deleted flag note", deleted: true },
+        { id: 102, title: "GoneAt", content: "DeletedAt note", deletedAt: "2026-01-02T00:00:00Z" }
+      ]);
+    }
+    return makeResponse(404, {});
+  };
+
+  const env = await grimmory.fetch({
+    settings: { ...BASE_GRIMMORY_SETTINGS, grimmoryIncludeBookNotes: true },
+    returnEnvelope: true,
+    fetchFn
+  });
+
+  assert.equal(env.payloads.length, 1);
+  const syncIds = env.payloads[0].entries.map((e) => e.syncId);
+  assert.deepEqual(syncIds, ["grimmory:HIGHLIGHT:1", "grimmory:BOOK_NOTE:100"]);
+  assert.deepEqual(env.warnings, []);
+});
+
+test("Grimmory warns and includes warnings array in envelope on MAX_PAGES truncation", async () => {
+  grimmory.clearTokenCache();
+  const bigExport = Array.from({ length: 50000 }, (_, i) => ({
+    id: i + 1,
+    type: "HIGHLIGHT",
+    bookId: 1,
+    text: `H${i}`
+  }));
+  const warnLogs = [];
+  let pageCalls = 0;
+
+  const fetchFn = async (url) => {
+    if (url.endsWith("/api/v1/auth/login")) {
+      return makeResponse(200, { accessToken: "tok", refreshToken: "", expires: 3600 });
+    }
+    if (url.includes("/api/v1/notebook/export")) {
+      return makeResponse(200, bigExport);
+    }
+    if (url.includes("/api/v1/notebook?page=")) {
+      pageCalls++;
+      return makeResponse(200, {
+        content: [{ id: pageCalls, type: "HIGHLIGHT", bookId: 1, text: `Page ${pageCalls}` }],
+        last: false
+      });
+    }
+    if (url.includes("/api/v1/books/batch")) {
+      return makeResponse(200, [{ id: 1, metadata: { title: "Huge Book" } }]);
+    }
+    return makeResponse(404, {});
+  };
+
+  const env = await grimmory.fetch({
+    settings: BASE_GRIMMORY_SETTINGS,
+    returnEnvelope: true,
+    logger: { warn: (...args) => warnLogs.push(args.join(" ")) },
+    fetchFn
+  });
+
+  assert.equal(pageCalls, 500);
+  assert.ok(Array.isArray(env.warnings) && env.warnings.length >= 1);
+  assert.match(env.warnings[0], /maximum page limit/i);
+  assert.ok(warnLogs.some((m) => /maximum page limit/i.test(m)));
 });

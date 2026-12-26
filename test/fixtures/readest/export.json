@@ -1,0 +1,44 @@
+{
+  "title": "Thinking, Fast and Slow",
+  "author": "Daniel Kahneman",
+  "isbn": "9780374533557",
+  "publisher": "Farrar, Straus and Giroux",
+  "year": "2011",
+  "bookHash": "readest-hash-42a9",
+  "booknotes": [
+    {
+      "id": "rn-101",
+      "type": "annotation",
+      "text": "Nothing in life is as important as you think it is while you are thinking about it.",
+      "note": "Nothing in life is as important as you think it is while you are thinking about it.",
+      "chapter": "Chapter 37: Experienced Well-Being",
+      "cfi": "epubcfi(/6/80!/4/2/1:0)",
+      "page": 402,
+      "progress": 0.88,
+      "color": "yellow",
+      "style": "highlight",
+      "createdAt": "2025-04-01T10:00:00Z"
+    },
+    {
+      "id": "rn-102",
+      "type": "annotation",
+      "text": "A reliable way to make people believe in falsehoods is frequent repetition, because familiarity is not easily distinguished from truth.",
+      "note": "Illusory truth effect.",
+      "chapter": "Chapter 5: Cognitive Ease",
+      "cfi": "epubcfi(/6/14!/4/2/1:0)",
+      "page": 62,
+      "progress": 0.14,
+      "color": "green",
+      "style": "highlight",
+      "createdAt": "2025-04-02T11:30:00Z"
+    },
+    {
+      "id": "rn-103",
+      "type": "bookmark",
+      "cfi": "epubcfi(/6/20!/4/2/1:0)",
+      "page": 120,
+      "progress": 0.28,
+      "createdAt": "2025-04-03T09:15:00Z"
+    }
+  ]
+}

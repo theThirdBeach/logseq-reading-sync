@@ -1,13 +1,9 @@
-(function (root, factory) {
-  if (typeof module === "object" && module.exports) {
-    module.exports = factory();
-  } else {
-    root.ReadingSyncAuthStore = factory();
-  }
-})(typeof globalThis !== "undefined" ? globalThis : this, function () {
-  "use strict";
+// @ts-check
 
-  const STORAGE_PREFIX = "logseq-reading-sync:auth:v1:";
+export const STORAGE_PREFIX = "logseq-reading-sync:auth:v1:";
+
+export const DEFAULT_PERSIST_TRUST_NOTE =
+  "Your credentials are never written to Logseq Settings. Session tokens are stored locally in plaintext browser storage (localStorage) in Logseq's local Electron profile on this computer (outside your synced graph folder).";
 
   function getDefaultStorage() {
     try {
@@ -61,7 +57,11 @@
     return clone;
   }
 
-  function createAuthStore(opts) {
+/**
+ * @param {{ storage?: import("./types.js").StorageLike | null }} [opts]
+ * @returns {import("./types.js").AuthStore & { isPersistent: (adapterId: string) => boolean }}
+ */
+export function createAuthStore(opts) {
     const options = opts && typeof opts === "object" ? opts : {};
     const hasCustomStorage = Object.prototype.hasOwnProperty.call(options, "storage");
     const memory = new Map();
@@ -126,7 +126,10 @@
       }
       const persisted = readPersisted(adapterId);
       if (!persisted) return null;
-      const allowBasicSecret = Object.prototype.hasOwnProperty.call(persisted, "password");
+      const allowBasicSecret =
+        Object.prototype.hasOwnProperty.call(persisted, "password") &&
+        typeof persisted.password === "string" &&
+        persisted.password.length > 0;
       const entry = {
         session: sanitizeSession(persisted, allowBasicSecret),
         persist: true,
@@ -204,6 +207,12 @@
       return getSession(adapterId) !== null;
     }
 
+    function isPersistent(adapterId) {
+      if (!isValidAdapterId(adapterId)) return false;
+      const entry = getEntry(adapterId);
+      return Boolean(entry && entry.persist === true);
+    }
+
     return {
       getSession,
       setSession,
@@ -211,21 +220,32 @@
       clearSession,
       clearAllMemory,
       hasPersistedSession,
-      isSignedIn
+      isSignedIn,
+      isPersistent
     };
   }
 
-  const defaultStore = createAuthStore();
+const defaultStore = createAuthStore();
 
-  return {
-    STORAGE_PREFIX,
-    createAuthStore,
-    getSession: defaultStore.getSession,
-    setSession: defaultStore.setSession,
-    updateSessionTokens: defaultStore.updateSessionTokens,
-    clearSession: defaultStore.clearSession,
-    clearAllMemory: defaultStore.clearAllMemory,
-    hasPersistedSession: defaultStore.hasPersistedSession,
-    isSignedIn: defaultStore.isSignedIn
-  };
-});
+export const getSession = defaultStore.getSession;
+export const setSession = defaultStore.setSession;
+export const updateSessionTokens = defaultStore.updateSessionTokens;
+export const clearSession = defaultStore.clearSession;
+export const clearAllMemory = defaultStore.clearAllMemory;
+export const hasPersistedSession = defaultStore.hasPersistedSession;
+export const isSignedIn = defaultStore.isSignedIn;
+export const isPersistent = defaultStore.isPersistent;
+
+export default {
+  STORAGE_PREFIX,
+  DEFAULT_PERSIST_TRUST_NOTE,
+  createAuthStore,
+  getSession,
+  setSession,
+  updateSessionTokens,
+  clearSession,
+  clearAllMemory,
+  hasPersistedSession,
+  isSignedIn,
+  isPersistent
+};

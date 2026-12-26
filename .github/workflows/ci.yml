@@ -6,39 +6,153 @@ on:
   pull_request:
     branches: [main, master]
 
+permissions:
+  contents: read
+
 jobs:
   check-test-build:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22, 24]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node-version }}
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
-      - name: Syntax check
-        run: node --check index.js src/*.js src/adapters/*.js scripts/build.js
+      - name: Type check (JSDoc + tsc)
+        run: npm run typecheck
 
       - name: Run tests
+        if: matrix.node-version != 22
         run: npm test
+
+      - name: Run tests with coverage gate (Node 22)
+        if: matrix.node-version == 22
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run test:coverage 2>&1 | tee /tmp/coverage.log
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const log = fs.readFileSync("/tmp/coverage.log", "utf8");
+            const lines = log.split(/\r?\n/);
+            const summaryLine = lines.find((line) => /\ball files\b/i.test(line));
+            if (!summaryLine) {
+              console.error("ERROR: Could not locate \"all files\" coverage summary line.");
+              process.exit(1);
+            }
+            const parts = summaryLine.split("|").map((p) => p.trim());
+            const linePct = Number.parseFloat(parts[1]);
+            const branchPct = Number.parseFloat(parts[2]);
+            if (!Number.isFinite(linePct) || !Number.isFinite(branchPct)) {
+              console.error("ERROR: Could not parse coverage percentages from:", summaryLine);
+              process.exit(1);
+            }
+            const MIN_LINES = 85;
+            const MIN_BRANCHES = 70;
+            console.log(`Coverage summary: lines=${linePct.toFixed(2)}% (min ${MIN_LINES}%), branches=${branchPct.toFixed(2)}% (min ${MIN_BRANCHES}%)`);
+            let failed = false;
+            if (linePct < MIN_LINES) {
+              console.error(`ERROR: Line coverage ${linePct.toFixed(2)}% is below required ${MIN_LINES}%.`);
+              failed = true;
+            }
+            if (branchPct < MIN_BRANCHES) {
+              console.error(`ERROR: Branch coverage ${branchPct.toFixed(2)}% is below required ${MIN_BRANCHES}%.`);
+              failed = true;
+            }
+            if (failed) process.exit(1);
+          '
 
       - name: Build dist package
         run: npm run build
 
-      - name: Verify dist/index.html has no node_modules references
+      - name: Verify safety invariants
         run: |
-          node -e '
-            const fs = require("node:fs");
-            const html = fs.readFileSync("dist/index.html", "utf8");
-            if (html.includes("node_modules/")) {
-              console.error("ERROR: dist/index.html still references node_modules/");
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+
+            // 1. Zero destructive Logseq deletion API names in index.js and src/**
+            const forbidden = [
+              "remove" + "Block",
+              "delete" + "Block",
+              "remove" + "Page",
+              "delete" + "Page"
+            ];
+            const forbiddenRe = new RegExp(`\\b(?:${forbidden.join("|")})\\b`, "g");
+            const filesToScan = ["index.js"];
+            function walk(dir) {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                  walk(full);
+                } else if (/\.(?:js|mjs|cjs|ts|d\.ts)$/.test(entry.name)) {
+                  filesToScan.push(full);
+                }
+              }
+            }
+            walk("src");
+            const apiHits = [];
+            for (const file of filesToScan) {
+              const content = fs.readFileSync(file, "utf8");
+              const matches = content.match(forbiddenRe);
+              if (matches) {
+                apiHits.push(`${file}: ${[...new Set(matches)].join(", ")}`);
+              }
+            }
+            if (apiHits.length > 0) {
+              console.error("ERROR: Forbidden destructive Logseq API reference(s) found:");
+              for (const hit of apiHits) console.error("  -", hit);
+              process.exit(1);
+            }
+            console.log(`Verified: zero forbidden deletion API names across ${filesToScan.length} source files.`);
+
+            // 2. Zero secret/password/token/apiKey/clientSecret fields in any getSettingsSchema() output
+            await import("./src/entry.js");
+            const { default: registry } = await import("./src/adapters/registry.js");
+            const { SETTINGS_SCHEMA } = await import("./index.js");
+            const secretKeyRe = /password|token|apikey|api_key|clientsecret|client_secret|secret/i;
+            const secretHits = [];
+            for (const item of SETTINGS_SCHEMA) {
+              if (item && typeof item.key === "string" && secretKeyRe.test(item.key)) {
+                secretHits.push(`SETTINGS_SCHEMA:${item.key}`);
+              }
+            }
+            for (const adapter of registry.listAdapters()) {
+              if (typeof adapter.getSettingsSchema === "function") {
+                for (const item of adapter.getSettingsSchema()) {
+                  if (item && typeof item.key === "string" && secretKeyRe.test(item.key)) {
+                    secretHits.push(`${adapter.id}:${item.key}`);
+                  }
+                }
+              }
+            }
+            if (secretHits.length > 0) {
+              console.error("ERROR: Secret-like field(s) found in settings schema:");
+              for (const hit of secretHits) console.error("  -", hit);
+              process.exit(1);
+            }
+            console.log(`Verified: zero secret fields across ${SETTINGS_SCHEMA.length} settings and ${registry.listAdapters().length} adapters.`);
+
+            // 3. Zero node_modules/ references in dist/index.html
+            const distHtml = fs.readFileSync("dist/index.html", "utf8");
+            if (distHtml.includes("node_modules/")) {
+              console.error("ERROR: dist/index.html still references node_modules/.");
               process.exit(1);
             }
             console.log("Verified: dist/index.html has zero node_modules/ references.");
           '
+
+      - name: Audit runtime dependencies (Node 22)
+        if: matrix.node-version == 22
+        run: npm audit --omit=dev

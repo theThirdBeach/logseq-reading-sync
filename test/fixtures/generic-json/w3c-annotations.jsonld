@@ -1,0 +1,72 @@
+{
+  "@context": "http://www.w3.org/ns/anno.jsonld",
+  "id": "https://books.example.com/annotations/page-1",
+  "type": "AnnotationPage",
+  "dcterms:title": "The Design of Everyday Things",
+  "dcterms:creator": "Don Norman",
+  "items": [
+    {
+      "id": "https://books.example.com/annotations/a1",
+      "type": "Annotation",
+      "motivation": "highlighting",
+      "created": "2026-02-01T12:00:00Z",
+      "modified": "2026-02-01T12:15:00Z",
+      "body": [
+        {
+          "type": "TextualBody",
+          "value": "Good error messages tell you what happened and how to recover.",
+          "purpose": "commenting"
+        },
+        {
+          "type": "TextualBody",
+          "value": "ux",
+          "purpose": "tagging"
+        }
+      ],
+      "target": {
+        "source": "https://books.example.com/books/design-of-everyday-things",
+        "chapter": "Chapter 1: The Psychopathology of Everyday Things",
+        "selector": {
+          "type": "FragmentSelector",
+          "value": "p. 14",
+          "refinedBy": {
+            "type": "TextQuoteSelector",
+            "exact": "Good design is actually a lot harder to notice than poor design, in part because good designs fit our needs so well that the design is invisible.",
+            "prefix": "when they work well. ",
+            "suffix": " Poor design screams"
+          }
+        }
+      }
+    },
+    {
+      "id": "https://books.example.com/annotations/a2",
+      "type": "Annotation",
+      "motivation": "commenting",
+      "created": "2026-02-02T09:30:00Z",
+      "bodyValue": "Apply signifiers and affordances directly to the import drop zone.",
+      "target": {
+        "source": {
+          "id": "https://books.example.com/books/design-of-everyday-things",
+          "title": "The Design of Everyday Things",
+          "authors": ["Don Norman"],
+          "isbn": "9780465050659"
+        },
+        "chapter": "Chapter 1: The Psychopathology of Everyday Things",
+        "selector": {
+          "type": "FragmentSelector",
+          "value": "p. 18"
+        }
+      }
+    },
+    {
+      "id": "https://books.example.com/annotations/a3",
+      "type": "Annotation",
+      "motivation": "bookmarking",
+      "created": "2026-02-03T18:00:00Z",
+      "target": {
+        "source": "https://books.example.com/books/design-of-everyday-things",
+        "chapter": "Chapter 2: The Psychology of Everyday Actions"
+      }
+    }
+  ]
+}

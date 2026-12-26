@@ -1,28 +1,39 @@
-"use strict";
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  createRuntime,
+  SETTINGS_SCHEMA,
+  buildSettingsSchema,
+  computeAutoSyncNotice,
+  filterFolderFiles,
+  AUTO_DETECT_ORDER,
+  TOMBSTONES_KEY_PREFIX,
+  MAX_TOMBSTONES,
+  STARTER_QUERIES
+} from "../index.js";
+import registry from "../src/adapters/registry.js";
+import engine from "../src/sync-engine.js";
+import ui from "../src/ui.js";
+import model from "../src/model.js";
+import authStoreModule from "../src/auth-store.js";
+import grimmoryAdapter from "../src/adapters/grimmory.js";
+import "../src/adapters/readwise.js";
+import "../src/adapters/kavita.js";
+import "../src/adapters/wallabag.js";
+import "../src/adapters/karakeep.js";
+import "../src/adapters/webdav.js";
+import "../src/adapters/kindle.js";
+import "../src/adapters/koreader.js";
+import "../src/adapters/kobo.js";
+import "../src/adapters/readest.js";
+import "../src/adapters/moonreader.js";
+import "../src/adapters/libby.js";
+import "../src/adapters/readwise-csv.js";
 
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const { createRuntime, SETTINGS_SCHEMA, buildSettingsSchema } = require("../index");
-const registry = require("../src/adapters/registry");
-const engine = require("../src/sync-engine");
-const ui = require("../src/ui");
-const model = require("../src/model");
-const authStoreModule = require("../src/auth-store");
-const grimmoryAdapter = require("../src/adapters/grimmory");
-require("../src/adapters/readwise");
-require("../src/adapters/kavita");
-require("../src/adapters/wallabag");
-require("../src/adapters/karakeep");
-require("../src/adapters/webdav");
-require("../src/adapters/kindle");
-require("../src/adapters/koreader");
-require("../src/adapters/kobo");
-require("../src/adapters/readest");
-require("../src/adapters/moonreader");
-require("../src/adapters/libby");
-require("../src/adapters/readwise-csv");
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function createMemoryAuthStore() {
   const map = new Map();
@@ -1981,18 +1992,17 @@ test("SETTINGS_SCHEMA and command palette use Wave 2 novice-friendly copy", () =
   runtime.clearTimers();
 });
 
-test("static check: index.html loads auth-store, all 6 remote adapters, and all 7 file adapters with readwise-csv.js strictly last", () => {
-  const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
-  const modelIdx = html.indexOf("./src/model.js");
-  const authIdx = html.indexOf("./src/auth-store.js");
-  const registryIdx = html.indexOf("./src/adapters/registry.js");
-  assert.ok(modelIdx > 0 && authIdx > modelIdx && registryIdx > authIdx, "auth-store.js must load after model.js and before registry.js");
+test("static check: src/entry.js imports auth-store, all 6 remote adapters, and all 8 file adapters with generic-json.js before readwise-csv.js and readwise-csv.js strictly last, and HTML loads bundles cleanly", () => {
+  const entry = fs.readFileSync(path.join(ROOT, "src", "entry.js"), "utf8");
+  const modelIdx = entry.indexOf('"./model.js"');
+  const authIdx = entry.indexOf('"./auth-store.js"');
+  const registryIdx = entry.indexOf('"./adapters/registry.js"');
+  assert.ok(modelIdx > 0 && authIdx > modelIdx && registryIdx > authIdx, "auth-store.js must import after model.js and before registry.js");
 
-  const matches = Array.from(html.matchAll(/<script\s+src="\.\/src\/adapters\/([^"]+\.js)"><\/script>/g)).map(
+  const matches = Array.from(entry.matchAll(/import\s+"\.\/adapters\/([^"]+\.js)";/g)).map(
     (m) => m[1]
   );
   assert.deepEqual(matches, [
-    "registry.js",
     "grimmory.js",
     "readwise.js",
     "kavita.js",
@@ -2005,21 +2015,36 @@ test("static check: index.html loads auth-store, all 6 remote adapters, and all 
     "readest.js",
     "moonreader.js",
     "libby.js",
+    "generic-json.js",
     "readwise-csv.js"
   ]);
-  const lastAdapterIdx = html.indexOf("readwise-csv.js");
-  const engineIdx = html.indexOf("sync-engine.js");
-  const uiIdx = html.indexOf("src/ui.js");
-  const indexIdx = html.indexOf("./index.js");
+  assert.ok(
+    matches.indexOf("generic-json.js") < matches.indexOf("readwise-csv.js"),
+    "generic-json.js must be imported strictly before readwise-csv.js"
+  );
+  const lastAdapterIdx = entry.indexOf("readwise-csv.js");
+  const engineIdx = entry.indexOf("./sync-engine.js");
+  const uiIdx = entry.indexOf("./ui.js");
+  const indexIdx = entry.indexOf("../index.js");
   assert.ok(lastAdapterIdx > 0 && engineIdx > lastAdapterIdx && uiIdx > engineIdx && indexIdx > uiIdx);
+
+  const rootHtml = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
+  assert.equal(rootHtml.includes("./node_modules/@logseq/libs/dist/lsplugin.user.js"), true);
+  assert.equal(rootHtml.includes("./dist/index.js"), true);
+  assert.equal(/<script\s+src="\.\/src\//.test(rootHtml), false, "index.html must load bundled ./dist/index.js instead of individual src/ scripts");
+
+  const distHtml = fs.readFileSync(path.join(ROOT, "dist", "index.html"), "utf8");
+  assert.equal(distHtml.includes("./vendor/lsplugin.user.js"), true);
+  assert.equal(distHtml.includes("./index.js"), true);
+  assert.equal(distHtml.includes("node_modules/"), false, "dist/index.html must have zero node_modules/ references");
 });
 
-test("SETTINGS_SCHEMA includes skipDeletedEntries under Automatic Sync & Safety", () => {
+test("SETTINGS_SCHEMA includes skipDeletedEntries defaulting to true under Automatic Sync & Safety", () => {
   const byKey = new Map(SETTINGS_SCHEMA.map((s) => [s.key, s]));
   const setting = byKey.get("skipDeletedEntries");
   assert.ok(setting, "Missing skipDeletedEntries setting");
   assert.equal(setting.type, "boolean");
-  assert.equal(setting.default, false);
+  assert.equal(setting.default, true);
   assert.equal(setting.title, "Don't re-import notes you delete in Logseq");
   assert.match(setting.description, /Remembers notes that have already been synced/i);
   const autoIdx = SETTINGS_SCHEMA.findIndex((s) => s.key === "autoSyncSafetyHeading");
@@ -2386,8 +2411,10 @@ test("skipDeletedEntries persists tombstoneSyncIds, skips tombstoned notes, and 
 
     const first = await runtime.runRemoteSync({ silent: false });
     assert.equal(first.added, 1);
-    const saved = JSON.parse(store.get("logseq-reading-sync:state:tombgraph"));
-    assert.ok(saved.tombstoneSyncIds.includes("t:H:1"));
+    const savedState = JSON.parse(store.get("logseq-reading-sync:state:tombgraph"));
+    assert.equal(savedState.tombstoneSyncIds, undefined, "tombstones must be stored under isolated key");
+    const savedTombs = JSON.parse(store.get(`${TOMBSTONES_KEY_PREFIX}tombgraph`));
+    assert.ok(savedTombs.includes("t:H:1"));
 
     // Simulate user deleting the note block in Logseq by clearing blocks map
     env.blocks.clear();
@@ -2397,8 +2424,8 @@ test("skipDeletedEntries persists tombstoneSyncIds, skips tombstoned notes, and 
 
     // Reset tombstones -> note can be re-imported again
     runtime.resetTombstones();
-    const savedAfterReset = JSON.parse(store.get("logseq-reading-sync:state:tombgraph"));
-    assert.deepEqual(savedAfterReset.tombstoneSyncIds, []);
+    const savedAfterReset = JSON.parse(store.get(`${TOMBSTONES_KEY_PREFIX}tombgraph`));
+    assert.deepEqual(savedAfterReset, []);
     const third = await runtime.runRemoteSync({ silent: false });
     assert.equal(third.added, 1);
     assert.equal(third.skippedDeleted, 0);
@@ -3148,8 +3175,8 @@ test("Discard Preview clears pending payloads and shows calm status message; Sel
   }
 });
 
+
 test("autoSyncNotice reflects startup and interval settings accurately", () => {
-  const { computeAutoSyncNotice } = require("../index");
   assert.equal(computeAutoSyncNotice({ autoSyncOnStartup: false, autoSyncIntervalMinutes: 0 }), "");
   assert.equal(
     computeAutoSyncNotice({ autoSyncOnStartup: true, autoSyncIntervalMinutes: 0 }),
@@ -3304,6 +3331,7 @@ test("multi-server saveQuickSetup, signOutAdapter, SESSION_EXPIRED, and beforeun
   }
 });
 
+
 test("legacy grimmoryPassword auto-migrates to refresh-token session and scrubs settings", async () => {
   const { store: authStore } = createMemoryAuthStore();
   let signInArgs = null;
@@ -3366,7 +3394,6 @@ test("legacy grimmoryPassword auto-migrates to refresh-token session and scrubs 
 });
 
 test("folder noise filtering skips ebooks/media/system files and imports KOReader .lua sidecar", async () => {
-  const { filterFolderFiles } = require("../index");
   const sampleFiles = [
     { name: "Dune.epub", size: 28 * 1024 * 1024, text: async () => "" },
     { name: "cover.jpg", size: 1000, text: async () => "" },
@@ -3549,6 +3576,7 @@ test("Wave 4: #lrs-setup-keep-signed-in live toggle updates trust note, keepSign
   }
 });
 
+
 test("Wave 4: dropzone toggles lrs-dropzone-active (not is-dragover)", async () => {
   const prevDoc = globalThis.document;
   const listeners = new Map();
@@ -3616,6 +3644,7 @@ test("Wave 4: dropzone toggles lrs-dropzone-active (not is-dragover)", async () 
     globalThis.document = prevDoc;
   }
 });
+
 
 test("Wave 4: updateConfirmButtonInPlace preserves formatPreviewImpactSummary and updates Select all (X of Y)", async () => {
   const prevDoc = globalThis.document;
@@ -3732,6 +3761,7 @@ test("Wave 4: updateConfirmButtonInPlace preserves formatPreviewImpactSummary an
     globalThis.document = prevDoc;
   }
 });
+
 
 test("Wave 4: syncCurrentBook sets sessionExpiredMap on SESSION_EXPIRED and unconfigured remote errors use updated copy", async () => {
   const { doc, root } = createMockDocument();
@@ -3890,6 +3920,591 @@ test("runRemoteSync preview forwards sampleNotes and adapterId so confirmPending
     assert.deepEqual(fetchCalls, ["grimmory"]);
     assert.equal(committed.added, 1);
     assert.doesNotMatch(root.innerHTML, /lrs-preview-card/);
+
+    rt.clearTimers();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("runRemoteSync handles 200,000 syncedEntryIds without V8 spread RangeError", async () => {
+  const store = new Map();
+  const restoreLS = withMockLocalStorage(store);
+  try {
+    const bigIds = new Array(200000);
+    for (let i = 0; i < bigIds.length; i++) {
+      bigIds[i] = `big:H:${i}`;
+    }
+    const stubEngine = {
+      ...engine,
+      async syncPayloads() {
+        return {
+          booksProcessed: 1,
+          added: 200000,
+          updated: 0,
+          unchanged: 0,
+          skippedLocalEdit: 0,
+          skippedDeleted: 0,
+          syncedEntryIds: bigIds,
+          syncedBooks: [{ title: "Big Book", pageName: "Big Book", added: 200000, updated: 0, unchanged: 0 }],
+          sampleNotes: [],
+          warnings: [],
+          errors: []
+        };
+      }
+    };
+    const fakeRemote = {
+      id: "big-remote",
+      name: "BigRemote",
+      kind: "remote",
+      isConfigured: () => true,
+      async fetch() {
+        return [{ book: model.normalizeBook({ sourceId: "big-remote", externalBookId: "b:1", title: "Big Book" }), entries: [] }];
+      }
+    };
+
+    const env = createBaseMockLogseq({ skipDeletedEntries: true }, { graphName: "BigGraph" });
+    const rt = createRuntime({
+      logseq: env.mockLogseq,
+      registry: createIsolatedRegistry([fakeRemote]),
+      engine: stubEngine,
+      ui
+    });
+    rt.start();
+
+    const res = await rt.runRemoteSync({ silent: false });
+    assert.equal(res.syncedEntryIds.length, 200000);
+    assert.equal(MAX_TOMBSTONES, 100000);
+    assert.ok(
+      res.warnings.some((w) => /100,000/.test(w) && /dropped 100000/i.test(w)),
+      "expected explicit eviction warning when tombstones exceed MAX_TOMBSTONES"
+    );
+    const savedTombs = JSON.parse(store.get(`${TOMBSTONES_KEY_PREFIX}biggraph`));
+    assert.equal(savedTombs.length, MAX_TOMBSTONES);
+    assert.equal(savedTombs[0], "big:H:100000");
+    assert.equal(savedTombs[savedTombs.length - 1], "big:H:199999");
+
+    rt.clearTimers();
+  } finally {
+    restoreLS();
+  }
+});
+
+test("always-on tombstones record IDs even when skipDeletedEntries is false and migrate legacy state key", async () => {
+  const store = new Map();
+  store.set(
+    "logseq-reading-sync:state:legacygraph",
+    JSON.stringify({
+      lastSyncedAt: "10:00",
+      tombstoneSyncIds: ["legacy:H:1", "legacy:H:2"],
+      adapterCursors: { r1: "cursor-1" }
+    })
+  );
+  const restoreLS = withMockLocalStorage(store);
+  try {
+    const fakeRemote = {
+      id: "r1",
+      name: "LegacyRemote",
+      kind: "remote",
+      isConfigured: () => true,
+      async fetch() {
+        return [
+          {
+            book: model.normalizeBook({ sourceId: "r1", externalBookId: "l:1", title: "Legacy Book" }),
+            entries: [model.normalizeEntry({ sourceId: "r1", syncId: "new:H:1", text: "Recorded while off" })]
+          }
+        ];
+      }
+    };
+
+    const env = createBaseMockLogseq({ skipDeletedEntries: false }, { graphName: "LegacyGraph" });
+    const rt = createRuntime({
+      logseq: env.mockLogseq,
+      registry: createIsolatedRegistry([fakeRemote]),
+      engine,
+      ui
+    });
+    rt.start();
+    // Wait for async refreshCurrentGraphName -> loadPersistedState migration
+    await new Promise((r) => setImmediate(r));
+
+    const migratedTombs = JSON.parse(store.get(`${TOMBSTONES_KEY_PREFIX}legacygraph`));
+    assert.deepEqual(migratedTombs, ["legacy:H:1", "legacy:H:2"]);
+    const cleanedState = JSON.parse(store.get("logseq-reading-sync:state:legacygraph"));
+    assert.equal(cleanedState.tombstoneSyncIds, undefined);
+    assert.deepEqual(cleanedState.adapterCursors, { r1: "cursor-1" });
+
+    // Sync while skipDeletedEntries is false -> still records ID into tombstones!
+    const first = await rt.runRemoteSync({ silent: false });
+    assert.equal(first.added, 1);
+    const updatedTombs = JSON.parse(store.get(`${TOMBSTONES_KEY_PREFIX}legacygraph`));
+    assert.ok(updatedTombs.includes("new:H:1"));
+
+    // User deletes block and later toggles skipDeletedEntries ON -> retroactively skipped!
+    env.blocks.clear();
+    env.mockLogseq.settings.skipDeletedEntries = true;
+    const second = await rt.runRemoteSync({ silent: false });
+    assert.equal(second.added, 0);
+    assert.equal(second.skippedDeleted, 1);
+
+    rt.clearTimers();
+  } finally {
+    restoreLS();
+  }
+});
+
+test("localStorage quota failure surfaces deduped plain-English warning instead of swallowing silently", async () => {
+  const { doc, root } = createMockDocument();
+  const prevDoc = globalThis.document;
+  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const quotaStorage = {
+    getItem: () => null,
+    setItem: () => {
+      const err = new Error("QuotaExceededError: storage full");
+      err.name = "QuotaExceededError";
+      throw err;
+    },
+    removeItem: () => {}
+  };
+  Object.defineProperty(globalThis, "localStorage", {
+    value: quotaStorage,
+    configurable: true,
+    writable: true
+  });
+  globalThis.document = doc;
+  try {
+    const fakeRemote = {
+      id: "quota-remote",
+      name: "QuotaRemote",
+      kind: "remote",
+      isConfigured: () => true,
+      async fetch() {
+        return [
+          {
+            book: model.normalizeBook({ sourceId: "quota-remote", externalBookId: "q:1", title: "Quota Book" }),
+            entries: [model.normalizeEntry({ sourceId: "quota-remote", syncId: "q:H:1", text: "Test note" })]
+          }
+        ];
+      }
+    };
+    const env = createBaseMockLogseq({ skipDeletedEntries: true }, { graphName: "QuotaGraph" });
+    const rt = createRuntime({
+      logseq: env.mockLogseq,
+      registry: createIsolatedRegistry([fakeRemote]),
+      engine,
+      ui
+    });
+    rt.start();
+
+    const res = await rt.runRemoteSync({ silent: false });
+    const quotaWarnings = res.warnings.filter((w) => /Browser storage is full/i.test(w));
+    assert.ok(quotaWarnings.length >= 1, "expected plain-English storage-full warning");
+    assert.equal(
+      quotaWarnings.length,
+      new Set(quotaWarnings).size,
+      "storage warnings must be deduplicated"
+    );
+    assert.match(root.innerHTML, /Browser storage is full/i);
+    rt.clearTimers();
+  } finally {
+    globalThis.document = prevDoc;
+    if (prevDesc) {
+      Object.defineProperty(globalThis, "localStorage", prevDesc);
+    } else {
+      delete globalThis.localStorage;
+    }
+  }
+});
+
+test("AUTO_DETECT_ORDER places generic-json before readwise-csv and grimmoryEnabled defaults to false", () => {
+  const genericIdx = AUTO_DETECT_ORDER.indexOf("generic-json");
+  const csvIdx = AUTO_DETECT_ORDER.indexOf("readwise-csv");
+  assert.ok(genericIdx >= 0 && csvIdx > genericIdx);
+  const fullSchema = buildSettingsSchema(registry);
+  const grimmoryEnabled = fullSchema.find((s) => s.key === "grimmoryEnabled");
+  assert.ok(grimmoryEnabled);
+  assert.equal(grimmoryEnabled.default, false);
+});
+
+test("prefetchedState is cached on Preview, reused on Confirm, and invalidated on settings change", async () => {
+  const sentinelPrefetch = { isDbGraph: false, marker: "reused-prefetch-token" };
+  const receivedPrefetches = [];
+  const stubEngine = {
+    ...engine,
+    async syncPayloads(_api, _payloads, _settings, opts) {
+      receivedPrefetches.push(opts && opts.prefetchedState ? opts.prefetchedState : null);
+      if (opts && opts.dryRun) {
+        return {
+          booksProcessed: 1,
+          added: 1,
+          updated: 0,
+          unchanged: 0,
+          skippedLocalEdit: 0,
+          skippedDeleted: 0,
+          syncedEntryIds: [],
+          syncedBooks: [{ externalBookId: "p:1", title: "Cache Book", pageName: "Cache Book", added: 1, updated: 0, unchanged: 0 }],
+          sampleNotes: [],
+          prefetchedState: sentinelPrefetch,
+          warnings: [],
+          errors: []
+        };
+      }
+      return {
+        booksProcessed: 1,
+        added: 1,
+        updated: 0,
+        unchanged: 0,
+        skippedLocalEdit: 0,
+        skippedDeleted: 0,
+        syncedEntryIds: ["p:H:1"],
+        createdBlocks: [{ bookTitle: "Cache Book", pageName: "Cache Book", uuid: "u1", syncId: "p:H:1", entryType: "HIGHLIGHT" }],
+        createdBlocksTotal: 1,
+        syncedBooks: [{ externalBookId: "p:1", title: "Cache Book", pageName: "Cache Book", added: 1, updated: 0, unchanged: 0 }],
+        sampleNotes: [],
+        warnings: [],
+        errors: []
+      };
+    }
+  };
+  const fakeRemote = {
+    id: "cache-remote",
+    name: "CacheRemote",
+    kind: "remote",
+    isConfigured: () => true,
+    async fetch() {
+      return [
+        {
+          book: model.normalizeBook({ sourceId: "cache-remote", externalBookId: "p:1", title: "Cache Book" }),
+          entries: [model.normalizeEntry({ sourceId: "cache-remote", syncId: "p:H:1", text: "Hello" })]
+        }
+      ];
+    }
+  };
+  const env = createBaseMockLogseq();
+  const rt = createRuntime({
+    logseq: env.mockLogseq,
+    registry: createIsolatedRegistry([fakeRemote]),
+    engine: stubEngine,
+    ui
+  });
+  rt.start();
+
+  // Preview -> Confirm reuses prefetchedState
+  await rt.runRemoteSync({ silent: false, dryRun: true, adapterId: "cache-remote" });
+  await rt.confirmPendingPreview();
+  assert.equal(receivedPrefetches[0], null);
+  assert.equal(receivedPrefetches[1], sentinelPrefetch);
+
+  // Preview -> settings changed -> Confirm does NOT reuse stale prefetchedState
+  await rt.runRemoteSync({ silent: false, dryRun: true, adapterId: "cache-remote" });
+  env.mockLogseq.settings.entryLayout = "flat";
+  env.triggerSettingsChanged();
+  await rt.confirmPendingPreview();
+  assert.equal(receivedPrefetches[3], null);
+
+  rt.clearTimers();
+});
+
+test("envelope MAX_PAGES warnings are forwarded and history manifest records createdBlocks", async () => {
+  const { doc, root } = createMockDocument();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    const fakeRemote = {
+      id: "warn-remote",
+      name: "WarnRemote",
+      kind: "remote",
+      stability: "beta",
+      apiVersionTested: "v1.2",
+      lastVerified: "2026-12-26",
+      isConfigured: () => true,
+      async fetch() {
+        return {
+          payloads: [
+            {
+              book: model.normalizeBook({ sourceId: "warn-remote", externalBookId: "w:1", title: "Book A" }),
+              entries: [model.normalizeEntry({ sourceId: "warn-remote", syncId: "w:H:1", text: "One" })]
+            },
+            {
+              book: model.normalizeBook({ sourceId: "warn-remote", externalBookId: "w:2", title: "Book B" }),
+              entries: [
+                model.normalizeEntry({ sourceId: "warn-remote", syncId: "w:H:2", text: "Two" }),
+                model.normalizeEntry({ sourceId: "warn-remote", syncId: "w:H:3", text: "Three" })
+              ]
+            }
+          ],
+          warnings: ["Reached the 500-page safety limit; results may be truncated."]
+        };
+      }
+    };
+    const env = createBaseMockLogseq();
+    const rt = createRuntime({
+      logseq: env.mockLogseq,
+      registry: createIsolatedRegistry([fakeRemote]),
+      engine,
+      ui
+    });
+    rt.start();
+
+    const res = await rt.runRemoteSync({ silent: false });
+    assert.ok(res.warnings.some((w) => /500-page safety limit/.test(w)));
+    assert.match(root.innerHTML, /500-page safety limit/);
+    assert.match(root.innerHTML, /3 blocks added across 2 books/);
+    assert.match(root.innerHTML, /lrs-stability-pill-beta/);
+    assert.match(root.innerHTML, /API tested: v1\.2/);
+
+    rt.clearTimers();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("copyStarterQueries command registers, copies queries, and falls back when clipboard is unavailable", async () => {
+  const commands = new Map();
+  const env = createBaseMockLogseq();
+  env.mockLogseq.App.registerCommandPalette = (opts, fn) => {
+    commands.set(opts.key, { opts, fn });
+  };
+
+  let copiedText = "";
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      clipboard: {
+        async writeText(text) {
+          copiedText = text;
+        }
+      }
+    },
+    configurable: true,
+    writable: true
+  });
+
+  try {
+    const rt = createRuntime({
+      logseq: env.mockLogseq,
+      registry: createIsolatedRegistry([]),
+      engine,
+      ui
+    });
+    rt.start();
+
+    assert.ok(commands.has("reading-sync-starter-queries"));
+    assert.equal(
+      commands.get("reading-sync-starter-queries").opts.label,
+      "Reading Sync: Copy Starter Queries"
+    );
+
+    const okRes = await rt.copyStarterQueries();
+    assert.equal(okRes.copied, true);
+    assert.equal(copiedText, STARTER_QUERIES);
+    assert.match(copiedText, /BEGIN_QUERY/);
+    assert.match(copiedText, /page-tags #Book/);
+
+    // Fallback when clipboard unavailable
+    Object.defineProperty(globalThis, "navigator", {
+      value: {},
+      configurable: true,
+      writable: true
+    });
+    const fallbackRes = await rt.copyStarterQueries();
+    assert.equal(fallbackRes.copied, false);
+    assert.ok(env.messages.some((m) => /Clipboard unavailable/i.test(m.msg)));
+
+    rt.clearTimers();
+  } finally {
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, "navigator", prevNavDesc);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+});
+
+test("auto-sync applies exponential failure backoff (1, 2, 4...) and resets on success", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+
+  let fetchCalls = 0;
+  let shouldFail = true;
+  const fakeRemote = {
+    id: "backoff-remote",
+    name: "BackoffRemote",
+    kind: "remote",
+    isConfigured: () => true,
+    async fetch() {
+      fetchCalls++;
+      if (shouldFail) {
+        throw new Error("Temporary server error");
+      }
+      return [];
+    }
+  };
+
+  const env = createBaseMockLogseq({ autoSyncOnStartup: false, autoSyncIntervalMinutes: 1 });
+  const rt = createRuntime({
+    logseq: env.mockLogseq,
+    registry: createIsolatedRegistry([fakeRemote]),
+    engine,
+    ui
+  });
+  rt.start();
+
+  // Tick 1: runs (fails #1 -> skip next 1 tick)
+  t.mock.timers.tick(60000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls, 1);
+
+  // Tick 2: skipped due to backoff
+  t.mock.timers.tick(60000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls, 1);
+
+  // Tick 3: runs (fails #2 -> skip next 2 ticks)
+  t.mock.timers.tick(60000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls, 2);
+
+  // Ticks 4 & 5: skipped
+  t.mock.timers.tick(60000);
+  await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(60000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls, 2);
+
+  // Tick 6: runs and succeeds -> resets backoff
+  shouldFail = false;
+  t.mock.timers.tick(60000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls, 3);
+
+  // Tick 7: runs immediately (no skip)
+  t.mock.timers.tick(60000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls, 4);
+
+  rt.clearTimers();
+});
+
+test("safeLogError redacts secrets before passing errors to console.error", async () => {
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.map(String).join(" "));
+  const prevDoc = globalThis.document;
+  const listeners = new Map();
+  const root = { innerHTML: "" };
+  const btn = {
+    getAttribute: (k) => (k === "data-signout-adapter-id" ? "secret-remote" : null),
+    addEventListener: (ev, fn) => listeners.set(ev, fn)
+  };
+  globalThis.document = {
+    activeElement: null,
+    head: { appendChild() {} },
+    documentElement: { setAttribute() {} },
+    getElementById: (id) => (id === "lrs-root" ? root : null),
+    querySelectorAll: (sel) => (sel === "[data-signout-adapter-id]" ? [btn] : []),
+    createElement: () => ({ id: "", textContent: "" }),
+    addEventListener() {},
+    removeEventListener() {}
+  };
+  try {
+    const fakeRemote = {
+      id: "secret-remote",
+      name: "SecretRemote",
+      kind: "remote",
+      isConfigured: () => true,
+      async fetch() {
+        return [];
+      }
+    };
+    const env = createBaseMockLogseq();
+    const rt = createRuntime({
+      logseq: env.mockLogseq,
+      registry: createIsolatedRegistry([fakeRemote]),
+      engine,
+      ui,
+      authStore: {
+        getSession: () => null,
+        clearSession: () => {
+          throw new Error("Bearer super-secret-jwt-value failed");
+        }
+      }
+    });
+    // Ensure clearSession error doesn't leak — test direct rejection via navigateToBookPage
+    env.mockLogseq.App.pushState = async () => {
+      throw new Error("Authorization: Bearer sk_live_topsecret123 failed");
+    };
+    rt.start();
+    await rt.navigateToBookPage("TestBook");
+    assert.ok(logged.length >= 1);
+    assert.equal(logged.some((line) => line.includes("sk_live_topsecret123")), false);
+    assert.ok(logged.some((line) => line.includes("[REDACTED]")));
+    rt.clearTimers();
+  } finally {
+    console.error = origError;
+    globalThis.document = prevDoc;
+  }
+});
+
+test("#lrs-preview-filter filters preview items by data-book-title without losing checkbox state", async () => {
+  const listeners = new Map();
+  const checkboxA = { checked: true };
+  const checkboxB = { checked: false };
+  const itemA = {
+    hidden: false,
+    style: { display: "" },
+    getAttribute: (k) => (k === "data-book-title" ? "alpha guide" : null)
+  };
+  const itemB = {
+    hidden: false,
+    style: { display: "" },
+    getAttribute: (k) => (k === "data-book-title" ? "beta handbook" : null)
+  };
+  const filterInput = {
+    value: "",
+    addEventListener: (ev, fn) => listeners.set(ev, fn)
+  };
+  const root = { innerHTML: "" };
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    activeElement: null,
+    head: { appendChild() {} },
+    documentElement: { setAttribute() {} },
+    getElementById: (id) => {
+      if (id === "lrs-root") return root;
+      if (id === "lrs-preview-filter") return filterInput;
+      return null;
+    },
+    querySelectorAll: (sel) => (sel === ".lrs-preview-item" ? [itemA, itemB] : []),
+    createElement: () => ({ id: "", textContent: "" }),
+    addEventListener() {},
+    removeEventListener() {}
+  };
+  try {
+    const env = createBaseMockLogseq();
+    const rt = createRuntime({
+      logseq: env.mockLogseq,
+      registry: createIsolatedRegistry([]),
+      engine,
+      ui
+    });
+    rt.start();
+
+    assert.ok(listeners.has("input"));
+    filterInput.value = "ALPHA";
+    listeners.get("input")();
+    assert.equal(itemA.hidden, false);
+    assert.equal(itemA.style.display, "");
+    assert.equal(itemB.hidden, true);
+    assert.equal(itemB.style.display, "none");
+    assert.equal(checkboxA.checked, true);
+    assert.equal(checkboxB.checked, false);
+
+    filterInput.value = "";
+    listeners.get("input")();
+    assert.equal(itemA.hidden, false);
+    assert.equal(itemB.hidden, false);
+    assert.equal(checkboxA.checked, true);
+    assert.equal(checkboxB.checked, false);
 
     rt.clearTimers();
   } finally {

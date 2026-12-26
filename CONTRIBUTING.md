@@ -1,206 +1,141 @@
 # Contributing to Reading Sync
 
-Thanks for helping improve Reading Sync for Logseq! This plugin keeps fetching, auth storage, formatting, UI, and graph syncing cleanly separated so new reading sources can be added with minimal code.
+Thanks for helping improve Reading Sync for Logseq! Fetching, auth storage, HTTP safety, formatting, UI, and graph writing are cleanly separated so new reading sources and fixes stay focused and verifiable.
 
-## Project Structure
+## Project Architecture & Module Layout
+
+Source files use native **ES modules (`"type": "module"`)** and are bundled by **`esbuild`** into a single unobfuscated IIFE (`dist/index.js`, `minify: false`) so Logseq Marketplace reviewers can inspect shipped code.
 
 ```text
-index.html                 Local unpacked entry point (loads from node_modules/)
+index.html                 Dev entry point (loads @logseq/libs from node_modules/ + dist/index.js)
 index.js                   Plugin runtime, dynamic settings schema, timers, commands
 src/
+  entry.js                 esbuild entrypoint (import order enforces readwise-csv.js strictly last)
+  types.d.ts               Shared JSDoc/TypeScript declarations
   auth-store.js            Local session/token store (outside Logseq Settings & graph)
-  model.js                 Pure data normalization, URL guards, deterministic hashing
-  formatter.js             Entry layout formatting & heading/text normalization
-  sync-engine.js           Non-destructive DB & Markdown graph sync + preview planner
+  model.js                 Pure normalization, URL guards, deterministic hashing (// @ts-check)
+  formatter.js             Entry layout formatting & Logseq macro/link sanitization (// @ts-check)
+  graph-writer.js          Logseq DB & Markdown graph read/write abstraction
+  sync-engine.js           Non-destructive sync & read-only preview planner
   ui.js                    Panel HTML renderer + light/dark CSS styles
   adapters/
-    registry.js            Adapter contract & registration hub
+    registry.js            Adapter contract, validation & stability metadata (// @ts-check)
+    http.js                Shared fetch, timeout, abort, byte cap, CORS & redaction helper (// @ts-check)
     grimmory.js            Grimmory / Booklore / Readest Reading Sync remote adapter
     readwise.js            Official Readwise API remote adapter
     kavita.js              Kavita digital library remote adapter
     wallabag.js            Wallabag read-it-later OAuth remote adapter
     karakeep.js            Karakeep / Hoarder bookmarks remote adapter
-    webdav.js              WebDAV folder remote adapter (Nextcloud, Synology, Koofr, LAN)
-    libby.js               Libby Reading Journey JSON/CSV file import adapter
+    webdav.js              WebDAV folder remote adapter
     kindle.js              Kindle My Clippings.txt, Notebook HTML & CSV adapter
     koreader.js            KOReader JSON export & .lua sidecar adapter
-    kobo.js                Kobo .annot, JSON, CSV & TXT adapter
+    kobo.js                Kobo .annot, XML, JSON, CSV & TXT adapter
     readest.js             Readest direct JSON & Markdown export adapter
     moonreader.js          Moon+ Reader .mrexpt & TXT adapter
-    readwise-csv.js        Universal / Readwise CSV fallback adapter (load strictly last)
+    libby.js               Libby Reading Journey JSON/CSV adapter
+    generic-json.js        Normalized JSON v1 & W3C Web Annotation JSON-LD adapter
+    readwise-csv.js        Universal / Readwise CSV fallback adapter (strictly last!)
 scripts/
-  build.js                 Produces self-contained dist/ (no node_modules/ refs)
-.github/workflows/
-  ci.yml                   Node 22 syntax check, tests, build & dist verification
-  release.yml              Tag-triggered release zip build and GitHub Release upload
-test/
-  adapters.test.js                 Grimmory & Libby adapter suites
-  adapters-kindle-koreader.test.js Kindle & KOReader adapter suites
-  adapters-more-ereaders.test.js   Kobo, Readest, Moon+ Reader & CSV adapter suites
-  adapters-remote-servers.test.js  Readwise, Kavita, Wallabag, Karakeep & WebDAV suites
-  auth-store.test.js               Local session/token store & persistence suites
-  formatter.test.js                Entry layout & formatting tests
-  plugin.test.js                   Plugin runtime, settings & command tests
-  sync-engine.test.js              DB & Markdown sync engine, preview & safety tests
-  ui.test.js                       Panel rendering & UI tests
+  build.js                 esbuild IIFE bundle (minify: false) + vendored lsplugin.user.js -> dist/
+test/                      node:test suites (auto-discovered by `npm test`)
+  fixtures/                Sanitized real-world export & response fixtures (no personal data)
+  e2e/                     Real Logseq graph E2E tests (`npm run test:real-graph`)
+.github/
+  workflows/ci.yml         Node 20/22/24 matrix, typecheck, coverage gate, build, invariants, audit
+  workflows/release.yml    Two-job least-privilege release zip build & GitHub Release publish
+  dependabot.yml           Weekly npm & github-actions dependency updates
 ```
 
-All source files use pure UMD wrappers so they work identically in Logseq's browser sandbox and in Node.js tests without a bundler.
+*Run `ls src/adapters/` and `ls test/` as the source of truth rather than relying on a hard-coded list.*
 
-## Safety Invariants
+### Export Conventions
+- **Core modules & utilities** (`model.js`, `formatter.js`, `auth-store.js`, `graph-writer.js`, `sync-engine.js`, `ui.js`, `adapters/registry.js`, `adapters/http.js`, `index.js`): export both individual named exports and a default object containing all named exports.
+- **Adapters** (`src/adapters/*.js` except `registry.js` and `http.js`):
+  - Use explicit `.js` extensions on all relative ESM imports (e.g. `import model from "../model.js";`).
+  - Self-register with `registry.registerAdapter(adapter)` on module load.
+  - Export `export { adapter }; export default adapter;`.
+- **Tests:** Use `.js` extensions on relative ESM imports. All `test/*.test.js` files are picked up automatically by `npm test` (do not hard-code test filenames in scripts or docs).
 
-Every change must preserve these guarantees:
+## Hard Safety Invariants (Automated in CI)
 
-1. **Zero destructive API calls:** Never add or reference Logseq deletion APIs anywhere in code or comments.
-2. **Zero secrets in `getSettingsSchema()`:** Never add password, API key, access token, client secret, or other credential fields to `getSettingsSchema()`. All credentials go through the remote auth contract and `src/auth-store.js`.
-3. **Respect user edits:** Never overwrite blocks whose local content hash differs from `reading-sync-rendered-hash`, and freeze updates when the user's configured `processedProperty` is checked.
-4. **Never duplicate:** Always look up books and entries by their stable `reading-sync-id` before creating anything.
-5. **No leaked secrets or personal URLs:** Use placeholder examples like `https://books.example.com` and `https://kavita.example.com` in code, schemas, and docs.
+Every PR must pass these checks (enforced in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)):
 
-## The `ReadingSourceAdapter` Contract
+1. **Zero destructive Logseq deletion API names** anywhere in `index.js` or `src/**` (including comments). *(Only `test/e2e/real-logseq-graph.test.js` may invoke Logseq's CLI deletion command to simulate a user deleting a block.)*
+2. **Zero secret fields in `getSettingsSchema()`:** No key matching `password`, `token`, `apiKey`, `api_key`, `clientSecret`, `client_secret`, or `secret` (case-insensitive) in `SETTINGS_SCHEMA` or any adapter's `getSettingsSchema()`.
+3. **Minimal runtime dependencies:** `package.json` `dependencies` stays strictly `{"@logseq/libs": "^0.3.6"}`. Build/test/typecheck tools belong in `devDependencies`.
+4. **Unobfuscated bundle:** `minify: false` stays set in `scripts/build.js` for Logseq Marketplace reviewability.
+5. **Self-contained `dist/`:** `dist/index.html` must contain zero `node_modules/` references.
+6. **No real personal URLs, tokens, or credentials:** Use placeholders like `https://books.example.com` and `https://kavita.example.com`.
+7. **Respect user edits & sanitize imported text:** Never overwrite blocks whose local hash diverges from `reading-sync-rendered-hash`, freeze items with `processedProperty` checked, and sanitize untrusted text in `src/formatter.js` and `src/ui.js`.
 
-Register new sources via `ReadingSyncRegistry.registerAdapter(adapter)` in `src/adapters/registry.js`.
-
-### Required fields
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `id` | `string` | Unique identifier (e.g., `"kavita"`). |
-| `name` | `string` | Human display name (e.g., `"Kavita"`). |
-| `kind` | `"remote" \| "file"` | Scheduled HTTP sync vs. user-selected file import. |
-| `isConfigured(settings, session?)` | `function` | Returns `true` when required settings or active auth session are present. |
-| `fetch(ctx)` | `async function` | Returns `Array<{ book, entries }>` using `ReadingSyncModel.normalizeBook` and `normalizeEntry` (or `{ payloads, nextCursor }` when `ctx.returnEnvelope === true`). |
-
-Context passed to `fetch(ctx)`:
-- Remote adapters: `{ settings, session?, onSessionUpdated?, fetchFn?, logger?, signal?, cursor?, since?, fullResync?, returnEnvelope? }`
-- File adapters: `{ settings, fileName, fileText, logger? }`
-
-### Remote Auth Contract (`src/auth-store.js`)
-
-**Hard rule:** Remote adapters must declare **zero secret/password fields in `getSettingsSchema()`**. Passwords, API keys, and OAuth client secrets are collected only through the interactive sign-in form described by `quickSetup` and exchanged or stored via `ReadingSyncAuthStore` (outside Logseq Settings and outside the user's synced graph).
-
-| Field / Hook | Type | Description |
-| :--- | :--- | :--- |
-| `authType` | `"login-refresh" \| "api-token" \| "oauth-password" \| "webdav"` | Auth strategy used by the runtime and UI (e.g., `"login-refresh"` exchanges a password once for a revocable session token). |
-| `signIn(ctx)` | `async function` | Performs interactive sign-in and returns `{ ok: boolean, session?: object, info?: object, error?: string }`. Never persists raw passwords in non-WebDAV strategies. |
-| `signOut(ctx)` | `async function \| function` | Optional cleanup hook invoked when the user signs out (e.g., revoke server token or clear in-memory caches). |
-| `quickSetup.fields` | `Array<object>` | Declarative form fields: `{ id, label, type, placeholder?, required?, secret?, helpText? }`. |
-| `quickSetup.defaultKeepSignedIn` | `boolean` | Default checked state of **Keep me signed in on this computer** (e.g., `true` for revocable tokens, `false` for WebDAV App Passwords). |
-| `quickSetup.trustNote` | `string` | Plain-English credential storage note shown directly in the sign-in form. |
-| `ctx.session` | `object \| null` | Active auth session loaded from `ReadingSyncAuthStore` (persisted locally if opted in, or memory-only otherwise). |
-| `ctx.onSessionUpdated` | `function` | Callback invoked with `nextSession` whenever an adapter rotates or refreshes tokens so the store stays up to date. |
-
-### Optional incremental cursor contract (remote adapters)
-Remote adapters may opt into incremental syncing by reading the optional fields on `ctx`:
-- `cursor` / `since`: Optional ISO timestamp from the previous sync. Ignore when `fullResync === true`.
-- `fullResync`: Optional boolean. When `true`, fetch all available entries regardless of `cursor` / `since`.
-- `returnEnvelope`: Optional boolean. When `true`, adapters may return `{ payloads, nextCursor }` (where `nextCursor` is an ISO timestamp string for the next sync) instead of a plain `Array<{ book, entries }>`. Returning a plain array remains fully supported.
-
-### Auto-detect ordering (file adapters)
-When routing files via `canHandleFile(fileName, fileText)`, file adapters are checked in registration order (matching `<script>` order in `index.html`). **`src/adapters/readwise-csv.js` must always be loaded strictly last** so reader-specific formats (such as Kindle CSV, Libby CSV, and Kobo CSV) claim their files before the generic CSV fallback runs.
-
-### Optional fields & hooks
-| Field / Hook | Applies to | Description |
-| :--- | :--- | :--- |
-| `getSettingsSchema()` | Both | Returns non-secret Logseq setting schema objects dynamically appended under **Settings → Library Server Sync (Automatic)** (remote adapters) or **Settings → Offline File Imports (No Server Needed)** (file adapters). Zero secret/password fields allowed. |
-| `onSettingsChanged()` | Both | Called (debounced) when plugin settings change — e.g., to clear cached non-secret metadata. |
-| `testConnection(ctx)` | Remote | Connectivity check returning `{ ok, bookCount, entryCount, insecureHttp? }`. Respect `ctx.signal` for cancellation. |
-| `emptyHint` | Remote | Friendly guidance shown when the remote source returns 0 highlights/notes. |
-| `fileAccept` | File | HTML `<input type="file" accept="...">` value (e.g., `".json,.csv"`). |
-| `multipleFiles` | File | When `true`, enables selecting multiple files in one import. |
-| `exportGuide` | File | Compact helper line displayed under the adapter's import button. |
-| `shortDescription` | Both | Concise one-line plain-English summary shown for the source in the UI. |
-| `quickSetup` | Remote | Declarative sign-in form metadata (`title`, `fields`, `defaultKeepSignedIn`, `trustNote`). |
-| `getSecurityWarnings(settings)` | Both | Optional function returning plain-English warning strings (e.g., insecure `http://` transport warnings) for the current settings. |
-| `canHandleFile(fileName, content)` | File | Optional predicate returning `true` when the adapter can parse the given file (used for unified auto-detect import routing). |
-| `readAsBinary` | File | When `true`, passes binary file bytes (instead of UTF-8 `fileText`) to `fetch(ctx)` for formats like SQLite or zipped archives. |
-
-### Minimal Remote Adapter Example
-
-```js
-ReadingSyncRegistry.registerAdapter({
-  id: "kavita",
-  name: "Kavita",
-  kind: "remote",
-  authType: "api-token",
-  emptyHint: "Create a highlight or annotation inside Kavita's reader first, then sync again.",
-  quickSetup: {
-    title: "Connect Kavita",
-    defaultKeepSignedIn: true,
-    trustNote: "Your API key is stored locally on this computer (outside your synced Logseq graph).",
-    fields: [
-      { id: "url", label: "Kavita Server URL", type: "url", placeholder: "https://kavita.example.com", required: true },
-      { id: "apiKey", label: "API Key", type: "password", placeholder: "From Kavita → Account → API Key", required: true, secret: true }
-    ]
-  },
-  isConfigured(settings, session) {
-    return Boolean(settings.kavitaUrl && session && session.apiKey);
-  },
-  getSettingsSchema() {
-    // Non-secret settings only — zero password/API key fields here.
-    return [
-      { key: "kavitaEnabled", type: "boolean", default: false, title: "Enable Kavita sync", description: "Sync highlights from Kavita." },
-      { key: "kavitaUrl", type: "string", default: "", title: "Kavita URL", description: "e.g. https://kavita.example.com" }
-    ];
-  },
-  async signIn({ fields, fetchFn, signal }) {
-    // Validate credentials against the server and return a session object.
-    return { ok: true, session: { apiKey: fields.apiKey } };
-  },
-  signOut() {
-    // Clear any in-memory caches if needed.
-  },
-  async testConnection({ settings, session, fetchFn, signal }) {
-    return { ok: true, bookCount: 0, entryCount: 0, insecureHttp: false };
-  },
-  async fetch({ settings, session, onSessionUpdated, fetchFn, logger, signal, cursor, since, fullResync, returnEnvelope }) {
-    const payloads = [
-      {
-        book: ReadingSyncModel.normalizeBook({
-          sourceId: "kavita",
-          externalBookId: "kavita:book:123",
-          title: "Meditations",
-          authors: ["Marcus Aurelius"],
-          year: "180"
-        }),
-        entries: [
-          ReadingSyncModel.normalizeEntry({
-            sourceId: "kavita",
-            syncId: "kavita:HIGHLIGHT:99",
-            entryType: "HIGHLIGHT",
-            text: "You have power over your mind - not outside events.",
-            note: "Core Stoic anchor.",
-            locator: "Book IV"
-          })
-        ]
-      }
-    ];
-    if (returnEnvelope) {
-      return { payloads, nextCursor: new Date().toISOString() };
-    }
-    return payloads;
-  }
-});
-```
-
-Load your adapter script in `index.html` **before `src/adapters/readwise-csv.js`** (keep `readwise-csv.js` strictly last so auto-detect routing checks specific readers first). The runtime automatically discovers the adapter's sign-in drawer, non-secret settings schema, import options, command palette entries, read-only preview, and error handling.
-
-## Build, Check & Test
+## Local Development Commands
 
 ```bash
-npm install
-node --check index.js src/*.js src/adapters/*.js scripts/build.js
-npm test
-npm run build
+npm ci --ignore-scripts   # Clean install matching CI
+npm run typecheck         # tsc --noEmit (JSDoc + // @ts-check verification)
+npm test                  # All node:test suites under test/*.test.js
+npm run test:coverage     # Coverage report (CI Node 22 gate: >=85% lines, >=70% branches)
+npm run build             # Bundles src/entry.js via esbuild into dist/
+npm run test:real-graph   # Optional E2E test against a real Logseq test graph (never touches ~/logseq)
 ```
 
-Verify that `dist/index.html` references `./vendor/lsplugin.user.js` and contains zero `node_modules/` paths.
+> **Never** point tests or scripts at `~/logseq` or your personal Logseq graphs.
 
-Every push and pull request to `main` or `master` runs these same checks automatically in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) on Node.js 22. Tagged releases (`v*`) package `dist/` into a release zip via [`.github/workflows/release.yml`](./.github/workflows/release.yml).
+## Adding a New Reading Source Adapter
+
+1. Create `src/adapters/<id>.js` importing `model.js`, `registry.js`, and (for remote sources) `http.js` for timeouts, aborts, `redirect: "error"`, streaming byte limits, CORS detection, and error redaction.
+2. Include registry metadata so users understand support expectations:
+   - `id`, `name`, `kind` (`"remote" | "file"`), `isConfigured(settings, session?)`, `fetch(ctx)`
+   - Optional recommended metadata: `stability` (`"stable" | "beta" | "unofficial"`), `apiVersionTested`, `lastVerified` (`YYYY-MM-DD`).
+3. Keep `getSettingsSchema()` strictly non-secret. For remote adapters, define `authType`, `quickSetup`, `signIn`, and `signOut` so credentials live in `src/auth-store.js`.
+4. **Register the import in `src/entry.js`:** `scripts/build.js` bundles everything reachable from `src/entry.js`. **Always place `import "./adapters/readwise-csv.js";` strictly last** so reader-specific `canHandleFile()` detectors claim files before the generic CSV fallback runs.
+5. Add sanitized real-world sample files (if applicable) under `test/fixtures/` and tests covering happy paths, malformed payloads, and HTTP error/retry/abort paths (401/403/404/429/5xx/timeout/oversized body).
+6. Update [docs/sources.md](./docs/sources.md) with export/setup steps, stability tier, and `"Last verified"` date.
+
+### Note on Adding Remote Adapters
+Before adding a new self-hosted server adapter directly into the plugin iframe, consider whether it can instead emit **Normalized JSON v1** or **W3C Web Annotation JSON-LD** ([docs/architecture.md](./docs/architecture.md#normalized-json-v1--w3c-web-annotation-json-ld)) from an external script or CLI into a watched/WebDAV folder. External fetchers bypass browser CORS restrictions, run while Logseq is closed, and can use OS keychains.
+
+## Quarterly Upstream API / OpenAPI Update Playbook
+
+Once per quarter (or when a `[Source]` issue is filed):
+
+1. **Check open `[Source]` issues** tagged `adapter` / `upstream-change`.
+2. **Inspect upstream API specs / release notes** for remote servers:
+   - **Grimmory / Booklore:** Diff OpenAPI / REST endpoints (`/api/v1/auth/*`, `/api/v1/notebook*`, `/api/v1/books*`, `/api/v1/book-notes/*`).
+   - **Kavita:** Check `/api/Plugin/authenticate` and `/api/Annotation/*` changes.
+   - **Karakeep / Hoarder:** Check `/api/v1/highlights` and `/api/v1/bookmarks/*` pagination/schemas.
+   - **Wallabag:** Check OAuth `/oauth/v2/token` and `/api/entries.json` annotation fields.
+   - **Readwise:** Verify `/api/v2/export/` query params and rate-limit headers.
+   - **WebDAV:** Re-check `PROPFIND` XML edge cases across Nextcloud/Synology/Koofr.
+3. **Refresh e-reader export samples** (Kindle, Kobo, KOReader, Libby, Readest, Moon+ Reader) with sanitized fixtures when firmware/app versions introduce format changes.
+4. **Update `apiVersionTested` & `lastVerified`** in affected adapters and update [docs/sources.md](./docs/sources.md).
+5. **Run full verification** (`npm run typecheck`, `npm run test:coverage`, `npm run build`, and `npm run test:real-graph` when touching sync/writer code).
+
+## Release & Tag Checklist
+
+1. Confirm all PRs for the release are merged to `master`/`main` and CI is green on Node 20, 22, and 24.
+2. Bump `"version"` in `package.json` (and lockfile if needed via `npm install --package-lock-only --ignore-scripts`).
+3. Move release notes into a dated section in [CHANGELOG.md](./CHANGELOG.md), including any settings or `reading-sync-id` migration notes.
+4. Run locally:
+   ```bash
+   npm ci --ignore-scripts
+   npm run typecheck
+   npm run test:coverage
+   npm run build
+   ```
+5. Verify `dist/index.html` has zero `node_modules/` references, `dist/index.js` is unobfuscated, and `dist/package.json` matches the new version with no `dependencies`/`devDependencies`/`scripts`.
+6. Create and push the annotated tag (maintainers only):
+   ```bash
+   git tag -a vX.Y.Z -m "vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
+7. Wait for [`.github/workflows/release.yml`](./.github/workflows/release.yml) to verify the tag matches `package.json`, run typecheck + tests + build, stage `logseq-reading-sync/` inside `logseq-reading-sync-vX.Y.Z.zip`, and publish the GitHub Release.
+8. Download the published zip and manually smoke-test **Load unpacked plugin** on **both** a throwaway Logseq DB graph and a throwaway Markdown graph (sign-in/import, preview, sync, idempotent re-sync, local edit preserved).
+9. Capture/refresh README screenshots when UI changes materially.
+10. For the initial Marketplace listing (subsequent releases are picked up automatically), fork `logseq/marketplace` and open a PR adding `packages/logseq-reading-sync/manifest.json` + `icon.svg`.
 
 ## Submitting a Pull Request
 
-1. Fork the repository and create a feature branch.
-2. Keep changes focused and add/update tests in `test/`.
-3. Run the syntax check, `npm test`, and `npm run build`.
-4. Confirm no destructive API names, secret schema fields, tokens, or personal URLs were introduced.
-5. Open a PR with a brief description of what changed and how you tested it.
+1. Fork the repository and create a focused feature branch.
+2. Follow the checklist in [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md).
+3. Ensure `npm run typecheck`, `npm test`, and `npm run build` pass before requesting review.

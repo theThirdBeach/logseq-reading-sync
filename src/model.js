@@ -1,17 +1,13 @@
-(function (root, factory) {
-  if (typeof module === "object" && module.exports) {
-    module.exports = factory();
-  } else {
-    root.ReadingSyncModel = factory();
-  }
-})(typeof globalThis !== "undefined" ? globalThis : this, function () {
-  "use strict";
+// @ts-check
 
-  /**
-   * Deterministic dual-32-bit FNV-1a hex hash (16 hex chars).
-   * Pure JS so it works identically in Logseq's browser sandbox and Node.js.
-   */
-  function stableHash(input) {
+/**
+ * Deterministic dual-32-bit FNV-1a hex hash (16 hex chars).
+ * Pure JS so it works identically in Logseq's browser sandbox and Node.js.
+ *
+ * @param {unknown} input
+ * @returns {string}
+ */
+export function stableHash(input) {
     const str = String(input == null ? "" : input);
     let h1 = 0x811c9dc5;
     let h2 = 0x01000193 ^ 0xdeadbeef;
@@ -25,12 +21,20 @@
     return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
   }
 
-  function cleanText(value) {
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function cleanText(value) {
     if (value == null) return "";
     return String(value).replace(/\r\n/g, "\n").trim();
   }
 
-  function extractYear(value) {
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function extractYear(value) {
     if (value == null || value === "") return "";
     const str = String(value).trim();
     const mPlain = str.match(/^(\d{1,4})(?:\s*(?:CE|AD|BCE|BC))?$/i);
@@ -40,7 +44,11 @@
     return "";
   }
 
-  function normalizeBaseUrl(rawUrl) {
+/**
+ * @param {unknown} rawUrl
+ * @returns {string}
+ */
+export function normalizeBaseUrl(rawUrl) {
     let trimmed = cleanText(rawUrl).replace(/\/+$/, "");
     if (!trimmed) return "";
     if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
@@ -63,7 +71,11 @@
     return parsed.origin + parsed.pathname.replace(/\/+$/, "");
   }
 
-  function isInsecureHttpUrl(rawUrl) {
+/**
+ * @param {unknown} rawUrl
+ * @returns {boolean}
+ */
+export function isInsecureHttpUrl(rawUrl) {
     let normalized;
     try {
       normalized = normalizeBaseUrl(rawUrl);
@@ -82,7 +94,11 @@
     return host !== "localhost" && host !== "127.0.0.1" && host !== "::1" && host !== "[::1]";
   }
 
-  function sanitizeSingleLine(value) {
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function sanitizeSingleLine(value) {
     if (value == null) return "";
     return String(value)
       .replace(/[\x00-\x1f\x7f]+/g, " ")
@@ -90,7 +106,11 @@
       .trim();
   }
 
-  function sanitizeLinkTarget(value) {
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function sanitizeLinkTarget(value) {
     if (value == null) return "";
     let s = sanitizeSingleLine(value);
     while (s.includes("[[") || s.includes("]]")) {
@@ -99,7 +119,11 @@
     return s.replace(/\s+/g, " ").trim();
   }
 
-  function sanitizeExternalUrl(rawUrl) {
+/**
+ * @param {unknown} rawUrl
+ * @returns {string}
+ */
+export function sanitizeExternalUrl(rawUrl) {
     if (rawUrl == null) return "";
     const raw = String(rawUrl);
     if (/[\x00-\x1f\x7f]/.test(raw)) return "";
@@ -217,7 +241,11 @@
     return "";
   }
 
-  function normalizeTimestamp(value) {
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normalizeTimestamp(value) {
     if (value == null || value === "") return "";
     if (typeof value === "number" && Number.isFinite(value)) {
       if (value >= 1e12) {
@@ -279,7 +307,11 @@
     return (10 - (sum % 10)) % 10;
   }
 
-  function normalizeIsbn13(raw) {
+/**
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function normalizeIsbn13(raw) {
     if (raw == null) return "";
     let cleaned = String(raw).trim();
     if (!cleaned) return "";
@@ -316,7 +348,11 @@
     return /[.!?]$/.test(s) ? s : `${s}.`;
   }
 
-  function buildDefaultCitation(book) {
+/**
+ * @param {Partial<import("./types.js").Book>} book
+ * @returns {string}
+ */
+export function buildDefaultCitation(book) {
     const authors = Array.isArray(book.authors) ? book.authors.map(sanitizeSingleLine).filter(Boolean) : [];
     const authorPart = authors.length > 0 ? `${ensureTerminalPunctuation(authors.join(", "))} ` : "";
     const title = sanitizeSingleLine(book.title);
@@ -352,7 +388,11 @@
     return parts;
   }
 
-  function normalizeBook(raw) {
+/**
+ * @param {Record<string, any> | null | undefined} raw
+ * @returns {import("./types.js").Book}
+ */
+export function normalizeBook(raw) {
     const sourceId = cleanText(raw && raw.sourceId) || "unknown";
     const title = sanitizeSingleLine(raw && raw.title) || "Untitled Book";
     const subtitle = sanitizeSingleLine(raw && raw.subtitle);
@@ -386,7 +426,11 @@
     return book;
   }
 
-  function computeEntryContentHash(entry) {
+/**
+ * @param {Record<string, any> | null | undefined} entry
+ * @returns {string}
+ */
+export function computeEntryContentHash(entry) {
     return stableHash(
       JSON.stringify({
         entryType: cleanText(entry && entry.entryType).toUpperCase() || "HIGHLIGHT",
@@ -397,7 +441,11 @@
     );
   }
 
-  function normalizeEntry(raw) {
+/**
+ * @param {Record<string, any> | null | undefined} raw
+ * @returns {import("./types.js").Entry}
+ */
+export function normalizeEntry(raw) {
     const sourceId = cleanText(raw && raw.sourceId) || "unknown";
     const entryType = cleanText(raw && raw.entryType).toUpperCase() || "HIGHLIGHT";
     const text = cleanText(raw && raw.text);
@@ -451,20 +499,19 @@
     return entry;
   }
 
-  return {
-    stableHash,
-    cleanText,
-    sanitizeSingleLine,
-    sanitizeLinkTarget,
-    extractYear,
-    normalizeBaseUrl,
-    isInsecureHttpUrl,
-    sanitizeExternalUrl,
-    normalizeTimestamp,
-    normalizeIsbn13,
-    buildDefaultCitation,
-    normalizeBook,
-    computeEntryContentHash,
-    normalizeEntry
-  };
-});
+export default {
+  stableHash,
+  cleanText,
+  sanitizeSingleLine,
+  sanitizeLinkTarget,
+  extractYear,
+  normalizeBaseUrl,
+  isInsecureHttpUrl,
+  sanitizeExternalUrl,
+  normalizeTimestamp,
+  normalizeIsbn13,
+  buildDefaultCitation,
+  normalizeBook,
+  computeEntryContentHash,
+  normalizeEntry
+};

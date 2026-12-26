@@ -1,0 +1,30 @@
+{
+  "title": "Meditations",
+  "author": "Aurelius, Marcus",
+  "isbn": "0-14-044933-7",
+  "md5sum": "9f86d081884c7d659a2feaa0c55ad015",
+  "entries": [
+    {
+      "chapter": "Book IV",
+      "page": 45,
+      "color": "yellow",
+      "text": "You have power over your mind - not outside events. Realize this, and you will find strength.",
+      "note": "Core Stoic boundary between control and acceptance.",
+      "time": 1705350600
+    },
+    {
+      "chapter": "Book V",
+      "page": 62,
+      "color": "blue",
+      "text": "The impediment to action advances action. What stands in the way becomes the way.",
+      "note": "",
+      "time": 1705437000
+    },
+    {
+      "chapter": "Book VI",
+      "page": 88,
+      "type": "bookmark",
+      "time": 1705523400
+    }
+  ]
+}

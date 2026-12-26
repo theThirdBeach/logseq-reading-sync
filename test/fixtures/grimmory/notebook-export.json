@@ -1,0 +1,43 @@
+{
+  "server": "https://books.example.com",
+  "exportedAt": "2026-12-26T00:00:00Z",
+  "content": [
+    {
+      "id": 1001,
+      "bookId": 42,
+      "bookTitle": "A Philosophy of Software Design",
+      "type": "HIGHLIGHT",
+      "text": "The best modules are deep: they allow a lot of functionality to be accessed through a simple interface.",
+      "note": "Keep reading-sync adapters behind one clean contract.",
+      "chapterTitle": "Chapter 4: Modules Should Be Deep",
+      "color": "yellow",
+      "createdAt": "2026-03-01T10:00:00Z",
+      "updatedAt": "2026-03-01T10:05:00Z"
+    },
+    {
+      "id": 1002,
+      "bookId": 42,
+      "bookTitle": "A Philosophy of Software Design",
+      "type": "NOTE",
+      "text": "Complexity is anything related to the structure of a software system that makes it hard to understand and modify the system.",
+      "note": "Complexity is anything related to the structure of a software system that makes it hard to understand and modify the system.",
+      "chapterTitle": "Chapter 2: The Nature of Complexity",
+      "color": "blue",
+      "createdAt": "2026-03-02T14:20:00Z",
+      "updatedAt": "2026-03-02T14:20:00Z"
+    },
+    {
+      "id": 1003,
+      "bookId": 42,
+      "bookTitle": "A Philosophy of Software Design",
+      "type": "BOOKMARK",
+      "text": "",
+      "note": "",
+      "chapterTitle": "Chapter 6: General-Purpose Modules are Deeper",
+      "color": "",
+      "createdAt": "2026-03-03T08:45:00Z",
+      "updatedAt": "2026-03-03T08:45:00Z"
+    }
+  ],
+  "totalElements": 3
+}

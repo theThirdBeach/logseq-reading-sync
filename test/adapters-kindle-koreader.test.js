@@ -1,12 +1,10 @@
-"use strict";
-
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const model = require("../src/model");
-const libby = require("../src/adapters/libby");
-const kindle = require("../src/adapters/kindle");
-const koreader = require("../src/adapters/koreader");
-const registry = require("../src/adapters/registry");
+import test from "node:test";
+import assert from "node:assert/strict";
+import model from "../src/model.js";
+import libby from "../src/adapters/libby.js";
+import kindle from "../src/adapters/kindle.js";
+import koreader from "../src/adapters/koreader.js";
+import registry from "../src/adapters/registry.js";
 
 // ---------------------------------------------------------------------------
 // Registry & metadata
@@ -25,6 +23,12 @@ test("kindle and koreader register in ReadingSyncRegistry with expected contract
   assert.equal(kr.multipleFiles, true);
   assert.equal(k.isConfigured({}), true);
   assert.equal(kr.isConfigured({}), true);
+  assert.equal(k.apiVersionTested, "My Clippings / Notebook HTML / CSV");
+  assert.equal(k.stability, "stable");
+  assert.equal(k.lastVerified, "2026-12-26");
+  assert.equal(kr.apiVersionTested, "JSON Export / Lua sdr");
+  assert.equal(kr.stability, "stable");
+  assert.equal(kr.lastVerified, "2026-12-26");
 
   const kSchema = new Map(k.getSettingsSchema().map((s) => [s.key, s]));
   assert.equal(kSchema.get("kindleIncludeBookmarks").default, false);

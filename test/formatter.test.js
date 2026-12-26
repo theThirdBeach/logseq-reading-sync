@@ -1,9 +1,7 @@
-"use strict";
-
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const formatter = require("../src/formatter");
-const model = require("../src/model");
+import test from "node:test";
+import assert from "node:assert/strict";
+import formatter from "../src/formatter.js";
+import model from "../src/model.js";
 
 test("note-first with note and quote puts locator and note on parent and quote on child", () => {
   const entry = model.normalizeEntry({
@@ -332,4 +330,116 @@ test("includeSourceLink appends sanitized [[sourceTitle]] on blockquote quotes o
     sourceTitle: "Meditations"
   });
   assert.equal(noteOnlyRes.parentText, "Book II — Just a note");
+});
+
+test("sanitizeImportedText neutralizes Logseq macros, embeds, queries, and block refs", () => {
+  const embed = formatter.sanitizeImportedText("{{embed ((674f9a1b-1234-4567-890a-bcdef0123456))}}");
+  assert.equal(embed.includes("{{"), false);
+  assert.equal(embed.includes("}}"), false);
+  assert.equal(embed.includes("(("), false);
+  assert.equal(embed.includes("))"), false);
+  assert.equal(embed, "{\u200b{embed (\u200b(674f9a1b-1234-4567-890a-bcdef0123456)\u200b)}\u200b}");
+
+  const query = formatter.sanitizeImportedText("{{query (and (todo) [[Work]])}}");
+  assert.equal(query.includes("{{"), false);
+  assert.equal(query.includes("}}"), false);
+  assert.equal(query.includes("[[Work]]"), true);
+
+  const renderer = formatter.sanitizeImportedText("{{renderer :tocgen}}");
+  assert.equal(renderer.includes("{{"), false);
+  assert.equal(renderer.includes("}}"), false);
+
+  const triple = formatter.sanitizeImportedText("{{{embed ((abc))}}}");
+  assert.equal(triple.includes("{{"), false);
+  assert.equal(triple.includes("}}"), false);
+  assert.equal(triple.includes("(("), false);
+  assert.equal(triple.includes("))"), false);
+
+  const blockRef = formatter.sanitizeImportedText("See ((secret-block-uuid)) for details.");
+  assert.equal(blockRef.includes("(("), false);
+  assert.equal(blockRef.includes("))"), false);
+  assert.equal(blockRef, "See (\u200b(secret-block-uuid)\u200b) for details.");
+
+  assert.equal(formatter.sanitizeImportedText(null), "");
+  assert.equal(formatter.sanitizeImportedText(undefined), "");
+  assert.equal(formatter.sanitizeImportedText(""), "");
+});
+
+test("sanitizeImportedText neutralizes unsafe markdown link schemes and preserves http(s) links", () => {
+  assert.equal(
+    formatter.sanitizeImportedText("[click](javascript:alert(1))"),
+    "[click](#blocked-unsafe-link)"
+  );
+  assert.equal(
+    formatter.sanitizeImportedText("[mixed](JaVaScRiPt:alert(1))"),
+    "[mixed](#blocked-unsafe-link)"
+  );
+  assert.equal(
+    formatter.sanitizeImportedText("[ws](  java\t\nscript:alert(1))"),
+    "[ws](#blocked-unsafe-link)"
+  );
+  assert.equal(
+    formatter.sanitizeImportedText("[ctrl](\u0000javascript:void(0))"),
+    "[ctrl](#blocked-unsafe-link)"
+  );
+  assert.equal(
+    formatter.sanitizeImportedText("[data](data:text/html,<script>alert(1)</script>)"),
+    "[data](#blocked-unsafe-link)"
+  );
+  assert.equal(
+    formatter.sanitizeImportedText("[vbs](vbscript:msgbox(1))"),
+    "[vbs](#blocked-unsafe-link)"
+  );
+  assert.equal(
+    formatter.sanitizeImportedText("[a] [b] [evil](javascript:alert(1)) and [ok](https://books.example.com/a_(b))"),
+    "[a] [b] [evil](#blocked-unsafe-link) and [ok](https://books.example.com/a_(b))"
+  );
+  assert.equal(
+    formatter.sanitizeImportedText("Read [docs](http://books.example.com) and [guide](https://books.example.com/x)."),
+    "Read [docs](http://books.example.com) and [guide](https://books.example.com/x)."
+  );
+
+  // Label containing macro is also sanitized
+  const combo = formatter.sanitizeImportedText("[{{embed ((x))}}](javascript:alert(1))");
+  assert.equal(combo.includes("javascript:"), false);
+  assert.equal(combo.includes("{{"), false);
+  assert.equal(combo.includes("(("), false);
+});
+
+test("sanitizeImportedText preserves normal reading prose, punctuation, single braces, parens, and wikilinks", () => {
+  const prose =
+    `“Simplicity is the ultimate sophistication,” she wrote (p. 42) — see [[Design]] and {note: key}.`;
+  assert.equal(formatter.sanitizeImportedText(prose), prose);
+});
+
+test("formatEntryBlocks sanitizes text, note, and locator across layouts", () => {
+  const entry = model.normalizeEntry({
+    sourceId: "kindle",
+    syncId: "kindle:NOTE:hostile1",
+    entryType: "NOTE",
+    locator: "{{query [[Secrets]]}} p. 12",
+    note: "Check [this](javascript:alert(1)) and ((uuid-1))",
+    text: "{{embed ((uuid-2))}}\n[data](data:text/html,hi)"
+  });
+
+  const noteFirst = formatter.formatEntryBlocks(entry, { entryLayout: "note-first" });
+  assert.equal(noteFirst.parentText.includes("{{"), false);
+  assert.equal(noteFirst.parentText.includes("(("), false);
+  assert.equal(noteFirst.parentText.includes("javascript:"), false);
+  assert.equal(noteFirst.parentText.includes("#blocked-unsafe-link"), true);
+  assert.equal(noteFirst.childText.includes("{{"), false);
+  assert.equal(noteFirst.childText.includes("(("), false);
+  assert.equal(noteFirst.childText.includes("data:"), false);
+  assert.equal(noteFirst.childText.includes("#blocked-unsafe-link"), true);
+  assert.equal(noteFirst.locator.includes("{{"), false);
+
+  const quoteFirst = formatter.formatEntryBlocks(entry, { entryLayout: "quote-first" });
+  assert.equal(quoteFirst.parentText.includes("{{"), false);
+  assert.equal(quoteFirst.parentText.includes("data:"), false);
+  assert.equal(quoteFirst.childText.includes("javascript:"), false);
+
+  const flat = formatter.formatEntryBlocks(entry, { entryLayout: "flat" });
+  assert.equal(flat.parentText.includes("{{"), false);
+  assert.equal(flat.parentText.includes("javascript:"), false);
+  assert.equal(flat.parentText.includes("data:"), false);
 });

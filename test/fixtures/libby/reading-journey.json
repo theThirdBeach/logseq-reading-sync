@@ -1,0 +1,39 @@
+{
+  "readingJourney": {
+    "title": {
+      "text": "The Dispossessed",
+      "titleId": "libby-title-90421",
+      "author": "Ursula K. Le Guin",
+      "isbn": "9780061054884",
+      "publisher": "Harper Voyager",
+      "year": "1974",
+      "url": "https://books.example.com/libby/the-dispossessed"
+    },
+    "overdrive": true,
+    "highlights": [
+      {
+        "chapter": "Chapter 2",
+        "percent": 0.14,
+        "color": "yellow",
+        "quote": "You cannot buy the revolution. You cannot make the revolution. You can only be the revolution.",
+        "note": "Compare with Shevek's view on freedom.",
+        "timestamp": "2025-03-10T18:22:00Z"
+      },
+      {
+        "chapter": "Chapter 9",
+        "percent": 0.62,
+        "color": "green",
+        "quote": "To be whole is to be part; true voyage is return.",
+        "note": "",
+        "timestamp": "2025-03-12T20:05:00Z"
+      }
+    ],
+    "bookmarks": [
+      {
+        "chapter": "Chapter 10",
+        "percent": 0.71,
+        "timestamp": "2025-03-13T07:45:00Z"
+      }
+    ]
+  }
+}

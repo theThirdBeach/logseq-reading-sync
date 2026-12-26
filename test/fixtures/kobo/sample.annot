@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<annotationSet xmlns="http://ns.adobe.com/digitaleditions/annotations" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <publication>
+    <dc:title>War &amp; Peace &quot;Annotated&quot;</dc:title>
+    <dc:creator>Leo Tolstoy</dc:creator>
+    <dc:identifier>urn:isbn:978-0-14-044793-4</dc:identifier>
+    <dc:publisher>Penguin Classics</dc:publisher>
+    <dc:date>1869-01-01</dc:date>
+  </publication>
+  <annotation color="yellow">
+    <dc:date>2025-01-15T10:20:30Z</dc:date>
+    <target>
+      <fragment start="OEBPS/chapter_01.xhtml#point(/1/2)" progress="0.12">
+        <text>All happy families are alike &amp; each unhappy family is unhappy in its &quot;own&quot; way.</text>
+      </fragment>
+    </target>
+    <content>
+      <text>Classic opening contrast (&lt;family dynamics&gt;).</text>
+    </content>
+  </annotation>
+  <annotation color="blue">
+    <dc:date>2025-01-18T16:45:00Z</dc:date>
+    <target>
+      <fragment start="OEBPS/chapter_05.xhtml#point(/1/8)" progress="0.34">
+        <text>The strongest of all warriors are these two — Time and Patience.</text>
+      </fragment>
+    </target>
+    <content>
+      <text></text>
+    </content>
+  </annotation>
+  <annotation>
+    <dc:date>2025-01-19T09:00:00Z</dc:date>
+    <target>
+      <fragment start="OEBPS/chapter_06.xhtml#point(/1/1)" progress="0.41" />
+    </target>
+    <content type="bookmark" />
+  </annotation>
+</annotationSet>
