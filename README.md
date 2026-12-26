@@ -6,13 +6,20 @@
 
 Bring highlights and reading notes from your e-readers, library servers, and export files straight into Logseq — safely, privately, and without duplicates. Built for **Logseq DB graphs** first, with full support for **Markdown graphs**. Every sync starts with a read-only preview, never deletes your blocks, and leaves your own Logseq edits intact.
 
-<!-- Screenshots to be captured on release:
-  1. Reading Sync panel (Import Files & Library Server tabs)
-  2. Read-only preview card showing sample formatted notes
-  3. Remote server sign-in drawer with trust note
-  4. Side-by-side output in a Logseq DB graph vs. Markdown graph
--->
-> **Screenshots / demo GIF:** Preview screenshots will be attached with the `v0.3.0` GitHub Release.
+<!-- Demo GIF & screenshots captured directly from Logseq Desktop 2.0.4 (DB graph) with built dist/ -->
+![Reading Sync animated demo in Logseq 2.0.4 DB graph](./docs/assets/demo.gif)
+
+---
+
+## Screenshots *(Captured in Real Logseq 2.0.4 DB Graph)*
+
+| Import Files Panel | Read-Only Preview Card |
+| :---: | :---: |
+| ![Reading Sync panel on the Import Files tab](./docs/assets/01-panel-import-files.png) | ![Read-only preview card showing sample formatted notes and book filter](./docs/assets/02-preview-card.png) |
+
+| Library Server Sign-In Drawer | Synced *Meditations* Book Page (DB Graph) |
+| :---: | :---: |
+| ![Library Server tab with Grimmory Quick Sign-In drawer and trust note](./docs/assets/03-server-signin.png) | ![Meditations page in a Logseq 2.0.4 DB graph with Book properties, Synced Highlights, and Quote blocks](./docs/assets/04-synced-db-page.png) |
 
 ---
 
