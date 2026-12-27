@@ -19,7 +19,7 @@ All plugin state lives in Logseq's Electron Chromium `window.localStorage` (outs
 | :--- | :--- | :--- |
 | `logseq-reading-sync:auth:v1:<adapterId>` | Auth session object for that remote adapter (see breakdown below) | Only if **Keep me signed in on this computer** is checked |
 | `logseq-reading-sync:state:<graphKey>` | Non-secret sync state: per-source incremental cursors, ignored books, recent activity summary | Yes (local to this machine) |
-| Dedicated tombstone storage key | Synced/deleted entry IDs used by always-on tombstone tracking to prevent resurrecting notes you deleted in Logseq | Yes (isolated from cursors so quota pressure won't silently erase cursors) |
+| `logseq-reading-sync:tombstones:v1:<graphKey>` | Synced/deleted entry IDs used by always-on tombstone tracking to prevent resurrecting notes you deleted in Logseq | Yes (isolated from cursors so quota pressure won't silently erase cursors) |
 | `logseq-reading-sync:ui:v1:activeTab` | Last selected panel tab (`files` or `server`) | Yes |
 | Logseq plugin `settings.json` | Non-secret preferences only (URLs, toggles, formatting, property mappings). Verified in CI to contain zero secret/password/token/API-key fields. | Yes (managed by Logseq) |
 

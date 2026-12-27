@@ -622,13 +622,51 @@
     return cleaned ? `${cleaned} \u2014 ` : "";
   }
   function sanitizeWikiLinkText(raw) {
-    return String(raw == null ? "" : raw).replace(/\r\n?/g, " ").replace(/\n/g, " ").replace(/\[\[/g, "").replace(/\]\]/g, "").replace(/\s+/g, " ").trim();
+    return sanitizeImportedText(
+      String(raw == null ? "" : raw).replace(/\r\n?/g, " ").replace(/\n/g, " ").replace(/\[\[/g, "").replace(/\]\]/g, "").replace(/\s+/g, " ").trim()
+    );
   }
   var UNSAFE_SCHEME_RE = /^(?:javascript|data|vbscript):/i;
   var SAFE_HTTP_URL_RE = /^https?:\/\//i;
-  var CONTROL_AND_WS_RE = /[\u0000-\u0020\u007f]+/g;
+  var CONTROL_AND_WS_RE = /[\s\u0000-\u0020\u007f]+/g;
+  var REF_LINK_DEF_RE = /^([ \t]*\[[^\]]+\]:[ \t]*)(<[^>\r\n]+>|[^\s]+)/gm;
+  var AUTOLINK_RE = /<([^<>\r\n]+)>/g;
+  var QUERY_DIRECTIVE_RE = /#\+((?:BEGIN|END)_QUERY)\b/gi;
+  function decodeNumericEntities(value) {
+    return value.replace(/&#(x?[0-9a-f]+);?/gi, (_, code) => {
+      const num = code[0] === "x" || code[0] === "X" ? Number.parseInt(code.slice(1), 16) : Number.parseInt(code, 10);
+      if (!Number.isFinite(num) || num < 0 || num > 1114111) return "";
+      try {
+        return String.fromCodePoint(num);
+      } catch (_2) {
+        return "";
+      }
+    });
+  }
+  function normalizeTargetForSchemeCheck(rawTarget) {
+    let decoded = decodeNumericEntities(rawTarget).replace(CONTROL_AND_WS_RE, "");
+    if (decoded.startsWith("<") && decoded.endsWith(">")) {
+      decoded = decoded.slice(1, -1).replace(CONTROL_AND_WS_RE, "");
+    }
+    return decoded;
+  }
   function neutralizeDelimiters(text) {
-    return text.replace(/\{(?=\{)/g, "{\u200B").replace(/\}(?=\})/g, "}\u200B").replace(/\((?=\()/g, "(\u200B").replace(/\)(?=\))/g, ")\u200B");
+    return text.replace(/\{(?=\{)/g, "{\u200B").replace(/\}(?=\})/g, "}\u200B").replace(/\((?=\()/g, "(\u200B").replace(/\)(?=\))/g, ")\u200B").replace(QUERY_DIRECTIVE_RE, "#\u200B+$1");
+  }
+  function neutralizeStandaloneLinks(text) {
+    let out = text.replace(REF_LINK_DEF_RE, (full, prefix, rawTarget) => {
+      if (UNSAFE_SCHEME_RE.test(normalizeTargetForSchemeCheck(rawTarget))) {
+        return `${prefix}#blocked-unsafe-link`;
+      }
+      return full;
+    });
+    out = out.replace(AUTOLINK_RE, (full, inner) => {
+      if (UNSAFE_SCHEME_RE.test(normalizeTargetForSchemeCheck(inner))) {
+        return "#blocked-unsafe-link";
+      }
+      return full;
+    });
+    return out;
   }
   function neutralizeUnsafeMarkdownLinksAndDelimiters(text) {
     let out = "";
@@ -666,12 +704,12 @@
         continue;
       }
       const rawTarget = text.slice(targetStart, j - 1);
-      const normalizedTarget = rawTarget.replace(CONTROL_AND_WS_RE, "");
+      const normalizedTarget = normalizeTargetForSchemeCheck(rawTarget);
       const safeLabel = neutralizeDelimiters(label);
       out += neutralizeDelimiters(text.slice(i, openBracket));
       if (UNSAFE_SCHEME_RE.test(normalizedTarget)) {
         out += `[${safeLabel}](#blocked-unsafe-link)`;
-      } else if (SAFE_HTTP_URL_RE.test(normalizedTarget) && !/\{\{|\}\}/.test(rawTarget)) {
+      } else if (SAFE_HTTP_URL_RE.test(normalizedTarget) && !/\{\{|\}\}|\(\(|\)\)/.test(rawTarget)) {
         out += `[${safeLabel}](${rawTarget})`;
       } else {
         out += `[${safeLabel}](${neutralizeDelimiters(rawTarget)})`;
@@ -684,7 +722,7 @@
     if (raw == null) return "";
     const str = String(raw);
     if (!str) return "";
-    return neutralizeUnsafeMarkdownLinksAndDelimiters(str);
+    return neutralizeUnsafeMarkdownLinksAndDelimiters(neutralizeStandaloneLinks(str));
   }
   function formatEntryBlocks(entry, options = {}) {
     const layout = options.entryLayout === "quote-first" || options.entryLayout === "flat" ? options.entryLayout : "note-first";
@@ -1296,7 +1334,7 @@ ${quoteBody(text, false)}`.trim(),
       }
     }
     if (!raw) return "";
-    return raw.replace(/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]").replace(/\b(Authorization\s*:\s*)[^\r\n,;]+/gi, "$1[REDACTED]").replace(
+    return raw.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s@]+:[^/\s@]+@/g, "$1[REDACTED]@").replace(/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]").replace(/\b(Authorization\s*:\s*)[^\r\n,;]+/gi, "$1[REDACTED]").replace(
       /\b(password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|secret)\s*([=:])\s*(?:"[^"]*"|'[^']*'|[^\s&,;]+)/gi,
       "$1$2[REDACTED]"
     ).replace(
@@ -5965,9 +6003,15 @@ ${clean}`;
       year: model_default.extractYear(doc.year || doc.published || "")
     });
     const items = [];
-    if (Array.isArray(doc.entries)) items.push(...doc.entries);
-    if (Array.isArray(doc.annotations)) items.push(...doc.annotations);
-    if (Array.isArray(doc.highlights)) items.push(...doc.highlights);
+    if (Array.isArray(doc.entries)) {
+      for (let i = 0; i < doc.entries.length; i++) items.push(doc.entries[i]);
+    }
+    if (Array.isArray(doc.annotations)) {
+      for (let i = 0; i < doc.annotations.length; i++) items.push(doc.annotations[i]);
+    }
+    if (Array.isArray(doc.highlights)) {
+      for (let i = 0; i < doc.highlights.length; i++) items.push(doc.highlights[i]);
+    }
     if (Array.isArray(doc.bookmarks)) {
       for (const b of doc.bookmarks) {
         if (b && typeof b === "object") items.push({ ...b, __forcedType: "BOOKMARK" });
@@ -8115,7 +8159,9 @@ ${clean}`;
       if (unqualified.length === 1 && qualified.length === 1) {
         const target = qualified[0].group;
         const src = unqualified[0].group;
-        target.rawItems.push(...src.rawItems);
+        for (let ri = 0; ri < src.rawItems.length; ri++) {
+          target.rawItems.push(src.rawItems[ri]);
+        }
         grouped.delete(unqualified[0].key);
       }
     }
@@ -8682,7 +8728,12 @@ ${clean}`;
     return false;
   }
   function isW3cWebAnnotationDoc(data) {
-    if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+    if (!data || typeof data !== "object") return false;
+    if (Array.isArray(data)) {
+      return data.length > 0 && data.every(
+        (item) => item && typeof item === "object" && !Array.isArray(item) && hasTypeValue(item, /* @__PURE__ */ new Set(["Annotation"]))
+      );
+    }
     if (hasForeignAdapterMarkers(data)) return false;
     const hasContext = hasAnnoJsonLdContext(data);
     if (hasTypeValue(data, /* @__PURE__ */ new Set(["AnnotationPage", "AnnotationCollection"]))) {
@@ -8731,9 +8782,11 @@ ${clean}`;
     const rawBook = rawPayload.book && typeof rawPayload.book === "object" ? rawPayload.book : {};
     const rawEntries = Array.isArray(rawPayload.entries) ? rawPayload.entries : [];
     const sourceId = model_default.cleanText(rawBook.sourceId) || "generic-json";
+    const externalUrl = rawBook.externalUrl || rawBook.url || "";
     const book = model_default.normalizeBook({
       ...rawBook,
       sourceId,
+      externalUrl,
       title: model_default.sanitizeSingleLine(rawBook.title) || fallbackTitleFromFileName7(fileName)
     });
     const entries = [];
@@ -8782,7 +8835,10 @@ ${clean}`;
       if (!merged.has(key)) {
         merged.set(key, { book: payload.book, entries: [] });
       }
-      merged.get(key).entries.push(...payload.entries);
+      const bucketEntries = merged.get(key).entries;
+      for (let pi = 0; pi < payload.entries.length; pi++) {
+        bucketEntries.push(payload.entries[pi]);
+      }
     }
     return Array.from(merged.values()).map((p) => ({ book: p.book, entries: dedupeEntries5(p.entries) })).filter((p) => p.entries.length > 0);
   }
@@ -8831,6 +8887,7 @@ ${clean}`;
     const result = {
       sourceUrl: "",
       sourceObj: null,
+      metaObj: null,
       quote: "",
       fragment: "",
       chapter: "",
@@ -8844,6 +8901,9 @@ ${clean}`;
         continue;
       }
       if (!t || typeof t !== "object") continue;
+      if (t.meta && typeof t.meta === "object" && !Array.isArray(t.meta) && !result.metaObj) {
+        result.metaObj = t.meta;
+      }
       if (typeof t.source === "string" && !result.sourceUrl) {
         result.sourceUrl = t.source.trim();
       } else if (t.source && typeof t.source === "object" && !result.sourceObj) {
@@ -8879,16 +8939,18 @@ ${clean}`;
     return result;
   }
   function buildBookFromW3cContext(topDoc, ann, targetInfo, fileName) {
-    const topBook = topDoc && topDoc.book && typeof topDoc.book === "object" ? topDoc.book : {};
+    const safeTop = topDoc && typeof topDoc === "object" && !Array.isArray(topDoc) ? topDoc : {};
+    const topBook = safeTop.book && typeof safeTop.book === "object" ? safeTop.book : {};
     const srcObj = targetInfo.sourceObj || {};
+    const metaObj = targetInfo.metaObj || {};
     const title = model_default.sanitizeSingleLine(
-      srcObj.title || srcObj["dcterms:title"] || srcObj.name || ann["dcterms:title"] || ann.title || topBook.title || topDoc["dcterms:title"] || topDoc.title || topDoc.label || ""
+      srcObj.title || srcObj["dcterms:title"] || srcObj.name || metaObj.title || metaObj["dcterms:title"] || metaObj.name || ann["dcterms:title"] || ann.title || topBook.title || safeTop["dcterms:title"] || safeTop.title || safeTop.label || ""
     ) || fallbackTitleFromUrl(targetInfo.sourceUrl) || fallbackTitleFromFileName7(fileName);
-    const authors = srcObj.authors || srcObj.author || srcObj["dcterms:creator"] || srcObj.creator || ann["dcterms:creator"] || ann.creator || topBook.authors || topBook.author || topDoc["dcterms:creator"] || topDoc.creator || topDoc.author || topDoc.authors || "";
-    const isbn = srcObj.isbn || srcObj.isbn13 || topBook.isbn || topBook.isbn13 || topDoc.isbn || "";
-    const publisher = srcObj.publisher || srcObj["dcterms:publisher"] || topBook.publisher || topDoc["dcterms:publisher"] || topDoc.publisher || "";
-    const year = srcObj.year || srcObj["dcterms:date"] || topBook.year || topDoc["dcterms:date"] || topDoc.year || "";
-    const externalUrl = model_default.sanitizeExternalUrl(targetInfo.sourceUrl) || model_default.sanitizeExternalUrl(srcObj.url || srcObj.externalUrl) || model_default.sanitizeExternalUrl(topBook.externalUrl || topBook.url);
+    const authors = srcObj.authors || srcObj.author || srcObj["dcterms:creator"] || srcObj.creator || metaObj.authors || metaObj.author || metaObj["dcterms:creator"] || metaObj.creator || ann["dcterms:creator"] || ann.creator || topBook.authors || topBook.author || safeTop["dcterms:creator"] || safeTop.creator || safeTop.author || safeTop.authors || "";
+    const isbn = srcObj.isbn || srcObj.isbn13 || metaObj.isbn || metaObj.isbn13 || topBook.isbn || topBook.isbn13 || safeTop.isbn || "";
+    const publisher = srcObj.publisher || srcObj["dcterms:publisher"] || metaObj.publisher || metaObj["dcterms:publisher"] || topBook.publisher || safeTop["dcterms:publisher"] || safeTop.publisher || "";
+    const year = srcObj.year || srcObj["dcterms:date"] || metaObj.year || metaObj["dcterms:date"] || topBook.year || safeTop["dcterms:date"] || safeTop.year || "";
+    const externalUrl = model_default.sanitizeExternalUrl(targetInfo.sourceUrl) || model_default.sanitizeExternalUrl(srcObj.url || srcObj.externalUrl) || model_default.sanitizeExternalUrl(metaObj.url || metaObj.externalUrl) || model_default.sanitizeExternalUrl(topBook.externalUrl || topBook.url);
     return model_default.normalizeBook({
       sourceId: "generic-json",
       title,
@@ -8902,7 +8964,9 @@ ${clean}`;
   function parseW3cWebAnnotations(data, fileName, options = {}) {
     const includeBookmarks = options.includeBookmarks === true;
     let items = [];
-    if (hasTypeValue(data, /* @__PURE__ */ new Set(["Annotation"]))) {
+    if (Array.isArray(data)) {
+      items = data;
+    } else if (hasTypeValue(data, /* @__PURE__ */ new Set(["Annotation"]))) {
       items = [data];
     } else if (Array.isArray(data.items)) {
       items = data.items;
@@ -8963,7 +9027,7 @@ ${clean}`;
         "We couldn't read this JSON file. Check that it is valid JSON or W3C Web Annotation JSON-LD."
       );
     }
-    if (!data || typeof data !== "object" || Array.isArray(data)) {
+    if (!data || typeof data !== "object") {
       throw new Error(
         "This file doesn't look like a Reading Sync v1 JSON or W3C Web Annotation JSON-LD export."
       );
@@ -8971,7 +9035,7 @@ ${clean}`;
     if (isW3cWebAnnotationDoc(data)) {
       return parseW3cWebAnnotations(data, fileName, options);
     }
-    if (isNormalizedReadingSyncDoc(data)) {
+    if (!Array.isArray(data) && isNormalizedReadingSyncDoc(data)) {
       return parseNormalizedReadingSync(data, fileName, options);
     }
     throw new Error(
@@ -8984,7 +9048,7 @@ ${clean}`;
       return false;
     }
     const sample = stripBom7(String(fileText == null ? "" : fileText).slice(0, 4096)).trimStart();
-    if (!sample || !sample.startsWith("{")) return false;
+    if (!sample || !sample.startsWith("{") && !sample.startsWith("[")) return false;
     if (/"(?:readingJourney|titleId|overdrive|booknotes|bookHash|volumeId|bookmarkId|chapterProgress|koboId|doc_props|partial_md5_checksum)"\s*:/i.test(sample)) {
       return false;
     }
@@ -9650,7 +9714,7 @@ ${clean}`;
     return String(raw == null ? "" : raw).replace(/\r\n?/g, " ").replace(/\n/g, " ").replace(/\[\[/g, "").replace(/\]\]/g, "").replace(/\s+/g, " ").trim();
   }
   function sanitizeTemplateValue(raw) {
-    return sanitizeWikiLinkText2(raw).replace(/\//g, " - ").replace(/\s+/g, " ").trim();
+    return formatter_default.sanitizeImportedText(sanitizeWikiLinkText2(raw)).replace(/\//g, " - ").replace(/\s+/g, " ").trim();
   }
   function toCamelCase(raw) {
     const cleaned = stripLeadingColon(raw).trim();
@@ -11757,10 +11821,69 @@ ${preserved.join("\n")}` : preserved.join("\n");
         }
       }
       assertNotAborted(shouldAbort);
-      page = await writer.createPage(desiredTitle, initialProps, {
-        redirect: false,
-        createFirstBlock: false
-      });
+      try {
+        page = await writer.createPage(desiredTitle, initialProps, {
+          redirect: false,
+          createFirstBlock: false
+        });
+      } catch (createErr) {
+        if (isAbortError2(createErr)) throw createErr;
+        const errMsg = createErr && createErr.message ? createErr.message : String(createErr || "");
+        if (schema.isDbGraph && desiredTitle.includes("/") && /all parents are pages/i.test(errMsg)) {
+          const originalTitle = desiredTitle;
+          const parts = originalTitle.split("/").map((seg) => seg.trim()).filter(Boolean);
+          const parentSegments = parts.slice(0, -1);
+          const collidingParent = parentSegments.find((seg) => Boolean(findBestTag(schema.tags, seg)));
+          if (!collidingParent && parentSegments.length > 0) {
+            let prefix = "";
+            for (const seg of parentSegments) {
+              prefix = prefix ? `${prefix}/${seg}` : seg;
+              try {
+                const existingParent = typeof logseqApi?.Editor?.getPage === "function" ? await logseqApi.Editor.getPage(prefix) : null;
+                if (!existingParent) {
+                  assertNotAborted(shouldAbort);
+                  await writer.createPage(prefix, {}, {
+                    redirect: false,
+                    createFirstBlock: false
+                  });
+                }
+              } catch (parentErr) {
+                if (isAbortError2(parentErr)) throw parentErr;
+              }
+            }
+            try {
+              assertNotAborted(shouldAbort);
+              page = await writer.createPage(originalTitle, initialProps, {
+                redirect: false,
+                createFirstBlock: false
+              });
+            } catch (retryErr) {
+              if (isAbortError2(retryErr)) throw retryErr;
+              const retryMsg = retryErr && retryErr.message ? retryErr.message : String(retryErr || "");
+              if (!/all parents are pages/i.test(retryMsg)) {
+                throw retryErr;
+              }
+            }
+          }
+          if (!page) {
+            const leaf = parts[parts.length - 1] || baseTitle;
+            const suffix = sanitizeWikiLinkText2(settings.collisionSuffix || "Book") || "Book";
+            const fallbackTitle = `${leaf} (${suffix})`;
+            const reasonParent = collidingParent || parentSegments[0] || originalTitle;
+            desiredTitle = fallbackTitle;
+            stats.warnings.push(
+              `Could not create namespace page "${originalTitle}" because "${reasonParent}" is a tag (not a page) in this Logseq DB graph; created "${fallbackTitle}" instead. Use a template like "{{title}} (Book)" or a non-tag namespace.`
+            );
+            assertNotAborted(shouldAbort);
+            page = await writer.createPage(fallbackTitle, initialProps, {
+              redirect: false,
+              createFirstBlock: false
+            });
+          }
+        } else {
+          throw createErr;
+        }
+      }
       if (!schema.isDbGraph && page && cacheCtx) {
         if (Array.isArray(cacheCtx.allMdPages)) {
           cacheCtx.allMdPages.push(page);
@@ -11956,7 +12079,7 @@ ${preserved.join("\n")}` : preserved.join("\n");
     return writer ? writer.appendBlockInPage(page.uuid, textToInsert) : logseqApi.Editor.appendBlockInPage(page.uuid, textToInsert);
   }
   async function ensureChapterBlock(logseqApi, page, sectionBlock, tree, locatorOrEntry, chapterCache, isDbGraph, dryRun, shouldAbort, writer) {
-    const cleanLocator = extractChapterHeading(locatorOrEntry);
+    const cleanLocator = formatter_default.sanitizeImportedText(extractChapterHeading(locatorOrEntry));
     if (!cleanLocator) return null;
     const norm = formatter_default.normalizeHeadingText(cleanLocator);
     if (!norm) return null;
@@ -13112,7 +13235,10 @@ ${mdProcessedName}:: false` : parentText;
             }
             orderedPrepared = [];
             for (const key of bucketOrder) {
-              orderedPrepared.push(...buckets.get(key).reverse());
+              const reversed = buckets.get(key).reverse();
+              for (let ri = 0; ri < reversed.length; ri++) {
+                orderedPrepared.push(reversed[ri]);
+              }
             }
           }
           if (!stats.aborted) {
@@ -14001,12 +14127,17 @@ ${mdProcessedName}:: false` : parentText;
           <span>Select all (${totals.selectedCount} of ${totals.selectableCount})</span>
         </label>
       ` : "";
-    const filterInputHtml = books.length > 3 ? html`<input type="search" id="lrs-preview-filter" class="lrs-input lrs-preview-filter" placeholder="Filter books…" aria-label="Filter preview books" />` : "";
+    const previewFilterQuery = state && typeof state.previewFilterQuery === "string" ? state.previewFilterQuery : "";
+    const normalizedFilter = previewFilterQuery.trim().toLowerCase();
+    const filterInputHtml = books.length > 3 ? html`<input type="search" id="lrs-preview-filter" class="lrs-input lrs-preview-filter" placeholder="Filter books…" aria-label="Filter preview books" value="${previewFilterQuery}" />` : "";
     const bookRows = books.length > 0 ? `<ul class="lrs-preview-list">${books.map((book) => {
       const title = book.title || book.pageName || "Untitled";
       const showTargetPage = book.disambiguated === true && Boolean(book.title) && Boolean(book.pageName) && book.pageName !== book.title;
       const displayTitle = showTargetPage ? `${title} \u2192 ${book.pageName}` : title;
-      const titleFilterAttr = html` data-book-title="${String(title).toLowerCase()}"`;
+      const titleLower = String(title).toLowerCase();
+      const isHiddenByFilter = Boolean(normalizedFilter && !titleLower.includes(normalizedFilter));
+      const hiddenAttr = isHiddenByFilter ? ' hidden style="display:none"' : "";
+      const titleFilterAttr = html` data-book-title="${titleLower}"`;
       const pills = [];
       if (book.pageExists === false) {
         pills.push(`<span class="lrs-pill lrs-pill-new">new page</span>`);
@@ -14025,7 +14156,7 @@ ${mdProcessedName}:: false` : parentText;
         const extId = escapeHtml(book.externalBookId);
         const checkedAttr = book.selected === false ? "" : "checked";
         const disabledAttr = busy ? "disabled" : "";
-        return `<li class="lrs-preview-item"${titleFilterAttr}><div class="lrs-preview-row-top"><input type="checkbox" class="lrs-preview-checkbox" data-preview-book-id="${extId}" ${checkedAttr} ${disabledAttr} aria-label="Include ${escapeHtml(
+        return `<li class="lrs-preview-item"${titleFilterAttr}${hiddenAttr}><div class="lrs-preview-row-top"><input type="checkbox" class="lrs-preview-checkbox" data-preview-book-id="${extId}" ${checkedAttr} ${disabledAttr} aria-label="Include ${escapeHtml(
           title
         )}" /><span class="lrs-preview-book">${escapeHtml(
           displayTitle
@@ -14033,7 +14164,7 @@ ${mdProcessedName}:: false` : parentText;
           title
         )}" ${disabledAttr}>Ignore</button></div>${summaryHtml}</li>`;
       }
-      return `<li class="lrs-preview-item"${titleFilterAttr}><span class="lrs-preview-book">${escapeHtml(
+      return `<li class="lrs-preview-item"${titleFilterAttr}${hiddenAttr}><span class="lrs-preview-book">${escapeHtml(
         displayTitle
       )}${pillsHtml}</span>${summaryHtml}</li>`;
     }).join("")}</ul>` : "";
@@ -14134,16 +14265,16 @@ ${mdProcessedName}:: false` : parentText;
   function renderHistoryManifest(entry) {
     if (!entry || typeof entry !== "object") return "";
     const parts = [];
+    const hasManifestSummary = typeof entry.manifestSummary === "string" && entry.manifestSummary.trim();
     const hasCreatedCount = entry.createdCount != null && entry.createdCount !== "" && Number.isFinite(Number(entry.createdCount)) && Number(entry.createdCount) >= 0;
-    if (hasCreatedCount) {
+    if (hasManifestSummary) {
+      parts.push(
+        html`<div class="lrs-history-manifest-summary">${entry.manifestSummary}</div>`
+      );
+    } else if (hasCreatedCount) {
       const count = Number(entry.createdCount);
       parts.push(
         html`<div class="lrs-history-manifest-summary">${`${count} ${count === 1 ? "block" : "blocks"} added`}</div>`
-      );
-    }
-    if (typeof entry.manifestSummary === "string" && entry.manifestSummary.trim()) {
-      parts.push(
-        html`<div class="lrs-history-manifest-summary">${entry.manifestSummary}</div>`
       );
     }
     if (typeof entry.details === "string" && entry.details.trim()) {
@@ -14167,7 +14298,7 @@ ${mdProcessedName}:: false` : parentText;
       }
     }
     if (parts.length === 0) return "";
-    return html`<details class="lrs-history-manifest"><summary>Last sync details</summary>${trustedHtml(
+    return html`<details class="lrs-history-manifest"><summary>Sync details</summary>${trustedHtml(
       parts.join("")
     )}</details>`;
   }
@@ -15366,6 +15497,12 @@ ${mdProcessedName}:: false` : parentText;
   var UNIFIED_DEFAULT_ACCEPT = ".txt,.html,.htm,.csv,.json,.jsonld,.lua,.annot,.xml,.md,.markdown,.mrexpt";
   var SECRET_FIELD_KEY_RE = /password|token|apikey|api_key|clientsecret|client_secret|secret/i;
   var STARTER_QUERIES = [
+    ";; Reading Sync \u2014 All Synced Books (Logseq DB)",
+    "{{query (page-tags #Book)}}",
+    "",
+    ";; Reading Sync \u2014 All Synced Quotes (Logseq DB, when using #Quote style)",
+    "{{query (and #Quote (property :Source))}}",
+    "",
     ";; Reading Sync \u2014 Recent Synced Highlights (Markdown & Datalog)",
     "#+BEGIN_QUERY",
     '{:title "Recent Reading Sync Highlights"',
@@ -15373,24 +15510,23 @@ ${mdProcessedName}:: false` : parentText;
     "         :where",
     "         [?b :block/properties ?p]",
     "         [(get ?p :reading-sync-id)]",
-    "         [(get ?p :reading-sync-role) ?role]",
-    '         [(= ?role "entry")]]',
+    '         [(get ?p :reading-sync-role "") ?role]',
+    '         [(not= ?role "synced-child")]]',
     " :result-transform (fn [result] (take 25 (reverse result)))}",
     "#+END_QUERY",
     "",
-    ";; Reading Sync \u2014 Unreviewed Highlights (with Processed? property enabled)",
+    ";; Reading Sync \u2014 Unreviewed Highlights (Markdown, with Processed? property enabled)",
     "#+BEGIN_QUERY",
     '{:title "Unreviewed Highlights"',
     " :query [:find (pull ?b [*])",
     "         :where",
     "         [?b :block/properties ?p]",
     "         [(get ?p :reading-sync-id)]",
-    "         [(get ?p :processed?) ?done]",
+    '         [(get ?p :reading-sync-role "") ?role]',
+    '         [(not= ?role "synced-child")]',
+    "         [(get ?p :processed? false) ?done]",
     "         [(not= ?done true)]]}",
     "#+END_QUERY",
-    "",
-    ";; Reading Sync \u2014 All Synced Books (Logseq DB / Tag-based)",
-    "{{query (page-tags #Book)}}",
     "",
     ";; Reading Sync \u2014 All Synced Books (Logseq Markdown)",
     '{{query (page-property :tags "Book")}}'
@@ -16093,6 +16229,7 @@ ${mdProcessedName}:: false` : parentText;
       warnings: [],
       errors: [],
       preview: null,
+      previewFilterQuery: "",
       hasCompletedManualSync: false,
       selectedFileSource: "auto",
       ignoredBooks: [],
@@ -16864,6 +17001,7 @@ ${mdProcessedName}:: false` : parentText;
       }
     }
     function buildPreviewState(stats, extras = {}) {
+      uiState.previewFilterQuery = "";
       const rawBooks = Array.isArray(stats && stats.syncedBooks) ? stats.syncedBooks : [];
       selectedBookIds = /* @__PURE__ */ new Set();
       let changedBookCount = 0;
@@ -17244,6 +17382,7 @@ ${mdProcessedName}:: false` : parentText;
       if (previewDismissBtn) {
         previewDismissBtn.addEventListener("click", () => {
           uiState.preview = null;
+          uiState.previewFilterQuery = "";
           pendingFilePayloads = null;
           clearPendingPreviewCache();
           selectedBookIds = /* @__PURE__ */ new Set();
@@ -17260,7 +17399,9 @@ ${mdProcessedName}:: false` : parentText;
       const previewFilterInput = document.getElementById("lrs-preview-filter");
       if (previewFilterInput) {
         previewFilterInput.addEventListener("input", () => {
-          const query = String(previewFilterInput.value || "").trim().toLowerCase();
+          const rawQuery = String(previewFilterInput.value || "");
+          uiState.previewFilterQuery = rawQuery;
+          const query = rawQuery.trim().toLowerCase();
           const items = document.querySelectorAll(".lrs-preview-item");
           items.forEach((item) => {
             if (!item) return;
@@ -17278,15 +17419,32 @@ ${mdProcessedName}:: false` : parentText;
         selectAllCheckbox.addEventListener("change", () => {
           if (!uiState.preview || !Array.isArray(uiState.preview.syncedBooks)) return;
           const checked = Boolean(selectAllCheckbox.checked);
-          selectedBookIds = /* @__PURE__ */ new Set();
+          const query = String(uiState.previewFilterQuery || "").trim().toLowerCase();
+          if (!query) {
+            selectedBookIds = /* @__PURE__ */ new Set();
+          }
+          const matchedIds = /* @__PURE__ */ new Set();
           for (const book of uiState.preview.syncedBooks) {
+            const titleLower = String(book && (book.title || book.pageName) || "").toLowerCase();
+            if (query && !titleLower.includes(query)) continue;
             book.selected = checked;
             const id = normalizeBookId(book && book.externalBookId);
-            if (checked && id) selectedBookIds.add(id);
+            if (id) {
+              matchedIds.add(id);
+              if (checked) selectedBookIds.add(id);
+              else selectedBookIds.delete(id);
+            }
           }
           const rowBoxes = document.querySelectorAll(".lrs-preview-checkbox");
           rowBoxes.forEach((box) => {
-            box.checked = checked;
+            if (!query) {
+              box.checked = checked;
+              return;
+            }
+            const rawId = typeof box.getAttribute === "function" ? normalizeBookId(box.getAttribute("data-preview-book-id") || "") : "";
+            if (rawId && matchedIds.has(rawId)) {
+              box.checked = checked;
+            }
           });
           updateConfirmButtonInPlace();
         });
@@ -18729,6 +18887,7 @@ ${mdProcessedName}:: false` : parentText;
         uiState.errors = allErrors;
         if (stats.aborted || graphEpoch !== myEpoch) {
           uiState.preview = null;
+          uiState.previewFilterQuery = "";
           pendingFilePayloads = null;
           clearPendingPreviewCache();
           selectedBookIds = /* @__PURE__ */ new Set();
@@ -19948,6 +20107,6 @@ ${mdProcessedName}:: false` : parentText;
         authStore: auth_store_default
       });
       runtime.start();
-    }).catch(console.error);
+    }).catch((err) => console.error("[Reading Sync]", redactError(err)));
   }
 })();

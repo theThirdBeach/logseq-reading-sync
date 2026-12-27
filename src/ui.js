@@ -900,9 +900,15 @@ function renderPreviewCard(preview, state, busy) {
       `
       : "";
 
+  const previewFilterQuery =
+    state && typeof state.previewFilterQuery === "string"
+      ? state.previewFilterQuery
+      : "";
+  const normalizedFilter = previewFilterQuery.trim().toLowerCase();
+
   const filterInputHtml =
     books.length > 3
-      ? html`<input type="search" id="lrs-preview-filter" class="lrs-input lrs-preview-filter" placeholder="Filter books…" aria-label="Filter preview books" />`
+      ? html`<input type="search" id="lrs-preview-filter" class="lrs-input lrs-preview-filter" placeholder="Filter books…" aria-label="Filter preview books" value="${previewFilterQuery}" />`
       : "";
 
   const bookRows =
@@ -916,7 +922,10 @@ function renderPreviewCard(preview, state, busy) {
               Boolean(book.pageName) &&
               book.pageName !== book.title;
             const displayTitle = showTargetPage ? `${title} → ${book.pageName}` : title;
-            const titleFilterAttr = html` data-book-title="${String(title).toLowerCase()}"`;
+            const titleLower = String(title).toLowerCase();
+            const isHiddenByFilter = Boolean(normalizedFilter && !titleLower.includes(normalizedFilter));
+            const hiddenAttr = isHiddenByFilter ? ' hidden style="display:none"' : "";
+            const titleFilterAttr = html` data-book-title="${titleLower}"`;
             const pills = [];
             if (book.pageExists === false) {
               pills.push(`<span class="lrs-pill lrs-pill-new">new page</span>`);
@@ -935,7 +944,7 @@ function renderPreviewCard(preview, state, busy) {
               const extId = escapeHtml(book.externalBookId);
               const checkedAttr = book.selected === false ? "" : "checked";
               const disabledAttr = busy ? "disabled" : "";
-              return `<li class="lrs-preview-item"${titleFilterAttr}><div class="lrs-preview-row-top"><input type="checkbox" class="lrs-preview-checkbox" data-preview-book-id="${extId}" ${checkedAttr} ${disabledAttr} aria-label="Include ${escapeHtml(
+              return `<li class="lrs-preview-item"${titleFilterAttr}${hiddenAttr}><div class="lrs-preview-row-top"><input type="checkbox" class="lrs-preview-checkbox" data-preview-book-id="${extId}" ${checkedAttr} ${disabledAttr} aria-label="Include ${escapeHtml(
                 title
               )}" /><span class="lrs-preview-book">${escapeHtml(
                 displayTitle
@@ -943,7 +952,7 @@ function renderPreviewCard(preview, state, busy) {
                 title
               )}" ${disabledAttr}>Ignore</button></div>${summaryHtml}</li>`;
             }
-            return `<li class="lrs-preview-item"${titleFilterAttr}><span class="lrs-preview-book">${escapeHtml(
+            return `<li class="lrs-preview-item"${titleFilterAttr}${hiddenAttr}><span class="lrs-preview-book">${escapeHtml(
               displayTitle
             )}${pillsHtml}</span>${summaryHtml}</li>`;
           })
@@ -1066,22 +1075,23 @@ function renderIgnoredBooks(state, busy) {
 function renderHistoryManifest(entry) {
   if (!entry || typeof entry !== "object") return "";
   const parts = [];
+  const hasManifestSummary =
+    typeof entry.manifestSummary === "string" && entry.manifestSummary.trim();
   const hasCreatedCount =
     entry.createdCount != null &&
     entry.createdCount !== "" &&
     Number.isFinite(Number(entry.createdCount)) &&
     Number(entry.createdCount) >= 0;
-  if (hasCreatedCount) {
+  if (hasManifestSummary) {
+    parts.push(
+      html`<div class="lrs-history-manifest-summary">${entry.manifestSummary}</div>`
+    );
+  } else if (hasCreatedCount) {
     const count = Number(entry.createdCount);
     parts.push(
       html`<div class="lrs-history-manifest-summary">${`${count} ${
         count === 1 ? "block" : "blocks"
       } added`}</div>`
-    );
-  }
-  if (typeof entry.manifestSummary === "string" && entry.manifestSummary.trim()) {
-    parts.push(
-      html`<div class="lrs-history-manifest-summary">${entry.manifestSummary}</div>`
     );
   }
   if (typeof entry.details === "string" && entry.details.trim()) {
@@ -1110,7 +1120,7 @@ function renderHistoryManifest(entry) {
     }
   }
   if (parts.length === 0) return "";
-  return html`<details class="lrs-history-manifest"><summary>Last sync details</summary>${trustedHtml(
+  return html`<details class="lrs-history-manifest"><summary>Sync details</summary>${trustedHtml(
     parts.join("")
   )}</details>`;
 }

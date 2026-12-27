@@ -887,7 +887,7 @@ test("preview card renders filter input only when books.length > 3 and sets data
   });
   assert.match(
     fourBooksHtml,
-    /<input type="search" id="lrs-preview-filter" class="lrs-input lrs-preview-filter" placeholder="Filter books…" aria-label="Filter preview books" \/>/
+    /<input type="search" id="lrs-preview-filter" class="lrs-input lrs-preview-filter" placeholder="Filter books…" aria-label="Filter preview books" value="" \/>/
   );
   assert.ok(fourBooksHtml.includes('data-book-title="meditations"'));
   assert.ok(fourBooksHtml.includes('data-book-title="clean code"'));
@@ -924,13 +924,28 @@ test("sync history renders optional non-destructive manifest details without del
   });
 
   assert.ok(html.includes('class="lrs-history-manifest"'));
-  assert.ok(html.includes("<summary>Last sync details</summary>"));
-  assert.ok(html.includes("6 blocks added"));
+  assert.ok(html.includes("<summary>Sync details</summary>"));
+  // Deduplicated: manifestSummary supersedes createdCount
+  assert.equal(html.includes("6 blocks added"), false);
   assert.ok(html.includes("Added blocks to Dune and Focus."));
   assert.ok(html.includes("<li>Dune (4 added)</li>"));
   assert.ok(html.includes("<li>Focus (2 added)</li>"));
   assert.ok(html.includes("Single note appended to Meditations."));
   assert.equal(/undo|remove|delete/i.test(html.match(/class="lrs-history-manifest"[\s\S]*?<\/details>/)[0]), false);
+
+  const fallbackHtml = ui.renderPanelHtml({
+    syncHistory: [
+      {
+        timestamp: "2026-12-22T12:00:00Z",
+        source: "KOReader",
+        bookCount: 1,
+        added: 3,
+        ok: true,
+        createdCount: 3
+      }
+    ]
+  });
+  assert.ok(fallbackHtml.includes("3 blocks added"));
 
   const css = ui.getIframeStyles();
   assert.ok(css.includes(".lrs-history-manifest"));

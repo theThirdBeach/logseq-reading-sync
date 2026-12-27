@@ -14,6 +14,7 @@
     "src/formatter.js",
     "src/auth-store.js",
     "src/adapters/registry.js",
-    "src/adapters/http.js"
+    "src/adapters/http.js",
+    "src/graph-writer.js"
   ]
 }

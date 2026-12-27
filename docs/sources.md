@@ -47,7 +47,7 @@ Use **Reading Sync → Import Files** via **Choose File(s) to Preview…**, **Ch
 
 ### 4. Kobo
 - **Formats:** `.annot`, `.xml`, `.json`, `.csv`, `.txt`
-- **Stability:** `unofficial`
+- **Stability:** `beta`
 - **Last verified:** 2026-12-26
 - **Setup:**
   - *Native / Digital Editions:* Select `.annot` files from your Kobo or Adobe Digital Editions folder.
@@ -56,14 +56,14 @@ Use **Reading Sync → Import Files** via **Choose File(s) to Preview…**, **Ch
 
 ### 5. Readest
 - **Formats:** Exported `.json`, `.md` / `.markdown`
-- **Stability:** `beta`
+- **Stability:** `stable`
 - **Last verified:** 2026-12-26
 - **Setup:** In **Readest**, open the book → **Notebook / Annotations → Export** → save as `.json` or `.md`.
 - **Notes:** If you use Readest with Grimmory / Booklore Reading Sync, you can also sync EPUB highlights automatically through the Grimmory remote adapter below.
 
 ### 6. Moon+ Reader
 - **Formats:** `.mrexpt`, `.txt`
-- **Stability:** `beta`
+- **Stability:** `stable`
 - **Last verified:** 2026-12-26
 - **Setup:** In **Moon+ Reader**, open **Bookmarks → Share / Export** and save as `.mrexpt` (or `.txt`).
 - **Notes:** Bookmarks are off by default.
@@ -90,7 +90,7 @@ Open **Reading Sync → Library Server**, choose a server, and review the trust 
 
 ### 9. Grimmory / Booklore
 - **Auth:** Web login exchanged once for a revocable session token (`login-refresh`). Password is never saved.
-- **Stability:** `unofficial`
+- **Stability:** `beta`
 - **Last verified:** 2026-12-26
 - **Setup:**
   1. Enter your Server URL (e.g. `https://books.example.com`), **Web Username**, and **Web Password** (not your OPDS password).

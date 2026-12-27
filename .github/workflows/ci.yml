@@ -32,6 +32,9 @@ jobs:
       - name: Type check (JSDoc + tsc)
         run: npm run typecheck
 
+      - name: Build dist package
+        run: npm run build
+
       - name: Run tests
         if: matrix.node-version != 22
         run: npm test
@@ -72,9 +75,6 @@ jobs:
             }
             if (failed) process.exit(1);
           '
-
-      - name: Build dist package
-        run: npm run build
 
       - name: Verify safety invariants
         run: |
@@ -155,4 +155,43 @@ jobs:
 
       - name: Audit runtime dependencies (Node 22)
         if: matrix.node-version == 22
-        run: npm audit --omit=dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          AUDIT_JSON="$(npm audit --omit=dev --json || true)"
+          AUDIT_JSON="$AUDIT_JSON" node --input-type=module -e '
+            const raw = process.env.AUDIT_JSON || "";
+            if (!raw.trim()) {
+              console.error("ERROR: npm audit --omit=dev --json returned empty output.");
+              process.exit(1);
+            }
+            let report;
+            try {
+              report = JSON.parse(raw);
+            } catch (err) {
+              console.error("ERROR: Failed to parse npm audit JSON:", err.message);
+              process.exit(1);
+            }
+            const vulns = report.vulnerabilities && typeof report.vulnerabilities === "object"
+              ? Object.entries(report.vulnerabilities)
+              : [];
+            const allowlisted = [];
+            const blocking = [];
+            for (const [pkg, info] of vulns) {
+              const isUpstreamLogseqDompurify =
+                (pkg === "@logseq/libs" || pkg === "dompurify") && info && info.fixAvailable === false;
+              if (isUpstreamLogseqDompurify) {
+                allowlisted.push(`${pkg} (${info.severity || "unknown"}, fixAvailable=false)`);
+              } else {
+                blocking.push(`${pkg} (${(info && info.severity) || "unknown"})`);
+              }
+            }
+            if (allowlisted.length > 0) {
+              console.warn("WARNING: Known unfixable upstream advisory allowlisted:", allowlisted.join(", "));
+            }
+            if (blocking.length > 0) {
+              console.error("ERROR: Blocking runtime dependency vulnerabilities found:", blocking.join(", "));
+              process.exit(1);
+            }
+            console.log("Verified: zero blocking runtime dependency vulnerabilities.");
+          '

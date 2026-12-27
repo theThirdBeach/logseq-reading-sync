@@ -228,7 +228,9 @@ function mergeUnqualifiedTitleGroups(grouped) {
     if (unqualified.length === 1 && qualified.length === 1) {
       const target = qualified[0].group;
       const src = unqualified[0].group;
-      target.rawItems.push(...src.rawItems);
+      for (let ri = 0; ri < src.rawItems.length; ri++) {
+        target.rawItems.push(src.rawItems[ri]);
+      }
       grouped.delete(unqualified[0].key);
     }
   }

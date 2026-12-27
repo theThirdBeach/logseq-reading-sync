@@ -666,9 +666,15 @@ function parseJsonDocument(doc, fileName, options = {}) {
   });
 
   const items = [];
-  if (Array.isArray(doc.entries)) items.push(...doc.entries);
-  if (Array.isArray(doc.annotations)) items.push(...doc.annotations);
-  if (Array.isArray(doc.highlights)) items.push(...doc.highlights);
+  if (Array.isArray(doc.entries)) {
+    for (let i = 0; i < doc.entries.length; i++) items.push(doc.entries[i]);
+  }
+  if (Array.isArray(doc.annotations)) {
+    for (let i = 0; i < doc.annotations.length; i++) items.push(doc.annotations[i]);
+  }
+  if (Array.isArray(doc.highlights)) {
+    for (let i = 0; i < doc.highlights.length; i++) items.push(doc.highlights[i]);
+  }
   if (Array.isArray(doc.bookmarks)) {
     for (const b of doc.bookmarks) {
       if (b && typeof b === "object") items.push({ ...b, __forcedType: "BOOKMARK" });

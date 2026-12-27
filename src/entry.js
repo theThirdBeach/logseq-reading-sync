@@ -8,6 +8,7 @@ import "./model.js";
 import authStore from "./auth-store.js";
 import "./formatter.js";
 import registry from "./adapters/registry.js";
+import { redactError } from "./adapters/http.js";
 
 // Remote adapters
 import "./adapters/grimmory.js";
@@ -43,7 +44,7 @@ if (typeof logseq !== "undefined" && typeof logseq.ready === "function") {
       });
       runtime.start();
     })
-    .catch(console.error);
+    .catch((err) => console.error("[Reading Sync]", redactError(err)));
 }
 
 export { SETTINGS_SCHEMA, createRuntime };

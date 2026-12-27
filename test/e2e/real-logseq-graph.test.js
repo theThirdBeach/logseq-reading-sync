@@ -20,7 +20,20 @@ import grimmoryAdapter from "../../src/adapters/grimmory.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const FIXTURES_DIR = path.join(REPO_ROOT, "test", "fixtures");
-const LOGSEQ_CLI = "/home/tommy/.local/bin/logseq";
+function resolveLogseqCli() {
+  if (process.env.LOGSEQ_CLI) return process.env.LOGSEQ_CLI;
+  const pathDirs = String(process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const candidate = path.join(dir, process.platform === "win32" ? "logseq.exe" : "logseq");
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {}
+  }
+  return path.join(os.homedir(), ".local", "bin", "logseq");
+}
+
+const LOGSEQ_CLI = resolveLogseqCli();
 const GRAPH_NAME = "reading-sync-e2e";
 
 function isLogseqCliAvailable() {

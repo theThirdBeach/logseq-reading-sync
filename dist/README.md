@@ -138,6 +138,16 @@ Read the full disclosure in [docs/privacy.md](./docs/privacy.md).
 
 Paste any of these into a Logseq page or dashboard (adjust tag/property names if you customized them under **Settings → Logseq Property Mapping**).
 
+### All Synced Books (Logseq DB)
+```clojure
+{{query (page-tags #Book)}}
+```
+
+### All Synced Quotes (Logseq DB, when using `#Quote` style)
+```clojure
+{{query (and #Quote (property :Source))}}
+```
+
 ### Recent Synced Highlights (Markdown & Datalog)
 ```clojure
 #+BEGIN_QUERY
@@ -146,13 +156,13 @@ Paste any of these into a Logseq page or dashboard (adjust tag/property names if
          :where
          [?b :block/properties ?p]
          [(get ?p :reading-sync-id)]
-         [(get ?p :reading-sync-role) ?role]
-         [(= ?role "entry")]]
+         [(get ?p :reading-sync-role "") ?role]
+         [(not= ?role "synced-child")]]
  :result-transform (fn [result] (take 25 (reverse result)))}
 #+END_QUERY
 ```
 
-### Unreviewed Highlights (with `Processed?` property enabled)
+### Unreviewed Highlights (Markdown, with `Processed?` property enabled)
 ```clojure
 #+BEGIN_QUERY
 {:title "Unreviewed Highlights"
@@ -160,14 +170,11 @@ Paste any of these into a Logseq page or dashboard (adjust tag/property names if
          :where
          [?b :block/properties ?p]
          [(get ?p :reading-sync-id)]
-         [(get ?p :processed?) ?done]
+         [(get ?p :reading-sync-role "") ?role]
+         [(not= ?role "synced-child")]
+         [(get ?p :processed? false) ?done]
          [(not= ?done true)]]}
 #+END_QUERY
-```
-
-### All Synced Books (Logseq DB / Tag-based)
-```clojure
-{{query (page-tags #Book)}}
 ```
 
 *(For Logseq Markdown graphs using `tags:: Book`, `{{query (page-property :tags "Book")}}` lists your books.)*

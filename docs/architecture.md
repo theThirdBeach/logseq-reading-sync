@@ -75,7 +75,7 @@ Every synced book and entry carries lightweight tracking properties:
 | `reading-sync-id` | Stable, source-scoped deterministic identifier (e.g. `kindle:HIGHLIGHT:<hash>` or `grimmory:HIGHLIGHT:42`). Used for idempotent lookup before creating blocks so re-syncs never duplicate. |
 | `reading-sync-hash` | Hash of the normalized **source** payload from the reader/server (detects upstream edits). |
 | `reading-sync-rendered-hash` | Hash of the block text **as originally written** to Logseq (detects user edits made in Logseq). |
-| `reading-sync-role` | Marks block role (e.g. `"entry"` for highlights/notes, heading/container roles). |
+| `reading-sync-role` | Marks nested child blocks as `"synced-child"` (top-level highlight/note blocks omit this property). |
 
 ### Hashing Algorithm (`src/model.js`)
 `stableHash(input)` computes a pure-JS **dual-32-bit FNV-1a** digest formatted as **16 lowercase hex characters**. It produces identical outputs in Logseq's browser sandbox and Node.js with zero external dependencies.
@@ -144,7 +144,7 @@ Either a single `{ book, entries }` object or a `{ "schemaVersion": 1, "payloads
 
 **Recommended fields:**
 - `book`: `sourceId`, `externalBookId`, `title` (required); `authors` (string array), `year`, `isbn`, `url`, `citation`, `status` (optional).
-- `entries[]`: `sourceId`, `syncId` (stable unique ID), `entryType` (`"HIGHLIGHT" | "NOTE" | "BOOKMARK"`), `text` and/or `note` (required); `chapter`, `locator`, `color`, `tags`, `createdAt`, `updatedAt` (optional).
+- `entries[]`: `sourceId`, `syncId` (stable unique ID), `entryType` (`"HIGHLIGHT" | "NOTE" | "BOOKMARK"`), `text` and/or `note` (required); `chapter`, `locator`, `color`, `createdAt`, `updatedAt` (optional).
 
 ### W3C Web Annotation JSON-LD (`.json`, `.jsonld`)
 

@@ -128,7 +128,19 @@ function isNormalizedReadingSyncDoc(data) {
 }
 
 function isW3cWebAnnotationDoc(data) {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  if (!data || typeof data !== "object") return false;
+  if (Array.isArray(data)) {
+    return (
+      data.length > 0 &&
+      data.every(
+        (item) =>
+          item &&
+          typeof item === "object" &&
+          !Array.isArray(item) &&
+          hasTypeValue(item, new Set(["Annotation"]))
+      )
+    );
+  }
   if (hasForeignAdapterMarkers(data)) return false;
   const hasContext = hasAnnoJsonLdContext(data);
   if (hasTypeValue(data, new Set(["AnnotationPage", "AnnotationCollection"]))) {
@@ -184,9 +196,11 @@ function normalizeSinglePayload(rawPayload, fileName, options = {}) {
   const rawEntries = Array.isArray(rawPayload.entries) ? rawPayload.entries : [];
 
   const sourceId = model.cleanText(rawBook.sourceId) || "generic-json";
+  const externalUrl = rawBook.externalUrl || rawBook.url || "";
   const book = model.normalizeBook({
     ...rawBook,
     sourceId,
+    externalUrl,
     title: model.sanitizeSingleLine(rawBook.title) || fallbackTitleFromFileName(fileName)
   });
 
@@ -244,7 +258,10 @@ function parseNormalizedReadingSync(data, fileName, options = {}) {
     if (!merged.has(key)) {
       merged.set(key, { book: payload.book, entries: [] });
     }
-    merged.get(key).entries.push(...payload.entries);
+    const bucketEntries = merged.get(key).entries;
+    for (let pi = 0; pi < payload.entries.length; pi++) {
+      bucketEntries.push(payload.entries[pi]);
+    }
   }
 
   return Array.from(merged.values())
@@ -311,6 +328,7 @@ function extractTargetInfo(target) {
   const result = {
     sourceUrl: "",
     sourceObj: null,
+    metaObj: null,
     quote: "",
     fragment: "",
     chapter: "",
@@ -324,6 +342,10 @@ function extractTargetInfo(target) {
       continue;
     }
     if (!t || typeof t !== "object") continue;
+
+    if (t.meta && typeof t.meta === "object" && !Array.isArray(t.meta) && !result.metaObj) {
+      result.metaObj = t.meta;
+    }
 
     if (typeof t.source === "string" && !result.sourceUrl) {
       result.sourceUrl = t.source.trim();
@@ -362,20 +384,25 @@ function extractTargetInfo(target) {
 }
 
 function buildBookFromW3cContext(topDoc, ann, targetInfo, fileName) {
-  const topBook = topDoc && topDoc.book && typeof topDoc.book === "object" ? topDoc.book : {};
+  const safeTop = topDoc && typeof topDoc === "object" && !Array.isArray(topDoc) ? topDoc : {};
+  const topBook = safeTop.book && typeof safeTop.book === "object" ? safeTop.book : {};
   const srcObj = targetInfo.sourceObj || {};
+  const metaObj = targetInfo.metaObj || {};
 
   const title =
     model.sanitizeSingleLine(
       srcObj.title ||
         srcObj["dcterms:title"] ||
         srcObj.name ||
+        metaObj.title ||
+        metaObj["dcterms:title"] ||
+        metaObj.name ||
         ann["dcterms:title"] ||
         ann.title ||
         topBook.title ||
-        topDoc["dcterms:title"] ||
-        topDoc.title ||
-        topDoc.label ||
+        safeTop["dcterms:title"] ||
+        safeTop.title ||
+        safeTop.label ||
         ""
     ) ||
     fallbackTitleFromUrl(targetInfo.sourceUrl) ||
@@ -386,43 +413,54 @@ function buildBookFromW3cContext(topDoc, ann, targetInfo, fileName) {
     srcObj.author ||
     srcObj["dcterms:creator"] ||
     srcObj.creator ||
+    metaObj.authors ||
+    metaObj.author ||
+    metaObj["dcterms:creator"] ||
+    metaObj.creator ||
     ann["dcterms:creator"] ||
     ann.creator ||
     topBook.authors ||
     topBook.author ||
-    topDoc["dcterms:creator"] ||
-    topDoc.creator ||
-    topDoc.author ||
-    topDoc.authors ||
+    safeTop["dcterms:creator"] ||
+    safeTop.creator ||
+    safeTop.author ||
+    safeTop.authors ||
     "";
 
   const isbn =
     srcObj.isbn ||
     srcObj.isbn13 ||
+    metaObj.isbn ||
+    metaObj.isbn13 ||
     topBook.isbn ||
     topBook.isbn13 ||
-    topDoc.isbn ||
+    safeTop.isbn ||
     "";
 
   const publisher =
     srcObj.publisher ||
     srcObj["dcterms:publisher"] ||
+    metaObj.publisher ||
+    metaObj["dcterms:publisher"] ||
     topBook.publisher ||
-    topDoc["dcterms:publisher"] ||
-    topDoc.publisher ||
+    safeTop["dcterms:publisher"] ||
+    safeTop.publisher ||
     "";
 
   const year =
     srcObj.year ||
     srcObj["dcterms:date"] ||
+    metaObj.year ||
+    metaObj["dcterms:date"] ||
     topBook.year ||
-    topDoc["dcterms:date"] ||
-    topDoc.year ||
+    safeTop["dcterms:date"] ||
+    safeTop.year ||
     "";
 
   const externalUrl =
     model.sanitizeExternalUrl(targetInfo.sourceUrl) ||
     model.sanitizeExternalUrl(srcObj.url || srcObj.externalUrl) ||
+    model.sanitizeExternalUrl(metaObj.url || metaObj.externalUrl) ||
     model.sanitizeExternalUrl(topBook.externalUrl || topBook.url);
 
   return model.normalizeBook({
@@ -440,7 +478,9 @@ function parseW3cWebAnnotations(data, fileName, options = {}) {
   const includeBookmarks = options.includeBookmarks === true;
   let items = [];
 
-  if (hasTypeValue(data, new Set(["Annotation"]))) {
+  if (Array.isArray(data)) {
+    items = data;
+  } else if (hasTypeValue(data, new Set(["Annotation"]))) {
     items = [data];
   } else if (Array.isArray(data.items)) {
     items = data.items;
@@ -519,7 +559,7 @@ function parseJson(text, fileName, options = {}) {
     );
   }
 
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
+  if (!data || typeof data !== "object") {
     throw new Error(
       "This file doesn't look like a Reading Sync v1 JSON or W3C Web Annotation JSON-LD export."
     );
@@ -528,7 +568,7 @@ function parseJson(text, fileName, options = {}) {
   if (isW3cWebAnnotationDoc(data)) {
     return parseW3cWebAnnotations(data, fileName, options);
   }
-  if (isNormalizedReadingSyncDoc(data)) {
+  if (!Array.isArray(data) && isNormalizedReadingSyncDoc(data)) {
     return parseNormalizedReadingSync(data, fileName, options);
   }
 
@@ -555,7 +595,7 @@ function canHandleFile(fileName, fileText) {
   }
 
   const sample = stripBom(String(fileText == null ? "" : fileText).slice(0, 4096)).trimStart();
-  if (!sample || !sample.startsWith("{")) return false;
+  if (!sample || (!sample.startsWith("{") && !sample.startsWith("["))) return false;
 
   // Never hijack other e-reader exports
   if (/"(?:readingJourney|titleId|overdrive|booknotes|bookHash|volumeId|bookmarkId|chapterProgress|koboId|doc_props|partial_md5_checksum)"\s*:/i.test(sample)) {

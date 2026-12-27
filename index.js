@@ -73,6 +73,12 @@ const UNIFIED_DEFAULT_ACCEPT =
 const SECRET_FIELD_KEY_RE = /password|token|apikey|api_key|clientsecret|client_secret|secret/i;
 
 const STARTER_QUERIES = [
+  ";; Reading Sync — All Synced Books (Logseq DB)",
+  "{{query (page-tags #Book)}}",
+  "",
+  ";; Reading Sync — All Synced Quotes (Logseq DB, when using #Quote style)",
+  "{{query (and #Quote (property :Source))}}",
+  "",
   ";; Reading Sync — Recent Synced Highlights (Markdown & Datalog)",
   "#+BEGIN_QUERY",
   '{:title "Recent Reading Sync Highlights"',
@@ -80,24 +86,23 @@ const STARTER_QUERIES = [
   "         :where",
   "         [?b :block/properties ?p]",
   "         [(get ?p :reading-sync-id)]",
-  "         [(get ?p :reading-sync-role) ?role]",
-  '         [(= ?role "entry")]]',
+  '         [(get ?p :reading-sync-role "") ?role]',
+  '         [(not= ?role "synced-child")]]',
   " :result-transform (fn [result] (take 25 (reverse result)))}",
   "#+END_QUERY",
   "",
-  ";; Reading Sync — Unreviewed Highlights (with Processed? property enabled)",
+  ";; Reading Sync — Unreviewed Highlights (Markdown, with Processed? property enabled)",
   "#+BEGIN_QUERY",
   '{:title "Unreviewed Highlights"',
   " :query [:find (pull ?b [*])",
   "         :where",
   "         [?b :block/properties ?p]",
   "         [(get ?p :reading-sync-id)]",
-  "         [(get ?p :processed?) ?done]",
+  '         [(get ?p :reading-sync-role "") ?role]',
+  '         [(not= ?role "synced-child")]',
+  "         [(get ?p :processed? false) ?done]",
   "         [(not= ?done true)]]}",
   "#+END_QUERY",
-  "",
-  ";; Reading Sync — All Synced Books (Logseq DB / Tag-based)",
-  "{{query (page-tags #Book)}}",
   "",
   ";; Reading Sync — All Synced Books (Logseq Markdown)",
   '{{query (page-property :tags "Book")}}'
@@ -880,6 +885,7 @@ function createRuntime(deps) {
     warnings: [],
     errors: [],
     preview: null,
+    previewFilterQuery: "",
     hasCompletedManualSync: false,
     selectedFileSource: "auto",
     ignoredBooks: [],
@@ -1762,6 +1768,7 @@ function createRuntime(deps) {
   }
 
   function buildPreviewState(stats, extras = {}) {
+    uiState.previewFilterQuery = "";
     const rawBooks = Array.isArray(stats && stats.syncedBooks) ? stats.syncedBooks : [];
     selectedBookIds = new Set();
     let changedBookCount = 0;
@@ -2214,6 +2221,7 @@ function createRuntime(deps) {
     if (previewDismissBtn) {
       previewDismissBtn.addEventListener("click", () => {
         uiState.preview = null;
+        uiState.previewFilterQuery = "";
         pendingFilePayloads = null;
         clearPendingPreviewCache();
         selectedBookIds = new Set();
@@ -2232,7 +2240,9 @@ function createRuntime(deps) {
     const previewFilterInput = document.getElementById("lrs-preview-filter");
     if (previewFilterInput) {
       previewFilterInput.addEventListener("input", () => {
-        const query = String(previewFilterInput.value || "").trim().toLowerCase();
+        const rawQuery = String(previewFilterInput.value || "");
+        uiState.previewFilterQuery = rawQuery;
+        const query = rawQuery.trim().toLowerCase();
         const items = document.querySelectorAll(".lrs-preview-item");
         items.forEach((item) => {
           if (!item) return;
@@ -2254,15 +2264,35 @@ function createRuntime(deps) {
       selectAllCheckbox.addEventListener("change", () => {
         if (!uiState.preview || !Array.isArray(uiState.preview.syncedBooks)) return;
         const checked = Boolean(selectAllCheckbox.checked);
-        selectedBookIds = new Set();
+        const query = String(uiState.previewFilterQuery || "").trim().toLowerCase();
+        if (!query) {
+          selectedBookIds = new Set();
+        }
+        const matchedIds = new Set();
         for (const book of uiState.preview.syncedBooks) {
+          const titleLower = String((book && (book.title || book.pageName)) || "").toLowerCase();
+          if (query && !titleLower.includes(query)) continue;
           book.selected = checked;
           const id = normalizeBookId(book && book.externalBookId);
-          if (checked && id) selectedBookIds.add(id);
+          if (id) {
+            matchedIds.add(id);
+            if (checked) selectedBookIds.add(id);
+            else selectedBookIds.delete(id);
+          }
         }
         const rowBoxes = document.querySelectorAll(".lrs-preview-checkbox");
         rowBoxes.forEach((box) => {
-          box.checked = checked;
+          if (!query) {
+            box.checked = checked;
+            return;
+          }
+          const rawId =
+            typeof box.getAttribute === "function"
+              ? normalizeBookId(box.getAttribute("data-preview-book-id") || "")
+              : "";
+          if (rawId && matchedIds.has(rawId)) {
+            box.checked = checked;
+          }
         });
         updateConfirmButtonInPlace();
       });
@@ -3954,6 +3984,7 @@ function createRuntime(deps) {
 
       if (stats.aborted || graphEpoch !== myEpoch) {
         uiState.preview = null;
+        uiState.previewFilterQuery = "";
         pendingFilePayloads = null;
         clearPendingPreviewCache();
         selectedBookIds = new Set();

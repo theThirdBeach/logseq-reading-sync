@@ -562,6 +562,7 @@ export function redactError(err) {
   if (!raw) return "";
 
   return raw
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s@]+:[^/\s@]+@/g, "$1[REDACTED]@")
     .replace(/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
     .replace(/\b(Authorization\s*:\s*)[^\r\n,;]+/gi, "$1[REDACTED]")
     .replace(

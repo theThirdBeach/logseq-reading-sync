@@ -5519,9 +5519,11 @@ for (const graphKind of ["db", "markdown"]) {
       assert.equal(getQueryCount(), 0, "DB confirm with prefetchedState must execute 0 datascript queries");
     }
 
-    // Hostile macro text stored identically (no crash, preserves parity with formatter output)
+    // Hostile macro text stored safely neutralized in both graph modes
     const macroStored = getBlockTextBySyncId("parity:macro");
     assert.ok(macroStored.includes("Hostile"), `${graphKind}: macro entry must be written`);
+    assert.equal(macroStored.includes("{{embed"), false, `${graphKind}: {{embed must be neutralized`);
+    assert.equal(macroStored.includes("javascript:"), false, `${graphKind}: javascript: must be neutralized`);
 
     // 3. Idempotent re-sync
     const s2 = await engine.syncPayloads(api, [{ book, entries: v1Entries }], settings);

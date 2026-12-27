@@ -195,7 +195,11 @@ function sanitizeWikiLinkText(raw) {
 }
 
 function sanitizeTemplateValue(raw) {
-  return sanitizeWikiLinkText(raw).replace(/\//g, " - ").replace(/\s+/g, " ").trim();
+  return formatter
+    .sanitizeImportedText(sanitizeWikiLinkText(raw))
+    .replace(/\//g, " - ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function toCamelCase(raw) {
@@ -2779,10 +2783,77 @@ async function ensureBookPage(logseqApi, book, schema, settings, opts, stats) {
       }
     }
     assertNotAborted(shouldAbort);
-    page = await writer.createPage(desiredTitle, initialProps, {
-      redirect: false,
-      createFirstBlock: false
-    });
+    try {
+      page = await writer.createPage(desiredTitle, initialProps, {
+        redirect: false,
+        createFirstBlock: false
+      });
+    } catch (createErr) {
+      if (isAbortError(createErr)) throw createErr;
+      const errMsg = createErr && createErr.message ? createErr.message : String(createErr || "");
+      if (schema.isDbGraph && desiredTitle.includes("/") && /all parents are pages/i.test(errMsg)) {
+        const originalTitle = desiredTitle;
+        const parts = originalTitle
+          .split("/")
+          .map((seg) => seg.trim())
+          .filter(Boolean);
+        const parentSegments = parts.slice(0, -1);
+        const collidingParent = parentSegments.find((seg) => Boolean(findBestTag(schema.tags, seg)));
+
+        if (!collidingParent && parentSegments.length > 0) {
+          let prefix = "";
+          for (const seg of parentSegments) {
+            prefix = prefix ? `${prefix}/${seg}` : seg;
+            try {
+              const existingParent =
+                typeof logseqApi?.Editor?.getPage === "function"
+                  ? await logseqApi.Editor.getPage(prefix)
+                  : null;
+              if (!existingParent) {
+                assertNotAborted(shouldAbort);
+                await writer.createPage(prefix, {}, {
+                  redirect: false,
+                  createFirstBlock: false
+                });
+              }
+            } catch (parentErr) {
+              if (isAbortError(parentErr)) throw parentErr;
+            }
+          }
+          try {
+            assertNotAborted(shouldAbort);
+            page = await writer.createPage(originalTitle, initialProps, {
+              redirect: false,
+              createFirstBlock: false
+            });
+          } catch (retryErr) {
+            if (isAbortError(retryErr)) throw retryErr;
+            const retryMsg = retryErr && retryErr.message ? retryErr.message : String(retryErr || "");
+            if (!/all parents are pages/i.test(retryMsg)) {
+              throw retryErr;
+            }
+          }
+        }
+
+        if (!page) {
+          const leaf = parts[parts.length - 1] || baseTitle;
+          const suffix = sanitizeWikiLinkText(settings.collisionSuffix || "Book") || "Book";
+          const fallbackTitle = `${leaf} (${suffix})`;
+          const reasonParent = collidingParent || parentSegments[0] || originalTitle;
+          desiredTitle = fallbackTitle;
+          stats.warnings.push(
+            `Could not create namespace page "${originalTitle}" because "${reasonParent}" is a tag (not a page) in this Logseq DB graph; created "${fallbackTitle}" instead. Use a template like "{{title}} (Book)" or a non-tag namespace.`
+          );
+          assertNotAborted(shouldAbort);
+          page = await writer.createPage(fallbackTitle, initialProps, {
+            redirect: false,
+            createFirstBlock: false
+          });
+        }
+      } else {
+        throw createErr;
+      }
+    }
     if (!schema.isDbGraph && page && cacheCtx) {
       if (Array.isArray(cacheCtx.allMdPages)) {
         cacheCtx.allMdPages.push(page);
@@ -3025,7 +3096,7 @@ async function ensureChapterBlock(
   shouldAbort,
   writer
 ) {
-  const cleanLocator = extractChapterHeading(locatorOrEntry);
+  const cleanLocator = formatter.sanitizeImportedText(extractChapterHeading(locatorOrEntry));
   if (!cleanLocator) return null;
   const norm = formatter.normalizeHeadingText(cleanLocator);
   if (!norm) return null;
@@ -4424,7 +4495,10 @@ async function syncPayloads(rawLogseqApi, payloads, settings = {}, opts = {}) {
           }
           orderedPrepared = [];
           for (const key of bucketOrder) {
-            orderedPrepared.push(...buckets.get(key).reverse());
+            const reversed = buckets.get(key).reverse();
+            for (let ri = 0; ri < reversed.length; ri++) {
+              orderedPrepared.push(reversed[ri]);
+            }
           }
         }
 

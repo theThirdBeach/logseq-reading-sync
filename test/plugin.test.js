@@ -4511,3 +4511,120 @@ test("#lrs-preview-filter filters preview items by data-book-title without losin
     globalThis.document = prevDoc;
   }
 });
+
+test("STARTER_QUERIES uses valid reading-sync-role filter and nil-safe processed? default", () => {
+  const indexSrc = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
+  assert.equal(indexSrc.includes('(= ?role "entry")'), false);
+  assert.ok(indexSrc.includes('(not= ?role "synced-child")'));
+  assert.ok(indexSrc.includes("(get ?p :processed? false)"));
+});
+
+test("preview filter preserves query across Ignore re-render and Select All toggles only visible books", async () => {
+  const listeners = new Map();
+  const root = { id: "lrs-root", innerHTML: "" };
+  const makeControl = (id, attrs = {}) => ({
+    id,
+    value: "",
+    checked: false,
+    indeterminate: false,
+    disabled: false,
+    textContent: "",
+    hidden: false,
+    style: {},
+    parentElement: null,
+    getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+    setAttribute: (k, v) => { attrs[k] = v; },
+    addEventListener: (ev, fn) => listeners.set(`${id}:${ev}`, fn),
+    removeEventListener() {},
+    focus() {}
+  });
+  const filterInput = makeControl("lrs-preview-filter");
+  const selectAll = makeControl("lrs-preview-select-all");
+  const confirmBtn = makeControl("lrs-confirm-sync-btn");
+  const totalsEl = makeControl("totals");
+  const cbAlpha = makeControl("cb-alpha", { "data-preview-book-id": "libby:book:b:1" });
+  const cbBeta = makeControl("cb-beta", { "data-preview-book-id": "libby:book:b:2" });
+  cbAlpha.checked = true;
+  cbBeta.checked = true;
+  const itemAlpha = makeControl("item-alpha", { "data-book-title": "alpha book" });
+  const itemBeta = makeControl("item-beta", { "data-book-title": "beta book" });
+  const ignoreAlpha = makeControl("ignore-alpha", { "data-ignore-book-id": "libby:book:b:1", "data-ignore-book-title": "Alpha Book" });
+
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    body: { appendChild() {} },
+    head: { appendChild() {} },
+    documentElement: { setAttribute() {} },
+    getElementById: (id) => {
+      if (id === "lrs-root") return root;
+      if (id === "lrs-preview-filter") return filterInput;
+      if (id === "lrs-preview-select-all") return selectAll;
+      if (id === "lrs-confirm-sync-btn") return confirmBtn;
+      return null;
+    },
+    querySelector: (sel) => (sel === ".lrs-preview-totals" ? totalsEl : null),
+    querySelectorAll: (sel) => {
+      if (sel === ".lrs-preview-item") return [itemAlpha, itemBeta];
+      if (sel === ".lrs-preview-checkbox") return [cbAlpha, cbBeta];
+      if (sel === ".lrs-preview-ignore-btn") return [ignoreAlpha];
+      return [];
+    },
+    createElement: () => ({ id: "", textContent: "", setAttribute() {} }),
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  try {
+    const env = createBaseMockLogseq({ grimmoryEnabled: false });
+    const rt = createRuntime({
+      logseq: env.mockLogseq,
+      registry,
+      engine,
+      ui
+    });
+    rt.start();
+
+    const makeLibby = (id, title, quote) =>
+      JSON.stringify({
+        title: { text: title, titleId: id },
+        highlights: [{ chapter: "Ch 1", quote }]
+      });
+    const j1 = makeLibby("b:1", "Alpha Book", "Alpha quote");
+    const j2 = makeLibby("b:2", "Beta Book", "Beta quote");
+    const j3 = makeLibby("b:3", "Gamma Book", "Gamma quote");
+    const j4 = makeLibby("b:4", "Delta Book", "Delta quote");
+    const j5 = makeLibby("b:5", "Epsilon Book", "Epsilon quote");
+
+    await rt.importFilesWithAdapter(
+      "libby",
+      [
+        { name: "a.json", size: j1.length, text: async () => j1 },
+        { name: "b.json", size: j2.length, text: async () => j2 },
+        { name: "c.json", size: j3.length, text: async () => j3 },
+        { name: "d.json", size: j4.length, text: async () => j4 },
+        { name: "e.json", size: j5.length, text: async () => j5 }
+      ],
+      { dryRun: true }
+    );
+
+    // Filter to "alpha" and uncheck via Select All -> ONLY Alpha is unchecked
+    filterInput.value = "alpha";
+    listeners.get("lrs-preview-filter:input")();
+    assert.equal(itemAlpha.hidden, false);
+    assert.equal(itemBeta.hidden, true);
+
+    selectAll.checked = false;
+    listeners.get("lrs-preview-select-all:change")();
+    assert.equal(cbAlpha.checked, false);
+    assert.equal(cbBeta.checked, true);
+
+    // Click Ignore on Alpha -> re-render preserves filter value in HTML
+    listeners.get("ignore-alpha:click")();
+    assert.ok(root.innerHTML.includes('id="lrs-preview-filter"'));
+    assert.ok(root.innerHTML.includes('value="alpha"'));
+
+    rt.clearTimers();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

@@ -443,3 +443,62 @@ test("parser fuzz/resilience suite: zero unexpected crashes across all file adap
   // Ensure prototype was never polluted by any fuzz input
   assert.equal(({}).polluted, undefined);
 });
+
+test("generic-json matches docs/architecture.md schemas: book.url, target.meta, and top-level W3C Annotation array", async () => {
+  const genericJson = (await import("../src/adapters/generic-json.js")).default;
+
+  // 1. Normalized JSON v1 with book.url alias
+  const v1Text = JSON.stringify({
+    schemaVersion: 1,
+    payloads: [
+      {
+        book: {
+          sourceId: "custom-fetcher",
+          externalBookId: "isbn:9780140449334",
+          title: "Meditations",
+          authors: ["Marcus Aurelius"],
+          year: "180",
+          isbn: "9780140449334",
+          url: "https://books.example.com/books/meditations"
+        },
+        entries: [
+          {
+            sourceId: "custom-fetcher",
+            syncId: "custom-fetcher:HIGHLIGHT:ch4-001",
+            entryType: "HIGHLIGHT",
+            text: "You have power over your mind - not outside events.",
+            note: "Focus on what I can control."
+          }
+        ]
+      }
+    ]
+  });
+  assert.equal(genericJson.canHandleFile("doc-v1.json", v1Text), true);
+  const v1Res = await genericJson.fetch({ fileName: "doc-v1.json", fileText: v1Text, settings: {} });
+  assert.equal(v1Res.length, 1);
+  assert.equal(v1Res[0].book.externalUrl, "https://books.example.com/books/meditations");
+
+  // 2. Top-level W3C Annotation array with target.meta
+  const w3cArrayText = JSON.stringify([
+    {
+      "@context": "http://www.w3.org/ns/anno.jsonld",
+      type: "Annotation",
+      id: "https://books.example.com/annotations/123",
+      motivation: "highlighting",
+      created: "2026-12-20T10:15:00Z",
+      body: [{ type: "TextualBody", value: "Focus on what I can control.", purpose: "commenting" }],
+      target: {
+        source: "https://books.example.com/books/meditations",
+        meta: { title: "Meditations", authors: ["Marcus Aurelius"] },
+        selector: [{ type: "TextQuoteSelector", exact: "You have power over your mind." }]
+      }
+    }
+  ]);
+  assert.equal(genericJson.canHandleFile("annotations.jsonld", w3cArrayText), true);
+  const w3cRes = await genericJson.fetch({ fileName: "annotations.jsonld", fileText: w3cArrayText, settings: {} });
+  assert.equal(w3cRes.length, 1);
+  assert.equal(w3cRes[0].book.title, "Meditations");
+  assert.deepEqual(w3cRes[0].book.authors, ["Marcus Aurelius"]);
+  assert.equal(w3cRes[0].entries[0].text, "You have power over your mind.");
+  assert.equal(w3cRes[0].entries[0].note, "Focus on what I can control.");
+});

@@ -443,3 +443,56 @@ test("formatEntryBlocks sanitizes text, note, and locator across layouts", () =>
   assert.equal(flat.parentText.includes("javascript:"), false);
   assert.equal(flat.parentText.includes("data:"), false);
 });
+
+test("sanitizeImportedText closes angle-bracket, entity, autolink, ref-link, NBSP, query directive, and http-url-ref bypasses", () => {
+  // Angle-bracket wrapped target inside markdown link
+  assert.equal(
+    formatter.sanitizeImportedText("[x](<javascript:alert(1)>)"),
+    "[x](#blocked-unsafe-link)"
+  );
+  // HTML entity encoded colon
+  assert.equal(
+    formatter.sanitizeImportedText("[x](javascript&#58;alert(1))"),
+    "[x](#blocked-unsafe-link)"
+  );
+  assert.equal(
+    formatter.sanitizeImportedText("[x](javascript&#x3a;alert(1))"),
+    "[x](#blocked-unsafe-link)"
+  );
+  // NBSP leading whitespace
+  assert.equal(
+    formatter.sanitizeImportedText("[x](\u00a0javascript:alert(1))"),
+    "[x](#blocked-unsafe-link)"
+  );
+  // Standalone autolink
+  assert.equal(
+    formatter.sanitizeImportedText("Visit <javascript:alert(1)> or <data:text/html,hi>"),
+    "Visit #blocked-unsafe-link or #blocked-unsafe-link"
+  );
+  // Reference-link definition
+  assert.equal(
+    formatter.sanitizeImportedText("[ref]: javascript:alert(1)"),
+    "[ref]: #blocked-unsafe-link"
+  );
+  // Logseq query directives
+  const queryBlocked = formatter.sanitizeImportedText("#+BEGIN_QUERY\n{:title \"x\"}\n#+END_QUERY");
+  assert.equal(queryBlocked.includes("#+BEGIN_QUERY"), false);
+  assert.equal(queryBlocked.includes("#+END_QUERY"), false);
+  // Block ref inside https URL target
+  const urlRef = formatter.sanitizeImportedText("[x](https://example.com/((uuid-secret)))");
+  assert.equal(urlRef.includes("(("), false);
+  assert.equal(urlRef.includes("uuid-secret))"), false);
+  // Safe sourceTitle macro/ref neutralization
+  const safeBlocks = formatter.formatEntryBlocks(
+    model.normalizeEntry({
+      sourceId: "kindle",
+      syncId: "kindle:H:src1",
+      entryType: "HIGHLIGHT",
+      text: "Good quote",
+      note: "Good note"
+    }),
+    { entryLayout: "note-first", includeSourceLink: true, sourceTitle: "Book {{embed ((secret))}}" }
+  );
+  assert.equal(safeBlocks.childText.includes("{{"), false);
+  assert.equal(safeBlocks.childText.includes("(("), false);
+});
