@@ -1,0 +1,233 @@
+{
+  "server": "https://readwise.io",
+  "endpoint": "/api/v2/export/",
+  "recordedAt": "2026-12-27T00:00:00Z",
+  "pages": [
+    {
+      "count": 2,
+      "nextPageCursor": "21049821",
+      "results": [
+        {
+          "user_book_id": 40101,
+          "is_deleted": false,
+          "title": "Thinking in Systems",
+          "author": "Donella H. Meadows",
+          "readable_title": "Thinking in Systems: A Primer",
+          "source": "kindle",
+          "cover_image_url": "https://images.example.com/covers/thinking-in-systems.jpg",
+          "unique_url": "https://readwise.io/bookreview/40101",
+          "book_tags": [
+            {
+              "id": 9101,
+              "name": "systems-thinking"
+            }
+          ],
+          "category": "books",
+          "document_note": "Foundational systems dynamics primer.",
+          "summary": "",
+          "readwise_url": "https://readwise.io/bookreview/40101",
+          "source_url": null,
+          "external_id": null,
+          "asin": "B005VSRFEA",
+          "isbn": "9781603580557",
+          "highlights": [
+            {
+              "id": 880101,
+              "text": "A system must consist of three kinds of things: elements, interconnections, and a function or purpose.",
+              "location": 142,
+              "location_type": "order",
+              "note": "Core definition of any system.",
+              "color": "yellow",
+              "highlighted_at": "2026-11-10T09:15:00Z",
+              "created_at": "2026-11-10T09:16:00Z",
+              "updated": "2026-11-10T09:20:00Z",
+              "external_id": "kl-142",
+              "end_location": null,
+              "url": null,
+              "book_id": 40101,
+              "tags": [
+                {
+                  "id": 7001,
+                  "name": "definition"
+                }
+              ],
+              "is_favorite": true,
+              "is_discard": false,
+              "readwise_url": "https://readwise.io/open/880101"
+            },
+            {
+              "id": 880102,
+              "text": "Purposes are deduced from behavior, not from rhetoric or stated goals.",
+              "location": 14,
+              "location_type": "page",
+              "note": "",
+              "color": "blue",
+              "highlighted_at": "2026-11-10T09:30:00Z",
+              "created_at": "2026-11-10T09:31:00Z",
+              "updated": "2026-11-10T09:31:00Z",
+              "external_id": "pg-14",
+              "end_location": null,
+              "url": null,
+              "book_id": 40101,
+              "tags": [],
+              "is_favorite": false,
+              "is_discard": false,
+              "readwise_url": "https://readwise.io/open/880102"
+            }
+          ]
+        },
+        {
+          "user_book_id": 40102,
+          "is_deleted": false,
+          "title": "Parse, Don't Validate",
+          "author": "Alexis King",
+          "readable_title": "Parse, Don't Validate",
+          "source": "reader",
+          "cover_image_url": "",
+          "unique_url": "https://lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/",
+          "book_tags": [
+            {
+              "id": 9102,
+              "name": "type-safety"
+            }
+          ],
+          "category": "articles",
+          "document_note": "",
+          "summary": "Type-driven design essay.",
+          "readwise_url": "https://readwise.io/bookreview/40102",
+          "source_url": "https://lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/",
+          "external_id": "rw-reader-40102",
+          "asin": null,
+          "isbn": null,
+          "highlights": [
+            {
+              "id": 880201,
+              "text": "Consider the difference between validation and parsing: validation checks a property and forgets it, while parsing preserves that knowledge in a structured representation.",
+              "location": 3,
+              "location_type": "order",
+              "note": "Matches src/model.js normalizeBook and normalizeEntry.",
+              "color": "green",
+              "highlighted_at": "2026-11-15T16:40:00Z",
+              "created_at": "2026-11-15T16:40:05Z",
+              "updated": "2026-11-15T16:42:00Z",
+              "external_id": null,
+              "end_location": null,
+              "url": "https://lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/",
+              "book_id": 40102,
+              "tags": [
+                {
+                  "id": 7002,
+                  "name": "architecture"
+                }
+              ],
+              "is_favorite": true,
+              "is_discard": false,
+              "readwise_url": "https://readwise.io/open/880201"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "count": 2,
+      "nextPageCursor": null,
+      "results": [
+        {
+          "user_book_id": 40103,
+          "is_deleted": false,
+          "title": "How Complex Systems Fail",
+          "author": "Richard I. Cook",
+          "readable_title": "How Complex Systems Fail",
+          "source": "supplementals",
+          "cover_image_url": "",
+          "unique_url": "https://how.complexsystems.fail/",
+          "book_tags": [],
+          "category": "supplementals",
+          "document_note": "",
+          "summary": "",
+          "readwise_url": "https://readwise.io/bookreview/40103",
+          "source_url": "https://how.complexsystems.fail/",
+          "external_id": null,
+          "asin": null,
+          "isbn": null,
+          "highlights": [
+            {
+              "id": 880301,
+              "text": "Catastrophe requires multiple failures — single point failures are not enough.",
+              "location": 7,
+              "location_type": "page",
+              "note": "Defense in depth for non-destructive sync.",
+              "color": "orange",
+              "highlighted_at": "2026-11-20T11:00:00Z",
+              "created_at": "2026-11-20T11:00:00Z",
+              "updated": "2026-11-20T11:05:00Z",
+              "external_id": null,
+              "end_location": null,
+              "url": null,
+              "book_id": 40103,
+              "tags": [
+                {
+                  "id": 7003,
+                  "name": "resilience"
+                }
+              ],
+              "is_favorite": false,
+              "is_discard": false,
+              "readwise_url": "https://readwise.io/open/880301"
+            }
+          ]
+        },
+        {
+          "user_book_id": 40104,
+          "is_deleted": false,
+          "title": "Local-First Software in Practice",
+          "author": "Software Unscripted",
+          "readable_title": "Local-First Software in Practice",
+          "source": "snipd",
+          "cover_image_url": "",
+          "unique_url": "https://podcasts.example.com/episodes/local-first",
+          "book_tags": [
+            {
+              "id": 9104,
+              "name": "local-first"
+            }
+          ],
+          "category": "podcasts",
+          "document_note": "",
+          "summary": "",
+          "readwise_url": "https://readwise.io/bookreview/40104",
+          "source_url": "https://podcasts.example.com/episodes/local-first",
+          "external_id": "ep-40104",
+          "asin": null,
+          "isbn": null,
+          "highlights": [
+            {
+              "id": 880401,
+              "text": "When your data lives on your own machine in open formats, tools remain useful decades after cloud services shut down.",
+              "location": 785,
+              "location_type": "time_offset",
+              "note": "Timestamped podcast snip.",
+              "color": "pink",
+              "highlighted_at": "2026-12-01T18:25:00Z",
+              "created_at": "2026-12-01T18:25:10Z",
+              "updated": "2026-12-01T18:26:00Z",
+              "external_id": "snip-785",
+              "end_location": 812,
+              "url": "https://podcasts.example.com/episodes/local-first#t=785",
+              "book_id": 40104,
+              "tags": [
+                {
+                  "id": 7004,
+                  "name": "longevity"
+                }
+              ],
+              "is_favorite": true,
+              "is_discard": false,
+              "readwise_url": "https://readwise.io/open/880401"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

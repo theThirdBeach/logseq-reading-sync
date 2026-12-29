@@ -43,6 +43,8 @@
     "test:coverage": "node --test --experimental-test-coverage test/*.test.js",
     "test:real-graph": "node --test test/e2e/real-logseq-graph.test.js",
     "test:e2e:electron": "node --test test/e2e/electron-feature-matrix.test.js",
+    "test:e2e:markdown": "node --test test/e2e/real-markdown-app.test.js",
+    "test:containers": "node --test test/e2e/live-containers.test.js",
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.js"
   },

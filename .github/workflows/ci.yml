@@ -61,8 +61,8 @@ jobs:
               console.error("ERROR: Could not parse coverage percentages from:", summaryLine);
               process.exit(1);
             }
-            const MIN_LINES = 85;
-            const MIN_BRANCHES = 70;
+            const MIN_LINES = 92;
+            const MIN_BRANCHES = 85;
             console.log(`Coverage summary: lines=${linePct.toFixed(2)}% (min ${MIN_LINES}%), branches=${branchPct.toFixed(2)}% (min ${MIN_BRANCHES}%)`);
             let failed = false;
             if (linePct < MIN_LINES) {

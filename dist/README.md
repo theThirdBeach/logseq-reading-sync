@@ -1,6 +1,7 @@
 # Reading Sync for Logseq
 
 [![CI](https://github.com/theThirdBeach/logseq-reading-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/theThirdBeach/logseq-reading-sync/actions/workflows/ci.yml)
+[![Markdown E2E](https://github.com/theThirdBeach/logseq-reading-sync/actions/workflows/e2e-markdown.yml/badge.svg)](https://github.com/theThirdBeach/logseq-reading-sync/actions/workflows/e2e-markdown.yml)
 [![Release](https://img.shields.io/github/v/release/theThirdBeach/logseq-reading-sync)](https://github.com/theThirdBeach/logseq-reading-sync/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
@@ -87,15 +88,23 @@ Then enable **Developer mode** in Logseq and load the generated `dist/` folder v
 
 ---
 
-## DB vs. Markdown Graph Comparison
+## DB-First Support Policy & Graph Comparison
+
+Reading Sync follows an explicit **DB-First Support Policy**:
+
+- **Logseq DB graphs (Primary Target):** All new schema, tagging, query, and UX capabilities target Logseq DB graphs first — including typed properties (`Author`, `Year`, `URL`, `Citation`, `Status`, `ISBN`), `#Book` and `#Quote` classes, auto-created metadata properties (`createMissingMetadataProperties`) and highlight color tags (`createMissingColorTags`), DB tag-namespace collision guards (automatically falling back to `Title (Tag)` if a `Tag/{{title}}` page template collides with a DB tag), and progressive settings disclosure (`showAdvancedSettings`).
+- **Logseq Markdown graphs (Stable / Frozen for Compatibility):** Classic file-based Markdown support is kept stable and feature-frozen for compatibility rather than receiving DB-only class features. Markdown graphs are continuously verified in CI against the real classic **Logseq Desktop `0.10.9`** application ([`.github/workflows/e2e-markdown.yml`](./.github/workflows/e2e-markdown.yml)) to guarantee safe `.md` disk writes, pre-block preservation, idempotent `reading-sync-*` properties, local-edit protection, and tombstones.
 
 Reading Sync detects your active graph type automatically and routes all graph operations through a dedicated abstraction layer.
 
-| Aspect | Logseq DB Graph (Primary) | Logseq Markdown Graph |
+| Aspect | Logseq DB Graph (Primary) | Logseq Markdown Graph (Compatibility) |
 | :--- | :--- | :--- |
+| **Support tier** | **Primary** — receives all new capabilities | **Stable / Frozen** — CI-tested in Logseq `0.10.9` |
 | **Storage format** | Built-in SQLite/DataScript database | Local `.md` files |
 | **Book tag & metadata** | Typed `#Book` tag & properties (`Author`, `Year`, `URL`, `ISBN`, etc.) | Page properties (`author::`, `year::`, `url::`, `isbn::`, etc.) |
 | **`#Quote` style mode** | Attaches `#Quote` tag + typed `Location` & `Source` properties (when present) | Adds inline `#Quote`, `location::`, and `source::` properties |
+| **Highlight color tags** | Attaches `#Tag` classes & optionally auto-creates missing tags (`createMissingColorTags`) | Appends inline `#Tag` markers mapped via `colorTagMap` |
+| **Tag-namespace guard** | Detects `Tag/{{title}}` collisions with DB `#Tag` entities and falls back safely | Allows standard `Folder/Title` namespace hierarchies |
 | **Hidden tracking fields** | Stored as DB properties (`reading-sync-*`) | Stored as block properties; hide them via `logseq/config.edn` (see below) |
 | **Duplicate / edit safety** | Identical `reading-sync-id` & content hash protection | Identical `reading-sync-id` & content hash protection |
 | **Multi-author fallback** | Safely uses first author if DB `Author` property is single-value | Writes comma/link list on the page |
@@ -136,19 +145,39 @@ Read the full disclosure in [docs/privacy.md](./docs/privacy.md).
 
 ## Starter Logseq Queries
 
-Paste any of these into a Logseq page or dashboard (adjust tag/property names if you customized them under **Settings → Logseq Property Mapping**).
+Paste any of these into a Logseq page or dashboard (adjust tag/property names if you customized them under **Settings → Logseq Property Mapping**, with **Show advanced settings** enabled when customizing advanced property names). **Logseq DB queries are listed first** per the DB-First Support Policy, followed by classic Markdown queries.
 
-### All Synced Books (Logseq DB)
+### 1. All Synced Books — Datalog (Logseq DB)
+```clojure
+#+BEGIN_QUERY
+{:title "All Synced Books (DB)"
+ :query [:find (pull ?p [*])
+         :where
+         [?t :block/title "Book"]
+         [?p :block/tags ?t]]}
+#+END_QUERY
+```
+
+### 2. Unreviewed Synced Quotes — Datalog (Logseq DB, `#Quote` style)
+```clojure
+#+BEGIN_QUERY
+{:title "Synced Quotes (DB)"
+ :query [:find (pull ?b [*])
+         :where
+         [?t :block/title "Quote"]
+         [?b :block/tags ?t]]}
+#+END_QUERY
+```
+
+### 3. Simple Tag Queries (Logseq DB)
 ```clojure
 {{query (page-tags #Book)}}
 ```
-
-### All Synced Quotes (Logseq DB, when using `#Quote` style)
 ```clojure
 {{query (and #Quote (property :Source))}}
 ```
 
-### Recent Synced Highlights (Markdown & Datalog)
+### 4. Recent Synced Highlights (Markdown Compatibility)
 ```clojure
 #+BEGIN_QUERY
 {:title "Recent Reading Sync Highlights"
@@ -162,7 +191,7 @@ Paste any of these into a Logseq page or dashboard (adjust tag/property names if
 #+END_QUERY
 ```
 
-### Unreviewed Highlights (Markdown, with `Processed?` property enabled)
+### 5. Unreviewed Highlights (Markdown Compatibility, with `Processed?` property enabled)
 ```clojure
 #+BEGIN_QUERY
 {:title "Unreviewed Highlights"

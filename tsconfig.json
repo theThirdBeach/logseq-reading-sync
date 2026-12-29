@@ -15,6 +15,8 @@
     "src/auth-store.js",
     "src/adapters/registry.js",
     "src/adapters/http.js",
-    "src/graph-writer.js"
+    "src/graph-writer.js",
+    "src/engine/constants.js",
+    "src/engine/proxy.js"
   ]
 }

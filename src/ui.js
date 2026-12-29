@@ -435,18 +435,24 @@ function renderFilesTabPanel(state, fileAdapters, activeTab, busy) {
 function renderServerCard(adapter, busy) {
   const id = escapeHtml(adapter.id);
   const name = adapter.name || adapter.id || "Server";
-  const isExpired = adapter.sessionExpired === true;
-  const dotClass = isExpired ? "lrs-status-dot lrs-status-dot-warn" : "lrs-status-dot lrs-status-dot-ok";
-  const authPillClass = isExpired
-    ? "lrs-server-auth-pill lrs-server-auth-pill-warn"
-    : "lrs-server-auth-pill";
+  const isPaused = adapter.paused === true && !adapter.configured;
+  const isExpired = !isPaused && adapter.sessionExpired === true;
+  const dotClass =
+    isExpired || isPaused
+      ? "lrs-status-dot lrs-status-dot-warn"
+      : "lrs-status-dot lrs-status-dot-ok";
+  const authPillClass =
+    isExpired || isPaused
+      ? "lrs-server-auth-pill lrs-server-auth-pill-warn"
+      : "lrs-server-auth-pill";
 
   const metaParts = [];
   if (adapter.connectionLabel) {
     metaParts.push(`<span class="lrs-server-card-meta">${escapeHtml(adapter.connectionLabel)}</span>`);
   }
-  if (adapter.authStatusLabel) {
-    metaParts.push(`<span class="${authPillClass}">${escapeHtml(adapter.authStatusLabel)}</span>`);
+  const authLabel = adapter.authStatusLabel || (isPaused ? "Paused" : "");
+  if (authLabel) {
+    metaParts.push(`<span class="${authPillClass}">${escapeHtml(authLabel)}</span>`);
   }
 
   const rawStability =
@@ -468,6 +474,31 @@ function renderServerCard(adapter, busy) {
       : "";
   const nameTitleAttr = stabilityPillHtml ? "" : tooltipAttr;
 
+  if (isPaused) {
+    return `
+      <div class="lrs-server-card lrs-server-card-paused" data-server-card-id="${id}">
+        <div class="lrs-server-card-header">
+          <div class="lrs-server-card-title-row">
+            <span class="${dotClass}" aria-hidden="true"></span>
+            <span class="lrs-server-card-name"${nameTitleAttr}>${escapeHtml(name)}</span>
+            ${stabilityPillHtml}
+          </div>
+          ${metaParts.length > 0 ? `<div class="lrs-server-card-sub">${metaParts.join("")}</div>` : ""}
+        </div>
+        <button
+          type="button"
+          class="lrs-btn lrs-btn-primary"
+          data-pause-adapter-id="${id}"
+          ${busy ? "disabled" : ""}
+        >${escapeHtml(`Resume ${name}`)}</button>
+        <div class="lrs-server-card-actions">
+          <button type="button" class="lrs-btn lrs-btn-subtle" data-setup-adapter-id="${id}" ${busy ? "disabled" : ""}>Update Login</button>
+          <button type="button" class="lrs-btn lrs-btn-subtle" data-signout-adapter-id="${id}" ${busy ? "disabled" : ""}>Sign Out</button>
+        </div>
+      </div>
+    `;
+  }
+
   const expiredBanner = isExpired
     ? `
       <div class="lrs-server-expired" role="alert">
@@ -481,6 +512,16 @@ function renderServerCard(adapter, busy) {
       </div>
     `
     : "";
+
+  const pauseBtn = `
+    <button
+      type="button"
+      class="lrs-btn lrs-btn-subtle lrs-server-resync-btn"
+      data-pause-adapter-id="${id}"
+      title="Temporarily pause syncing for this server without signing out."
+      ${busy ? "disabled" : ""}
+    >Pause</button>
+  `;
 
   const fullResyncBtn =
     adapter.hasCursor === true
@@ -518,7 +559,10 @@ function renderServerCard(adapter, busy) {
         <button type="button" class="lrs-btn lrs-btn-subtle" data-setup-adapter-id="${id}" ${busy ? "disabled" : ""}>Update Login</button>
         <button type="button" class="lrs-btn lrs-btn-subtle" data-signout-adapter-id="${id}" ${busy ? "disabled" : ""}>Sign Out</button>
       </div>
-      ${fullResyncBtn}
+      <div class="lrs-server-card-extra">
+        ${pauseBtn}
+        ${fullResyncBtn}
+      </div>
     </div>
   `;
 }
@@ -570,17 +614,19 @@ function renderConnectServerCard(state, remoteAdapters, configuredRemotes, uncon
 
 function renderServerTabPanel(state, remoteAdapters, configuredRemotes, activeTab, busy, showQuickSetup) {
   const isHidden = activeTab !== "server";
-  const unconnectedRemotes = remoteAdapters.filter((a) => a && !a.configured);
+  const pausedRemotes = remoteAdapters.filter((a) => a && !a.configured && a.paused);
+  const activeOrPausedRemotes = [...configuredRemotes, ...pausedRemotes];
+  const unconnectedRemotes = remoteAdapters.filter((a) => a && !a.configured && !a.paused);
   const autoSyncNotice = state && state.autoSyncNotice ? String(state.autoSyncNotice) : "";
 
   const noticeHtml = autoSyncNotice
     ? `<div class="lrs-autosync-pill">${escapeHtml(autoSyncNotice)}</div>`
     : "";
-  const cardsHtml = configuredRemotes.map((adapter) => renderServerCard(adapter, busy)).join("");
+  const cardsHtml = activeOrPausedRemotes.map((adapter) => renderServerCard(adapter, busy)).join("");
   const connectHtml = renderConnectServerCard(
     state,
     remoteAdapters,
-    configuredRemotes,
+    activeOrPausedRemotes,
     unconnectedRemotes,
     busy,
     showQuickSetup
@@ -795,6 +841,16 @@ function renderPreviewSchema(report) {
   if (!report || typeof report !== "object") return "";
   const missingProps = Array.isArray(report.missingProperties) ? report.missingProperties : [];
   const matchedProps = Array.isArray(report.matchedProperties) ? report.matchedProperties : [];
+  const willCreateColorTags = Array.isArray(report.willCreateColorTags)
+    ? report.willCreateColorTags.filter(Boolean)
+    : [];
+  const missingColorTags = Array.isArray(report.missingColorTags)
+    ? report.missingColorTags.filter(Boolean)
+    : [];
+  const templateCollision =
+    report.templateTagCollision && typeof report.templateTagCollision === "object"
+      ? report.templateTagCollision
+      : null;
 
   if (!report.isDbGraph) {
     return `<div class="lrs-badges"><span class="lrs-badge lrs-badge-ok">Markdown graph</span></div>`;
@@ -804,6 +860,8 @@ function renderPreviewSchema(report) {
   const summaryTokens = [];
   const hasBookTagWarning = Boolean(report.bookTag && !report.matchedBookTag);
   let hasSkippedOptionalProps = false;
+  let hasMissingColorTags = false;
+  let hasExpandedNotice = false;
 
   if (report.bookTag) {
     const cls = report.matchedBookTag ? "lrs-badge-ok" : "lrs-badge-warn";
@@ -834,6 +892,36 @@ function renderPreviewSchema(report) {
     badges.push(`<span class="lrs-badge lrs-badge-ok">${escapeHtml(sourcePropertyName)}</span>`);
     summaryTokens.push(sourcePropertyName);
   }
+  if (willCreateColorTags.length > 0) {
+    hasExpandedNotice = true;
+    const formatted = willCreateColorTags
+      .map((t) => `#${String(t).replace(/^#+/, "")}`)
+      .join(", ");
+    badges.push(
+      `<span class="lrs-badge lrs-badge-ok">Color tags to create: ${escapeHtml(formatted)}</span>`
+    );
+  } else if (missingColorTags.length > 0) {
+    hasSkippedOptionalProps = true;
+    hasMissingColorTags = true;
+    const formatted = missingColorTags
+      .map((t) => `#${String(t).replace(/^#+/, "")}`)
+      .join(", ");
+    badges.push(
+      `<span class="lrs-badge lrs-badge-warn">Missing color tags (skipped): ${escapeHtml(
+        formatted
+      )}</span>`
+    );
+  }
+  if (templateCollision) {
+    hasExpandedNotice = true;
+    const seg = String(templateCollision.parentSegment || report.bookTag || "Book");
+    const suggested = String(templateCollision.suggestedTemplate || "{{title}} (Book)");
+    badges.push(
+      `<span class="lrs-badge lrs-badge-warn">Template namespace "${escapeHtml(
+        seg
+      )}/" conflicts with #${escapeHtml(seg)} tag (will use "${escapeHtml(suggested)}")</span>`
+    );
+  }
   if (missingProps.length > 0) {
     hasSkippedOptionalProps = true;
     badges.push(
@@ -845,7 +933,7 @@ function renderPreviewSchema(report) {
 
   if (badges.length === 0) return "";
 
-  if (!hasSkippedOptionalProps && !hasBookTagWarning) {
+  if (!hasSkippedOptionalProps && !hasBookTagWarning && !hasExpandedNotice) {
     const summaryText = summaryTokens.length > 0 ? summaryTokens.join(", ") : `${badges.length} matched`;
     return `
       <details class="lrs-schema-details">
@@ -855,9 +943,14 @@ function renderPreviewSchema(report) {
     `;
   }
 
-  const helperHtml = hasSkippedOptionalProps
-    ? `<div class="lrs-helper">To fill these automatically, turn on 'Create missing metadata properties' under Settings → Logseq Property Mapping.</div>`
-    : "";
+  let helperHtml = "";
+  if (missingProps.length > 0 && hasMissingColorTags) {
+    helperHtml = `<div class="lrs-helper">To create these automatically, turn on 'Create missing metadata properties' and 'Create missing highlight color tags' under Settings → Logseq Property Mapping.</div>`;
+  } else if (hasMissingColorTags) {
+    helperHtml = `<div class="lrs-helper">To create these automatically, turn on 'Create missing highlight color tags' under Settings → Logseq Property Mapping.</div>`;
+  } else if (hasSkippedOptionalProps) {
+    helperHtml = `<div class="lrs-helper">To fill these automatically, turn on 'Create missing metadata properties' under Settings → Logseq Property Mapping.</div>`;
+  }
 
   return `
     <div class="lrs-badges">${badges.join("")}</div>
@@ -971,19 +1064,28 @@ function renderPreviewCard(preview, state, busy) {
           busy ? escapeHtml(busyConfirmLabel) : escapeHtml(confirmText)
         }</button>`
       : "";
+  const emptyNoticeHtml =
+    actionableNoteCount === 0
+      ? `<div class="lrs-preview-empty" id="lrs-preview-empty">Nothing new to import — everything selected is already up to date in Logseq.</div>`
+      : "";
+  const dismissBtnHtml =
+    actionableNoteCount > 0
+      ? `<button type="button" class="lrs-btn" id="lrs-preview-dismiss-btn" aria-label="Discard preview" ${busy ? "disabled" : ""}>Discard Preview</button>`
+      : `<button type="button" class="lrs-btn lrs-btn-primary" id="lrs-preview-dismiss-btn" aria-label="Discard preview" ${busy ? "disabled" : ""}>Done</button>`;
 
   return `
     <div class="lrs-preview" id="lrs-preview-card">
       <div class="lrs-preview-banner">Preview Only — Nothing has been written to Logseq yet</div>
       <div class="lrs-preview-context">${escapeHtml(contextParts.join(" · "))}</div>
       <div class="lrs-preview-totals">${escapeHtml(impactText)}</div>
+      ${emptyNoticeHtml}
       ${schemaHtml}
       ${samplesHtml}
       ${selectAllHtml}
       ${filterInputHtml}
       ${bookRows}
       <div class="lrs-preview-footer">
-        <button type="button" class="lrs-btn" id="lrs-preview-dismiss-btn" aria-label="Discard preview" ${busy ? "disabled" : ""}>Discard Preview</button>
+        ${dismissBtnHtml}
         ${primaryBtn}
       </div>
     </div>
@@ -1642,6 +1744,10 @@ function getIframeStyles() {
       grid-template-columns: 1fr 1fr;
       gap: 5px;
     }
+    .lrs-server-card-extra {
+      display: flex;
+      gap: 5px;
+    }
     .lrs-server-resync-btn {
       font-size: 11.5px;
       padding: 5px 8px;
@@ -1912,6 +2018,15 @@ function getIframeStyles() {
       font-size: 12.5px;
       font-weight: 600;
       color: var(--lrs-fg);
+      line-height: 1.35;
+    }
+    .lrs-preview-empty {
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--lrs-success-border);
+      background: var(--lrs-success-bg);
+      color: var(--lrs-success-fg);
+      font-size: 12px;
       line-height: 1.35;
     }
     .lrs-schema-details {

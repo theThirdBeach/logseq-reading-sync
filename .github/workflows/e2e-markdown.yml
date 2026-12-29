@@ -1,0 +1,76 @@
+name: E2E Classic Markdown App (Logseq 0.10.9)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+    paths:
+      - "src/**"
+      - "index.js"
+      - "scripts/**"
+      - "test/e2e/**"
+      - ".github/workflows/e2e-markdown.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  markdown-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Cache classic Logseq 0.10.9 Linux binary
+        id: cache-logseq
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4
+        with:
+          path: /tmp/logseq-0.10.9
+          key: logseq-linux-x64-0.10.9-v1
+
+      - name: Download and extract Logseq 0.10.9 on cache miss
+        if: steps.cache-logseq.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/logseq-0.10.9
+          curl -fsSL -o /tmp/Logseq-linux-x64-0.10.9.zip \
+            "https://github.com/logseq/logseq/releases/download/0.10.9/Logseq-linux-x64-0.10.9.zip"
+          unzip -q /tmp/Logseq-linux-x64-0.10.9.zip -d /tmp/logseq-0.10.9
+          rm -f /tmp/Logseq-linux-x64-0.10.9.zip
+          chmod +x /tmp/logseq-0.10.9/Logseq-linux-x64/Logseq
+
+      - name: Install Xvfb and Electron runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            libgtk-3-0 \
+            libnss3 \
+            libgbm1 \
+            libxss1 \
+            libatk-bridge2.0-0 \
+            libdrm2 \
+            libxcomposite1 \
+            libxdamage1 \
+            libxrandr2
+          sudo apt-get install -y --no-install-recommends libasound2t64 || \
+            sudo apt-get install -y --no-install-recommends libasound2
+
+      - name: Install dependencies and build plugin
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+
+      - name: Run real Logseq 0.10.9 Markdown graph E2E suite
+        run: |
+          xvfb-run -a env LOGSEQ_MD_BIN=/tmp/logseq-0.10.9/Logseq-linux-x64/Logseq \
+            node --test test/e2e/real-markdown-app.test.js

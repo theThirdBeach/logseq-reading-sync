@@ -14,6 +14,7 @@ import moonreader from "../src/adapters/moonreader.js";
 import libby from "../src/adapters/libby.js";
 import genericJson from "../src/adapters/generic-json.js";
 import readwiseCsv from "../src/adapters/readwise-csv.js";
+import readwise from "../src/adapters/readwise.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(__dirname, "fixtures");
@@ -501,4 +502,62 @@ test("generic-json matches docs/architecture.md schemas: book.url, target.meta, 
   assert.deepEqual(w3cRes[0].book.authors, ["Marcus Aurelius"]);
   assert.equal(w3cRes[0].entries[0].text, "You have power over your mind.");
   assert.equal(w3cRes[0].entries[0].note, "Focus on what I can control.");
+});
+
+test("recorded Readwise API v2 fixtures (auth-204 + paginated export-v2) authenticate and normalize cleanly", async () => {
+  const authFixture = JSON.parse(readFixture("readwise/auth-204.json"));
+  const exportFixture = JSON.parse(readFixture("readwise/export-v2.json"));
+  assert.equal(authFixture.status, 204);
+  assert.equal(Array.isArray(exportFixture.pages), true);
+  assert.equal(exportFixture.pages.length, 2);
+
+  const mockFetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    assert.equal(init.headers && init.headers.Authorization, "Token rw-recorded-token");
+    if (parsed.pathname === authFixture.endpoint) {
+      return new Response(null, {
+        status: authFixture.status,
+        statusText: authFixture.statusText
+      });
+    }
+    if (parsed.pathname === exportFixture.endpoint) {
+      const pageCursor = parsed.searchParams.get("pageCursor");
+      const page = pageCursor
+        ? exportFixture.pages[1]
+        : exportFixture.pages[0];
+      return new Response(JSON.stringify(page), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  const signInRes = await readwise.signIn({
+    credentials: { apiToken: "rw-recorded-token" },
+    settings: {},
+    fetchFn: mockFetch
+  });
+  assert.equal(signInRes.ok, true);
+  assert.equal(signInRes.session.apiToken, "rw-recorded-token");
+
+  const envelope = await readwise.fetch({
+    settings: { readwiseEnabled: true, readwiseIncludeCategories: "all" },
+    session: signInRes.session,
+    fetchFn: mockFetch
+  });
+  const payloads = Array.isArray(envelope) ? envelope : envelope.payloads;
+  assert.equal(payloads.length, 4);
+  assertNormalizedPayloads(payloads, "readwise/export-v2.json");
+
+  const titles = payloads.map((p) => p.book.title);
+  assert.deepEqual(titles, [
+    "Thinking in Systems",
+    "Parse, Don't Validate",
+    "How Complex Systems Fail",
+    "Local-First Software in Practice"
+  ]);
+  assert.equal(payloads[0].book.isbn, "9781603580557");
+  // Time-offset podcast snip formats cleanly as seconds locator
+  assert.equal(payloads[3].entries[0].locator, "785s");
 });

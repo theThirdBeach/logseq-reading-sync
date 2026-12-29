@@ -9536,7 +9536,7 @@ ${clean}`;
     };
   }
 
-  // src/sync-engine.js
+  // src/engine/constants.js
   var PROP_SYNC_ID = "reading-sync-id";
   var PROP_CONTENT_HASH = "reading-sync-hash";
   var PROP_RENDERED_HASH = "reading-sync-rendered-hash";
@@ -9562,6 +9562,226 @@ ${clean}`;
   var MAX_SAMPLE_NOTES = 3;
   var MAX_SAMPLE_TEXT_LEN = 240;
   var MAX_CREATED_BLOCKS = 500;
+  var SOURCE_DISPLAY_NAMES = Object.assign(/* @__PURE__ */ Object.create(null), {
+    grimmory: "Grimmory",
+    libby: "Libby",
+    kindle: "Kindle",
+    kobo: "Kobo",
+    readwise: "Readwise",
+    kavita: "Kavita",
+    wallabag: "Wallabag",
+    karakeep: "Karakeep",
+    webdav: "WebDAV"
+  });
+  var BARE_PERCENT_RE = /^\d+(?:\.\d+)?%$/;
+  var STANDALONE_PAGE_OR_LOC_RE = /^(?:(?:p\.?|pp\.?|pg\.?|page|loc\.?|location)\s*\d+(?:\s*[-–—]\s*\d+)?|\d+(?:\s*[-–—]\s*\d+)?)$/i;
+  var CHAPTER_SUFFIX_RE = /^(.*?)\s*(?:,\s*|[-–—:]\s*|\s*\()((?:p\.?|pp\.?|pg\.?|page|loc\.?|location)\s*\d+(?:\s*[-–—]\s*\d+)?|\d+(?:\.\d+)?%)\)?\s*$/i;
+  function stripLeadingColon(key) {
+    return String(key == null ? "" : key).trim().replace(/^:+/, "");
+  }
+  function toEdnKeyword(key) {
+    const stripped = stripLeadingColon(key);
+    if (!stripped) return null;
+    const kw = `:${stripped}`;
+    return EDN_KEYWORD_RE.test(kw) ? kw : null;
+  }
+  function toCamelCase(raw) {
+    const cleaned = stripLeadingColon(raw).trim();
+    if (!cleaned) return "";
+    const parts = cleaned.split(/[-_\s]+/).filter(Boolean);
+    if (parts.length <= 1) return cleaned.toLowerCase();
+    return parts.map((part, idx) => {
+      const lower = part.toLowerCase();
+      return idx === 0 ? lower : lower.charAt(0).toUpperCase() + lower.slice(1);
+    }).join("");
+  }
+  function getEntityId(entity) {
+    if (!entity || typeof entity !== "object") return void 0;
+    return entity.id !== void 0 ? entity.id : entity["db/id"];
+  }
+  function getEntityUuid(entity) {
+    if (!entity || typeof entity !== "object") return void 0;
+    return entity.uuid || entity["block/uuid"];
+  }
+  function getEntityIdent(entity) {
+    if (!entity || typeof entity !== "object") return "";
+    return stripLeadingColon(entity.ident || entity["db/ident"] || "");
+  }
+  function getEntityTitle(entity) {
+    if (!entity || typeof entity !== "object") return "";
+    return String(
+      entity.title || entity["block/title"] || entity.originalName || entity.name || ""
+    ).trim();
+  }
+  function createAbortError2() {
+    const err = new Error("Sync cancelled (graph changed or aborted).");
+    err.code = ABORT_ERROR_CODE;
+    return err;
+  }
+  function isAbortError2(err) {
+    return Boolean(err && err.code === ABORT_ERROR_CODE);
+  }
+  function assertNotAborted(shouldAbort) {
+    if (typeof shouldAbort === "function" && shouldAbort()) {
+      throw createAbortError2();
+    }
+  }
+  function delay(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  function toIdSet(raw) {
+    if (!raw) return null;
+    if (raw instanceof Set) {
+      return raw;
+    }
+    if (Array.isArray(raw)) {
+      return new Set(raw.map((v) => String(v == null ? "" : v).trim()).filter(Boolean));
+    }
+    return null;
+  }
+  function normalizeIsbn(raw) {
+    if (model_default && typeof model_default.normalizeIsbn13 === "function") {
+      const normalized = model_default.normalizeIsbn13(raw);
+      if (normalized) return normalized;
+    }
+    return String(raw == null ? "" : raw).replace(/[^0-9a-zA-Z]/g, "").toUpperCase();
+  }
+  function sanitizeWikiLinkText2(raw) {
+    return String(raw == null ? "" : raw).replace(/\r\n?/g, " ").replace(/\n/g, " ").replace(/\[\[/g, "").replace(/\]\]/g, "").replace(/\s+/g, " ").trim();
+  }
+  function sanitizeTemplateValue(raw) {
+    return formatter_default.sanitizeImportedText(sanitizeWikiLinkText2(raw)).replace(/\//g, " - ").replace(/\s+/g, " ").trim();
+  }
+  function formatSourceDisplayName(sourceId) {
+    const clean = String(sourceId || "").trim();
+    if (!clean) return "Unknown";
+    const key = clean.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(SOURCE_DISPLAY_NAMES, key)) {
+      return SOURCE_DISPLAY_NAMES[key];
+    }
+    return clean.charAt(0).toUpperCase() + clean.slice(1);
+  }
+  function getFirstAuthor(book) {
+    if (!book || !Array.isArray(book.authors) || book.authors.length === 0) return "";
+    return sanitizeTemplateValue(book.authors[0]);
+  }
+  function truncateSampleText(raw, maxLen = MAX_SAMPLE_TEXT_LEN) {
+    const str = String(raw == null ? "" : raw);
+    if (str.length <= maxLen) return str;
+    return `${str.slice(0, maxLen - 1).trimEnd()}\u2026`;
+  }
+  function pushSampleNote(stats, sample) {
+    if (!stats || !Array.isArray(stats.sampleNotes)) return;
+    if (stats.sampleNotes.length >= MAX_SAMPLE_NOTES) return;
+    stats.sampleNotes.push({
+      bookTitle: String(sample.bookTitle || "Untitled"),
+      pageName: String(sample.pageName || sample.bookTitle || "Untitled"),
+      parentText: truncateSampleText(sample.parentText || ""),
+      childText: sample.childText ? truncateSampleText(sample.childText) : null,
+      isNewBook: Boolean(sample.isNewBook),
+      isUpdate: Boolean(sample.isUpdate)
+    });
+  }
+  function recordCreatedBlock(stats, info) {
+    if (!stats) return;
+    stats.createdBlocksTotal = (stats.createdBlocksTotal || 0) + 1;
+    if (!Array.isArray(stats.createdBlocks)) return;
+    if (stats.createdBlocks.length >= MAX_CREATED_BLOCKS) return;
+    stats.createdBlocks.push({
+      bookTitle: String(info.bookTitle || "Untitled"),
+      pageName: String(info.pageName || info.bookTitle || "Untitled"),
+      uuid: String(info.uuid || ""),
+      syncId: String(info.syncId || ""),
+      entryType: String(info.entryType || "HIGHLIGHT")
+    });
+  }
+  function getPluginId(logseqApi) {
+    const raw = logseqApi && logseqApi.baseInfo && logseqApi.baseInfo.id;
+    return String(raw || DEFAULT_PLUGIN_ID).trim() || DEFAULT_PLUGIN_ID;
+  }
+  async function safeCheckIsDbGraph(logseqApi) {
+    if (typeof logseqApi?.App?.checkCurrentIsDbGraph === "function") {
+      try {
+        return Boolean(await logseqApi.App.checkCurrentIsDbGraph());
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
+  }
+  function recordSyncIdOccurrence(dupTracker, sid, blockKey) {
+    if (!dupTracker || !sid || !blockKey) return;
+    let set = dupTracker.get(sid);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      dupTracker.set(sid, set);
+    }
+    set.add(blockKey);
+  }
+  function flushSamePageDuplicateWarnings(dupTracker, stats) {
+    if (!dupTracker || !stats || !Array.isArray(stats.warnings)) return;
+    for (const [sid, set] of dupTracker.entries()) {
+      if (set.size > 1) {
+        stats.warnings.push(
+          `Duplicate blocks (${set.size}) found on page for sync ID ${sid}; reusing first match.`
+        );
+      }
+    }
+  }
+  function isNoisyChapterHeading(raw) {
+    const clean = String(raw == null ? "" : raw).trim();
+    if (!clean) return true;
+    return BARE_PERCENT_RE.test(clean) || STANDALONE_PAGE_OR_LOC_RE.test(clean);
+  }
+  function unwrapOuterParens(raw) {
+    const clean = String(raw == null ? "" : raw).trim();
+    if (clean.startsWith("(") && clean.endsWith(")")) {
+      return clean.slice(1, -1).trim();
+    }
+    return clean;
+  }
+  function splitChapterAndSubLocator(entryOrLocator) {
+    const isObj = Boolean(entryOrLocator && typeof entryOrLocator === "object");
+    const entryType = isObj ? String(entryOrLocator.entryType || "").trim().toUpperCase() : "";
+    const rawLocator = String(
+      isObj ? entryOrLocator.locator || "" : entryOrLocator || ""
+    ).trim();
+    const explicitChapter = isObj ? String(entryOrLocator.chapter || "").trim() : "";
+    if (entryType === "BOOK_NOTE" || rawLocator.toLowerCase() === "notebook") {
+      return {
+        chapter: "Book Notes",
+        subLocator: rawLocator && rawLocator.toLowerCase() !== "notebook" ? rawLocator : ""
+      };
+    }
+    if (explicitChapter) {
+      if (isNoisyChapterHeading(explicitChapter)) {
+        return { chapter: "", subLocator: rawLocator };
+      }
+      let subLocator = rawLocator;
+      if (subLocator && subLocator.toLowerCase().startsWith(explicitChapter.toLowerCase())) {
+        const rest = subLocator.slice(explicitChapter.length).replace(/^[\s,;:—–\-·|/]+/, "").trim();
+        subLocator = unwrapOuterParens(rest);
+      }
+      return { chapter: explicitChapter, subLocator };
+    }
+    if (!rawLocator || isNoisyChapterHeading(rawLocator)) {
+      return { chapter: "", subLocator: rawLocator };
+    }
+    const suffixMatch = rawLocator.match(CHAPTER_SUFFIX_RE);
+    if (suffixMatch) {
+      const prefix = suffixMatch[1].trim();
+      const suffix = suffixMatch[2].trim();
+      if (prefix && !isNoisyChapterHeading(prefix)) {
+        return { chapter: prefix, subLocator: suffix };
+      }
+    }
+    return { chapter: rawLocator, subLocator: "" };
+  }
+  function extractChapterHeading(entryOrLocator) {
+    return splitChapterAndSubLocator(entryOrLocator).chapter;
+  }
+
+  // src/engine/proxy.js
   var BLOCKED_TOP_LEVEL_METHODS = /* @__PURE__ */ new Set([
     "updateSettings",
     "useSettingsSchema"
@@ -9606,7 +9826,7 @@ ${clean}`;
       return ns;
     }
     return new Proxy(ns, {
-      get(target, prop, receiver) {
+      get(target, prop) {
         if (typeof prop === "string") {
           if (prop === "then" && !allowedSet.has(prop)) {
             return void 0;
@@ -9634,7 +9854,7 @@ ${clean}`;
     };
     const namespaceProxies = /* @__PURE__ */ new Map();
     return new Proxy(logseqApi, {
-      get(target, prop, receiver) {
+      get(target, prop) {
         if (typeof prop === "string") {
           if (prop === "then") {
             return void 0;
@@ -9649,14 +9869,15 @@ ${clean}`;
             if (!sub || typeof sub !== "object" && typeof sub !== "function") {
               return sub;
             }
-            const cached = namespaceProxies.get(prop);
+            let cached = namespaceProxies.get(prop);
             if (!cached || cached.raw !== sub) {
-              namespaceProxies.set(prop, {
+              cached = {
                 raw: sub,
                 proxy: wrapReadOnlyNamespace(sub, namespaceConfigs[prop], prop)
-              });
+              };
+              namespaceProxies.set(prop, cached);
             }
-            return namespaceProxies.get(prop).proxy;
+            return cached.proxy;
           }
           if (!ALLOWED_TOP_LEVEL_PROPS.has(prop)) {
             return function() {
@@ -9669,334 +9890,8 @@ ${clean}`;
       }
     });
   }
-  function truncateSampleText(raw, maxLen = MAX_SAMPLE_TEXT_LEN) {
-    const str = String(raw == null ? "" : raw);
-    if (str.length <= maxLen) return str;
-    return `${str.slice(0, maxLen - 1).trimEnd()}\u2026`;
-  }
-  function pushSampleNote(stats, sample) {
-    if (!stats || !Array.isArray(stats.sampleNotes)) return;
-    if (stats.sampleNotes.length >= MAX_SAMPLE_NOTES) return;
-    stats.sampleNotes.push({
-      bookTitle: String(sample.bookTitle || "Untitled"),
-      pageName: String(sample.pageName || sample.bookTitle || "Untitled"),
-      parentText: truncateSampleText(sample.parentText || ""),
-      childText: sample.childText ? truncateSampleText(sample.childText) : null,
-      isNewBook: Boolean(sample.isNewBook),
-      isUpdate: Boolean(sample.isUpdate)
-    });
-  }
-  function recordCreatedBlock(stats, info) {
-    if (!stats) return;
-    stats.createdBlocksTotal = (stats.createdBlocksTotal || 0) + 1;
-    if (!Array.isArray(stats.createdBlocks)) return;
-    if (stats.createdBlocks.length >= MAX_CREATED_BLOCKS) return;
-    stats.createdBlocks.push({
-      bookTitle: String(info.bookTitle || "Untitled"),
-      pageName: String(info.pageName || info.bookTitle || "Untitled"),
-      uuid: String(info.uuid || ""),
-      syncId: String(info.syncId || ""),
-      entryType: String(info.entryType || "HIGHLIGHT")
-    });
-  }
-  var SOURCE_DISPLAY_NAMES = Object.assign(/* @__PURE__ */ Object.create(null), {
-    grimmory: "Grimmory",
-    libby: "Libby",
-    kindle: "Kindle",
-    kobo: "Kobo",
-    readwise: "Readwise",
-    kavita: "Kavita",
-    wallabag: "Wallabag",
-    karakeep: "Karakeep",
-    webdav: "WebDAV"
-  });
-  function sanitizeWikiLinkText2(raw) {
-    return String(raw == null ? "" : raw).replace(/\r\n?/g, " ").replace(/\n/g, " ").replace(/\[\[/g, "").replace(/\]\]/g, "").replace(/\s+/g, " ").trim();
-  }
-  function sanitizeTemplateValue(raw) {
-    return formatter_default.sanitizeImportedText(sanitizeWikiLinkText2(raw)).replace(/\//g, " - ").replace(/\s+/g, " ").trim();
-  }
-  function toCamelCase(raw) {
-    const cleaned = stripLeadingColon(raw).trim();
-    if (!cleaned) return "";
-    const parts = cleaned.split(/[-_\s]+/).filter(Boolean);
-    if (parts.length <= 1) return cleaned.toLowerCase();
-    return parts.map((part, idx) => {
-      const lower = part.toLowerCase();
-      return idx === 0 ? lower : lower.charAt(0).toUpperCase() + lower.slice(1);
-    }).join("");
-  }
-  function normalizeIsbn(raw) {
-    if (model_default && typeof model_default.normalizeIsbn13 === "function") {
-      const normalized = model_default.normalizeIsbn13(raw);
-      if (normalized) return normalized;
-    }
-    return String(raw == null ? "" : raw).replace(/[^0-9a-zA-Z]/g, "").toUpperCase();
-  }
-  function toIdSet(raw) {
-    if (!raw) return null;
-    if (raw instanceof Set) {
-      return raw;
-    }
-    if (Array.isArray(raw)) {
-      return new Set(raw.map((v) => String(v == null ? "" : v).trim()).filter(Boolean));
-    }
-    return null;
-  }
-  function formatSourceDisplayName(sourceId) {
-    const clean = String(sourceId || "").trim();
-    if (!clean) return "Unknown";
-    const key = clean.toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(SOURCE_DISPLAY_NAMES, key)) {
-      return SOURCE_DISPLAY_NAMES[key];
-    }
-    return clean.charAt(0).toUpperCase() + clean.slice(1);
-  }
-  function getFirstAuthor(book) {
-    if (!book || !Array.isArray(book.authors) || book.authors.length === 0) return "";
-    return sanitizeTemplateValue(book.authors[0]);
-  }
-  function renderBookPageTitle(book, settings) {
-    const rawTemplate = sanitizeWikiLinkText2(settings && settings.bookPageTitleTemplate || "{{title}}") || "{{title}}";
-    const values = Object.assign(/* @__PURE__ */ Object.create(null), {
-      title: sanitizeTemplateValue(book && book.title) || "Untitled Book",
-      author: getFirstAuthor(book),
-      year: sanitizeTemplateValue(book && book.year),
-      source: sanitizeTemplateValue(
-        book && (book.sourceName || formatSourceDisplayName(book.sourceId)) || ""
-      )
-    });
-    let rendered = rawTemplate.replace(/\{\{\s*(title|author|year|source)\s*\}\}/gi, (_, key) => {
-      const k = key.toLowerCase();
-      return Object.prototype.hasOwnProperty.call(values, k) ? values[k] : "";
-    });
-    rendered = rendered.replace(/\/{2,}/g, "/").replace(/\(\s*(?:[,;:\-–—/|]\s*)+/g, "(").replace(/(?:\s*[,;:\-–—/|])+\s*\)/g, ")").replace(/\(\s*\)/g, "").replace(/\s+[-–—/|:]\s+(?=[-–—/|:]\s)/g, " ").replace(/^\s*[,;:\-–—/|]+\s*/, "").replace(/\s*[,;:\-–—/|]+\s*$/, "").replace(/\s+/g, " ").trim();
-    return rendered || values.title;
-  }
-  function buildDisambiguationCandidates(baseTitle, book, opts = {}) {
-    const candidates = [];
-    const seen = /* @__PURE__ */ new Set();
-    const push = (t) => {
-      const clean = String(t || "").replace(/\s+/g, " ").trim();
-      if (!clean) return;
-      const key = clean.toLowerCase();
-      if (seen.has(key)) return;
-      seen.add(key);
-      candidates.push(clean);
-    };
-    if (opts.namespaceFirst && !/^Books\//i.test(baseTitle)) {
-      push(`Books/${baseTitle}`);
-    }
-    if (opts.collisionSuffix) {
-      const suffix = sanitizeTemplateValue(opts.collisionSuffix) || "Book";
-      push(`${baseTitle} (${suffix})`);
-    }
-    const firstAuthor = getFirstAuthor(book);
-    const year = sanitizeTemplateValue(book && book.year);
-    const sourceName = sanitizeTemplateValue(
-      book && (book.sourceName || formatSourceDisplayName(book.sourceId)) || ""
-    );
-    if (firstAuthor) push(`${baseTitle} (${firstAuthor})`);
-    if (firstAuthor && year) push(`${baseTitle} (${firstAuthor}, ${year})`);
-    if (year) push(`${baseTitle} (${year})`);
-    if (sourceName) push(`${baseTitle} (${sourceName})`);
-    return candidates;
-  }
-  function isSameBookIdentity(bookA, bookB) {
-    if (!bookA || !bookB) return false;
-    if (bookA.externalBookId && bookB.externalBookId && bookA.externalBookId === bookB.externalBookId) {
-      return true;
-    }
-    const isbnA = normalizeIsbn(bookA.isbn);
-    const isbnB = normalizeIsbn(bookB.isbn);
-    if (isbnA && isbnB && isbnA === isbnB) {
-      return true;
-    }
-    return false;
-  }
-  function planBatchBookTitles(payloads, settings) {
-    const plans = /* @__PURE__ */ new Map();
-    const activeItems = [];
-    for (let i = 0; i < payloads.length; i++) {
-      const payload = payloads[i];
-      if (!payload || !payload.book) continue;
-      const entries = filterAndDedupeEntries(payload.entries, settings);
-      if (entries.length === 0) continue;
-      const baseTitle = renderBookPageTitle(payload.book, settings);
-      activeItems.push({ index: i, book: payload.book, baseTitle });
-    }
-    const groups = /* @__PURE__ */ new Map();
-    for (const item of activeItems) {
-      const key = item.baseTitle.toLowerCase();
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(item);
-    }
-    const reservedLower = /* @__PURE__ */ new Set();
-    for (const item of activeItems) {
-      const group = groups.get(item.baseTitle.toLowerCase());
-      const distinctBooks = [];
-      for (const member of group) {
-        if (!distinctBooks.some((b) => isSameBookIdentity(b, member.book))) {
-          distinctBooks.push(member.book);
-        }
-      }
-      if (distinctBooks.length <= 1) {
-        reservedLower.add(item.baseTitle.toLowerCase());
-        plans.set(item.index, {
-          baseTitle: item.baseTitle,
-          targetTitle: item.baseTitle,
-          disambiguated: false,
-          pageCollision: null,
-          reason: ""
-        });
-      }
-    }
-    for (const group of groups.values()) {
-      const distinctBooks = [];
-      for (const member of group) {
-        if (!distinctBooks.some((b) => isSameBookIdentity(b, member.book))) {
-          distinctBooks.push(member.book);
-        }
-      }
-      if (distinctBooks.length <= 1) continue;
-      const assignedByIdentity = [];
-      for (const item of group) {
-        const existingAssign = assignedByIdentity.find((a) => isSameBookIdentity(a.book, item.book));
-        if (existingAssign) {
-          plans.set(item.index, { ...existingAssign.plan });
-          continue;
-        }
-        const candidates = buildDisambiguationCandidates(item.baseTitle, item.book);
-        let chosen = candidates.find((c) => !reservedLower.has(c.toLowerCase())) || "";
-        if (!chosen) {
-          let n = 2;
-          while (reservedLower.has(`${item.baseTitle} (${n})`.toLowerCase())) n++;
-          chosen = `${item.baseTitle} (${n})`;
-        }
-        reservedLower.add(chosen.toLowerCase());
-        const plan = {
-          baseTitle: item.baseTitle,
-          targetTitle: chosen,
-          disambiguated: true,
-          pageCollision: "same-title",
-          reason: `Saved "${item.baseTitle}" as "${chosen}" because multiple books in this sync share the same title.`
-        };
-        assignedByIdentity.push({ book: item.book, plan });
-        plans.set(item.index, plan);
-      }
-    }
-    return plans;
-  }
-  function createAbortError2() {
-    const err = new Error("Sync cancelled (graph changed or aborted).");
-    err.code = ABORT_ERROR_CODE;
-    return err;
-  }
-  function isAbortError2(err) {
-    return Boolean(err && err.code === ABORT_ERROR_CODE);
-  }
-  function assertNotAborted(shouldAbort) {
-    if (typeof shouldAbort === "function" && shouldAbort()) {
-      throw createAbortError2();
-    }
-  }
-  function recordSyncIdOccurrence(dupTracker, sid, blockKey) {
-    if (!dupTracker || !sid || !blockKey) return;
-    let set = dupTracker.get(sid);
-    if (!set) {
-      set = /* @__PURE__ */ new Set();
-      dupTracker.set(sid, set);
-    }
-    set.add(blockKey);
-  }
-  function flushSamePageDuplicateWarnings(dupTracker, stats) {
-    if (!dupTracker || !stats || !Array.isArray(stats.warnings)) return;
-    for (const [sid, set] of dupTracker.entries()) {
-      if (set.size > 1) {
-        stats.warnings.push(
-          `Duplicate blocks (${set.size}) found on page for sync ID ${sid}; reusing first match.`
-        );
-      }
-    }
-  }
-  var BARE_PERCENT_RE = /^\d+(?:\.\d+)?%$/;
-  var STANDALONE_PAGE_OR_LOC_RE = /^(?:(?:p\.?|pp\.?|pg\.?|page|loc\.?|location)\s*\d+(?:\s*[-–—]\s*\d+)?|\d+(?:\s*[-–—]\s*\d+)?)$/i;
-  var CHAPTER_SUFFIX_RE = /^(.*?)\s*(?:,\s*|[-–—:]\s*|\s*\()((?:p\.?|pp\.?|pg\.?|page|loc\.?|location)\s*\d+(?:\s*[-–—]\s*\d+)?|\d+(?:\.\d+)?%)\)?\s*$/i;
-  function isNoisyChapterHeading(raw) {
-    const clean = String(raw == null ? "" : raw).trim();
-    if (!clean) return true;
-    return BARE_PERCENT_RE.test(clean) || STANDALONE_PAGE_OR_LOC_RE.test(clean);
-  }
-  function unwrapOuterParens(raw) {
-    const clean = String(raw == null ? "" : raw).trim();
-    if (clean.startsWith("(") && clean.endsWith(")")) {
-      return clean.slice(1, -1).trim();
-    }
-    return clean;
-  }
-  function splitChapterAndSubLocator(entryOrLocator) {
-    const isObj = Boolean(entryOrLocator && typeof entryOrLocator === "object");
-    const entryType = isObj ? String(entryOrLocator.entryType || "").trim().toUpperCase() : "";
-    const rawLocator = String(isObj ? entryOrLocator.locator || "" : entryOrLocator || "").trim();
-    const explicitChapter = isObj ? String(entryOrLocator.chapter || "").trim() : "";
-    if (entryType === "BOOK_NOTE" || rawLocator.toLowerCase() === "notebook") {
-      return {
-        chapter: "Book Notes",
-        subLocator: rawLocator && rawLocator.toLowerCase() !== "notebook" ? rawLocator : ""
-      };
-    }
-    if (explicitChapter) {
-      if (isNoisyChapterHeading(explicitChapter)) {
-        return { chapter: "", subLocator: rawLocator };
-      }
-      let subLocator = rawLocator;
-      if (subLocator && subLocator.toLowerCase().startsWith(explicitChapter.toLowerCase())) {
-        const rest = subLocator.slice(explicitChapter.length).replace(/^[\s,;:—–\-·|/]+/, "").trim();
-        subLocator = unwrapOuterParens(rest);
-      }
-      return { chapter: explicitChapter, subLocator };
-    }
-    if (!rawLocator || isNoisyChapterHeading(rawLocator)) {
-      return { chapter: "", subLocator: rawLocator };
-    }
-    const suffixMatch = rawLocator.match(CHAPTER_SUFFIX_RE);
-    if (suffixMatch) {
-      const prefix = suffixMatch[1].trim();
-      const suffix = suffixMatch[2].trim();
-      if (prefix && !isNoisyChapterHeading(prefix)) {
-        return { chapter: prefix, subLocator: suffix };
-      }
-    }
-    return { chapter: rawLocator, subLocator: "" };
-  }
-  function extractChapterHeading(entryOrLocator) {
-    return splitChapterAndSubLocator(entryOrLocator).chapter;
-  }
-  function stripLeadingColon(key) {
-    return String(key == null ? "" : key).trim().replace(/^:+/, "");
-  }
-  function toEdnKeyword(key) {
-    const stripped = stripLeadingColon(key);
-    if (!stripped) return null;
-    const kw = `:${stripped}`;
-    return EDN_KEYWORD_RE.test(kw) ? kw : null;
-  }
-  function getEntityId(entity) {
-    if (!entity || typeof entity !== "object") return void 0;
-    return entity.id !== void 0 ? entity.id : entity["db/id"];
-  }
-  function getEntityUuid(entity) {
-    if (!entity || typeof entity !== "object") return void 0;
-    return entity.uuid || entity["block/uuid"];
-  }
-  function getEntityIdent(entity) {
-    if (!entity || typeof entity !== "object") return "";
-    return stripLeadingColon(entity.ident || entity["db/ident"] || "");
-  }
-  function getEntityTitle(entity) {
-    if (!entity || typeof entity !== "object") return "";
-    return String(entity.title || entity["block/title"] || entity.originalName || entity.name || "").trim();
-  }
+
+  // src/engine/schema.js
   function normalizeSchemaEntity(raw) {
     if (!raw || typeof raw !== "object") return null;
     const out = { ...raw };
@@ -10227,61 +10122,25 @@ ${clean}`;
     }
     return out;
   }
-  function preserveForeignInlineProps(existingRawText, nextContent) {
-    const nextStr = String(nextContent == null ? "" : nextContent).replace(/\r\n/g, "\n");
-    if (!existingRawText) return nextStr;
-    const existingNextKeys = /* @__PURE__ */ new Set();
-    for (const line of nextStr.split("\n")) {
-      const m = line.match(INLINE_PROP_RE);
-      if (m) existingNextKeys.add(m[1].trim().toLowerCase());
-    }
-    const preserved = [];
-    for (const line of String(existingRawText).replace(/\r\n/g, "\n").split("\n")) {
-      const m = line.match(INLINE_PROP_RE);
-      if (!m) continue;
-      const keyLower = m[1].trim().toLowerCase();
-      if (keyLower.startsWith("reading-sync-")) continue;
-      if (existingNextKeys.has(keyLower)) continue;
-      existingNextKeys.add(keyLower);
-      preserved.push(line);
-    }
-    if (preserved.length === 0) return nextStr;
-    return nextStr ? `${nextStr}
-${preserved.join("\n")}` : preserved.join("\n");
-  }
-  function buildMdBlockWithForeignAndTracking(baseBody, existingRawText, trackingProps) {
-    const withForeign = preserveForeignInlineProps(existingRawText, baseBody);
-    const effectiveRenderedHash = model_default.stableHash(
-      formatter_default.normalizeBlockTextForCompare(withForeign)
-    );
-    const lines = [];
-    if (withForeign) lines.push(withForeign);
-    for (const [k, v] of Object.entries({
-      ...trackingProps,
-      [PROP_RENDERED_HASH]: effectiveRenderedHash
-    })) {
-      if (v !== void 0 && v !== null && String(v).trim() !== "") {
-        lines.push(`${k}:: ${v}`);
-      }
-    }
-    return {
-      content: lines.join("\n"),
-      renderedHash: effectiveRenderedHash
-    };
-  }
   function getBlockPropsMerged(block) {
     const fromTextValues = block && block.propertiesTextValues && typeof block.propertiesTextValues === "object" ? block.propertiesTextValues : null;
     const fromObj = block && block.properties && typeof block.properties === "object" ? block.properties : null;
-    const fromText = parseInlineProperties(block && (block.content || block.title || block["block/title"] || ""));
+    const fromText = parseInlineProperties(
+      block && (block.content || block.title || block["block/title"] || "")
+    );
     return mergeNonEmptyProps(fromText, fromTextValues, fromObj);
   }
   function getBlockRawText(block, isDbGraph) {
     if (!block) return "";
     if (isDbGraph) {
       if (typeof block.title === "string" && block.title.length > 0) return block.title;
-      if (typeof block["block/title"] === "string" && block["block/title"].length > 0) return block["block/title"];
+      if (typeof block["block/title"] === "string" && block["block/title"].length > 0) {
+        return block["block/title"];
+      }
       if (typeof block.content === "string" && block.content.length > 0) return block.content;
-      if (typeof block["block/content"] === "string" && block["block/content"].length > 0) return block["block/content"];
+      if (typeof block["block/content"] === "string" && block["block/content"].length > 0) {
+        return block["block/content"];
+      }
       return "";
     }
     if (typeof block.content === "string" && block.content.length > 0) return block.content;
@@ -10304,20 +10163,6 @@ ${preserved.join("\n")}` : preserved.join("\n");
       }
     }
     return map;
-  }
-  function getPluginId(logseqApi) {
-    const raw = logseqApi && logseqApi.baseInfo && logseqApi.baseInfo.id;
-    return String(raw || DEFAULT_PLUGIN_ID).trim() || DEFAULT_PLUGIN_ID;
-  }
-  async function safeCheckIsDbGraph(logseqApi) {
-    if (typeof logseqApi?.App?.checkCurrentIsDbGraph === "function") {
-      try {
-        return Boolean(await logseqApi.App.checkCurrentIsDbGraph());
-      } catch (_) {
-        return false;
-      }
-    }
-    return false;
   }
   async function queryAllDbProperties(logseqApi) {
     if (typeof logseqApi?.DB?.datascriptQuery === "function") {
@@ -10460,6 +10305,183 @@ ${preserved.join("\n")}` : preserved.join("\n");
       isMany: isManyCardinality(propEntity)
     };
   }
+  async function entityHasTag(logseqApi, entity, tagEntity, isDbGraph, skipQuery = false) {
+    if (!entity || !tagEntity) return false;
+    const tagId = getEntityId(tagEntity);
+    const tagUuid = getEntityUuid(tagEntity);
+    const tagIdent = getEntityIdent(tagEntity).toLowerCase();
+    const tagTitle = getEntityTitle(tagEntity).toLowerCase();
+    const matchesTagRef = (ref) => {
+      if (ref === void 0 || ref === null) return false;
+      if (typeof ref === "string") {
+        const lower = stripLeadingColon(ref).toLowerCase();
+        return tagUuid && ref === tagUuid || tagIdent && lower === tagIdent || tagTitle && lower === tagTitle;
+      }
+      if (typeof ref === "number") {
+        return tagId !== void 0 && ref === tagId;
+      }
+      if (typeof ref === "object") {
+        const rId = getEntityId(ref);
+        const rUuid = getEntityUuid(ref);
+        const rIdent = getEntityIdent(ref).toLowerCase();
+        const rTitle = getEntityTitle(ref).toLowerCase();
+        return tagId !== void 0 && rId === tagId || tagUuid && rUuid === tagUuid || tagIdent && rIdent === tagIdent || tagTitle && rTitle === tagTitle;
+      }
+      return false;
+    };
+    const inlineTags = [].concat(Array.isArray(entity.tags) ? entity.tags : []).concat(Array.isArray(entity["block/tags"]) ? entity["block/tags"] : []);
+    if (inlineTags.some(matchesTagRef)) {
+      return true;
+    }
+    if (skipQuery) {
+      return false;
+    }
+    const entityId = getEntityId(entity);
+    if (isDbGraph && entityId !== void 0 && typeof logseqApi?.DB?.datascriptQuery === "function") {
+      const query = `[:find (pull ?t [:db/id :db/ident :block/uuid :block/title]) :in $ ?p :where [?p :block/tags ?t]]`;
+      try {
+        const res = await logseqApi.DB.datascriptQuery(query, entityId);
+        if (Array.isArray(res)) {
+          for (const row of res) {
+            if (row && matchesTagRef(row[0])) return true;
+          }
+        }
+      } catch (_) {
+      }
+    }
+    return false;
+  }
+  async function addBlockTagIfMissing(logseqApi, entity, tagEntity, isDbGraph, shouldAbort, writer, skipQuery = false) {
+    if (!entity || !tagEntity || typeof logseqApi?.Editor?.addBlockTag !== "function") return false;
+    const entityUuid = getEntityUuid(entity);
+    const tagId = getEntityUuid(tagEntity) || getEntityId(tagEntity);
+    if (!entityUuid || tagId === void 0) return false;
+    if (await entityHasTag(logseqApi, entity, tagEntity, isDbGraph, skipQuery)) return false;
+    assertNotAborted(shouldAbort);
+    if (writer) {
+      await writer.addBlockTag(entityUuid, tagId);
+    } else {
+      await logseqApi.Editor.addBlockTag(entityUuid, tagId);
+    }
+    return true;
+  }
+  async function setPropertySafe(logseqApi, blockId, key, value, options, shouldAbort, writer) {
+    if (typeof logseqApi?.Editor?.upsertBlockProperty !== "function") return;
+    assertNotAborted(shouldAbort);
+    if (writer) {
+      await writer.upsertBlockProperty(blockId, key, value, options);
+    } else {
+      await logseqApi.Editor.upsertBlockProperty(blockId, key, value, options);
+    }
+  }
+  function detectTemplateTagCollision(settings, schema) {
+    if (!schema || !schema.isDbGraph) return null;
+    const s = settings && typeof settings === "object" ? settings : {};
+    const rawTemplate = String(s.bookPageTitleTemplate || "{{title}}").trim() || "{{title}}";
+    const collisionPolicy = String(s.pageTitleCollisionPolicy || "disambiguate").trim() || "disambiguate";
+    let staticParents = [];
+    if (rawTemplate.includes("/")) {
+      const parentParts = rawTemplate.split("/").slice(0, -1);
+      staticParents = parentParts.map((seg) => seg.trim()).filter((seg) => Boolean(seg) && !seg.includes("{{"));
+    } else if (collisionPolicy === "namespace") {
+      staticParents = ["Books"];
+    }
+    if (staticParents.length === 0) return null;
+    const desiredBookTag = String(s.bookTag || "Book").trim().replace(/^#+/, "").trim();
+    const suffix = String(s.collisionSuffix || "Book").trim() || "Book";
+    const suggestedTemplate = `{{title}} (${suffix})`;
+    const tags = Array.isArray(schema.tags) ? schema.tags : [];
+    for (const seg of staticParents) {
+      const matchesBookTag = Boolean(desiredBookTag) && seg.toLowerCase() === desiredBookTag.toLowerCase();
+      const matchesExistingTag = Boolean(findBestTag(tags, seg));
+      if (matchesBookTag || matchesExistingTag) {
+        return {
+          parentSegment: seg,
+          template: rawTemplate,
+          suggestedTemplate
+        };
+      }
+    }
+    return null;
+  }
+  async function resolveCreatedColorTag(logseqApi, writer, tagName, createdTag, schema) {
+    const returnedObj = createdTag && typeof createdTag === "object" ? normalizeSchemaEntity(createdTag) : null;
+    const returnedId = returnedObj ? getEntityId(returnedObj) : typeof createdTag === "number" || typeof createdTag === "string" && createdTag.trim() !== "" ? createdTag : void 0;
+    const returnedUuid = returnedObj ? getEntityUuid(returnedObj) : void 0;
+    if (returnedObj && (getEntityUuid(returnedObj) || getEntityId(returnedObj) !== void 0) && findBestTag([returnedObj], tagName)) {
+      schema.tags.push(returnedObj);
+      return returnedObj;
+    }
+    if (typeof logseqApi?.Editor?.getAllTags === "function") {
+      try {
+        const rawTags = writer ? await writer.getAllTags() || [] : await logseqApi.Editor.getAllTags() || [];
+        const refreshed = rawTags.map(normalizeSchemaEntity).filter(Boolean);
+        if (refreshed.length > 0) {
+          schema.tags = refreshed;
+        }
+        if (returnedId !== void 0 || returnedUuid !== void 0) {
+          const byId = schema.tags.find((t) => {
+            const tid = getEntityId(t);
+            const tuuid = getEntityUuid(t);
+            return returnedId !== void 0 && tid !== void 0 && String(tid) === String(returnedId) || returnedId !== void 0 && tuuid !== void 0 && String(tuuid) === String(returnedId) || returnedUuid !== void 0 && tuuid !== void 0 && String(tuuid) === String(returnedUuid);
+          });
+          if (byId) return byId;
+        }
+        const byName = findBestTag(schema.tags, tagName);
+        if (byName) return byName;
+      } catch (_) {
+      }
+    }
+    if (returnedObj && (getEntityUuid(returnedObj) || getEntityId(returnedObj) !== void 0)) {
+      const hydrated = {
+        ...returnedObj,
+        title: returnedObj.title || tagName
+      };
+      schema.tags.push(hydrated);
+      return hydrated;
+    }
+    if (typeof createdTag === "number") {
+      const hydrated = { id: createdTag, "db/id": createdTag, title: tagName };
+      schema.tags.push(hydrated);
+      return hydrated;
+    }
+    if (typeof createdTag === "string" && createdTag.trim() !== "") {
+      const trimmed = createdTag.trim();
+      const hydrated = { uuid: trimmed, "block/uuid": trimmed, title: tagName };
+      schema.tags.push(hydrated);
+      return hydrated;
+    }
+    return null;
+  }
+  async function ensureMissingColorTags(logseqApi, writer, schema, settings, shouldAbort) {
+    if (!schema || !schema.isDbGraph || !settings || settings.createMissingColorTags !== true || !Array.isArray(schema.missingColorTags) || schema.missingColorTags.length === 0 || typeof logseqApi?.Editor?.createTag !== "function") {
+      return;
+    }
+    const effectiveWriter = writer || createGraphWriter(logseqApi, true);
+    const missingCopy = [...schema.missingColorTags];
+    for (const tagName of missingCopy) {
+      if (findBestTag(schema.tags, tagName)) {
+        schema.missingColorTags = schema.missingColorTags.filter(
+          (t) => String(t).toLowerCase() !== String(tagName).toLowerCase()
+        );
+        continue;
+      }
+      assertNotAborted(shouldAbort);
+      const createdTag = await effectiveWriter.createTag(tagName);
+      const resolved = await resolveCreatedColorTag(
+        logseqApi,
+        effectiveWriter,
+        tagName,
+        createdTag,
+        schema
+      );
+      if (resolved) {
+        schema.missingColorTags = schema.missingColorTags.filter(
+          (t) => String(t).toLowerCase() !== String(tagName).toLowerCase()
+        );
+      }
+    }
+  }
   async function resolveSchema(logseqApi, settings = {}, isDbGraph = false, opts = {}) {
     const dryRun = Boolean(opts && opts.dryRun);
     const shouldAbort = typeof (opts && opts.shouldAbort) === "function" ? opts.shouldAbort : () => false;
@@ -10485,6 +10507,8 @@ ${preserved.join("\n")}` : preserved.join("\n");
       sourceMatched: false,
       processedProp: null,
       missingColorTags: [],
+      willCreateColorTags: [],
+      templateTagCollision: null,
       trackingProps: {
         syncId: makeTrackingDescriptor(null, PROP_SYNC_ID, pluginId, false),
         contentHash: makeTrackingDescriptor(null, PROP_CONTENT_HASH, pluginId, false),
@@ -10616,23 +10640,36 @@ ${preserved.join("\n")}` : preserved.join("\n");
         schema.missingColorTags.push(clean);
       }
     }
+    if (!dryRun && settings.createMissingColorTags === true) {
+      await ensureMissingColorTags(logseqApi, writer, schema, settings, shouldAbort);
+    }
+    schema.willCreateColorTags = settings.createMissingColorTags === true ? [...schema.missingColorTags] : [];
     const processedName = String(settings.processedProperty || "").trim();
     if (processedName) {
       let procEntity = findBestProperty(schema.properties, processedName, null);
       if (!procEntity && allowCreateMissing && typeof logseqApi?.Editor?.upsertProperty === "function") {
         assertNotAborted(shouldAbort);
         const upsertResult = await writer.upsertProperty(processedName, { type: "checkbox" });
-        procEntity = await resolveUpsertedProperty(logseqApi, processedName, upsertResult, schema, null);
+        procEntity = await resolveUpsertedProperty(
+          logseqApi,
+          processedName,
+          upsertResult,
+          schema,
+          null
+        );
       }
       schema.processedProp = makeMetaDescriptor(procEntity, processedName);
       if (!schema.processedProp && !schema.missingMetadataProps.includes(processedName)) {
         schema.missingMetadataProps.push(processedName);
       }
     }
+    schema.templateTagCollision = detectTemplateTagCollision(settings, schema);
     return schema;
   }
   async function ensureWritableSchema(logseqApi, writer, schema, settings, shouldAbort) {
     if (!schema || !schema.isDbGraph) return schema;
+    const s = settings || {};
+    const effectiveWriter = writer || createGraphWriter(logseqApi, true);
     const pluginId = schema.pluginId || getPluginId(logseqApi);
     for (const [field, name] of [
       ["syncId", PROP_SYNC_ID],
@@ -10644,36 +10681,45 @@ ${preserved.join("\n")}` : preserved.join("\n");
       if (desc && desc.hasEntity) continue;
       if (typeof logseqApi?.Editor?.upsertProperty === "function") {
         assertNotAborted(shouldAbort);
-        const upsertResult = await writer.upsertProperty(name, { type: "string", hide: true });
-        const created = await resolveUpsertedProperty(logseqApi, name, upsertResult, schema, pluginId);
+        const upsertResult = await effectiveWriter.upsertProperty(name, {
+          type: "string",
+          hide: true
+        });
+        const created = await resolveUpsertedProperty(
+          logseqApi,
+          name,
+          upsertResult,
+          schema,
+          pluginId
+        );
         if (created) {
           schema.trackingProps[field] = makeTrackingDescriptor(created, name, pluginId, true);
         }
       }
     }
-    const desiredBookTag = String(settings.bookTag || "Book").trim();
+    const desiredBookTag = String(s.bookTag || "Book").trim();
     if (desiredBookTag && !schema.bookTag && typeof logseqApi?.Editor?.createTag === "function") {
       assertNotAborted(shouldAbort);
-      const createdTag = await writer.createTag(desiredBookTag);
+      const createdTag = await effectiveWriter.createTag(desiredBookTag);
       if (createdTag) {
         const normalized = normalizeSchemaEntity(createdTag);
         schema.tags.push(normalized);
         schema.bookTag = normalized;
       }
     }
-    if (settings.createMissingMetadataProperties === true && typeof logseqApi?.Editor?.upsertProperty === "function") {
+    if (s.createMissingMetadataProperties === true && typeof logseqApi?.Editor?.upsertProperty === "function") {
       const propMappings = Object.entries(DEFAULT_META_PROP_NAMES).map(([field, fallback]) => [
         field,
-        settings[`${field}Property`] || fallback
+        s[`${field}Property`] || fallback
       ]);
       for (const [field, rawName] of propMappings) {
         const name = String(rawName || "").trim();
         if (!name) continue;
-        const isOptionalIsbn = field === "isbn" && !String(settings.isbnProperty || "").trim();
+        const isOptionalIsbn = field === "isbn" && !String(s.isbnProperty || "").trim();
         if (isOptionalIsbn || schema.metaProps[field]) continue;
         assertNotAborted(shouldAbort);
         const upsertSchema = field === "author" ? { type: "node", cardinality: "many" } : field === "url" ? { type: "url" } : field === "year" ? { type: "number" } : { type: "default" };
-        const upsertResult = await writer.upsertProperty(name, upsertSchema);
+        const upsertResult = await effectiveWriter.upsertProperty(name, upsertSchema);
         const created = await resolveUpsertedProperty(logseqApi, name, upsertResult, schema, null);
         if (created) {
           schema.metaProps[field] = makeMetaDescriptor(created, name);
@@ -10687,7 +10733,7 @@ ${preserved.join("\n")}` : preserved.join("\n");
             if (tagId !== void 0) {
               try {
                 assertNotAborted(shouldAbort);
-                await writer.addTagProperty(tagId, propIdent);
+                await effectiveWriter.addTagProperty(tagId, propIdent);
               } catch (attachErr) {
                 if (isAbortError2(attachErr)) throw attachErr;
               }
@@ -10695,19 +10741,34 @@ ${preserved.join("\n")}` : preserved.join("\n");
           }
         }
       }
-      const processedName = String(settings.processedProperty || "").trim();
+      const processedName = String(s.processedProperty || "").trim();
       if (processedName && !schema.processedProp) {
         assertNotAborted(shouldAbort);
-        const upsertResult = await writer.upsertProperty(processedName, { type: "checkbox" });
-        const created = await resolveUpsertedProperty(logseqApi, processedName, upsertResult, schema, null);
+        const upsertResult = await effectiveWriter.upsertProperty(processedName, {
+          type: "checkbox"
+        });
+        const created = await resolveUpsertedProperty(
+          logseqApi,
+          processedName,
+          upsertResult,
+          schema,
+          null
+        );
         if (created) {
           schema.processedProp = makeMetaDescriptor(created, processedName);
-          schema.missingMetadataProps = schema.missingMetadataProps.filter((m) => m !== processedName);
+          schema.missingMetadataProps = schema.missingMetadataProps.filter(
+            (m) => m !== processedName
+          );
         }
       }
     }
+    await ensureMissingColorTags(logseqApi, effectiveWriter, schema, s, shouldAbort);
+    schema.willCreateColorTags = s.createMissingColorTags === true ? [...schema.missingColorTags || []] : [];
+    schema.templateTagCollision = detectTemplateTagCollision(s, schema);
     return schema;
   }
+
+  // src/engine/block-index.js
   function getTrackingAttrCandidates(trackingDesc, fallbackName, pluginId) {
     const descIdent = typeof trackingDesc === "string" ? trackingDesc : trackingDesc && trackingDesc.ident ? trackingDesc.ident : "";
     const baseName = trackingDesc && typeof trackingDesc === "object" && trackingDesc.name ? trackingDesc.name : fallbackName;
@@ -10722,6 +10783,31 @@ ${preserved.join("\n")}` : preserved.join("\n");
       }
     }
     return out;
+  }
+  function buildBlockPullSpec(descriptors, modeOverride, baseAttrs = PULL_BLOCK_ATTRS) {
+    const parts = [baseAttrs];
+    const seen = /* @__PURE__ */ new Set();
+    for (const desc of descriptors) {
+      if (!desc) continue;
+      const kw = toEdnKeyword(typeof desc === "string" ? desc : desc.ident);
+      if (!kw || seen.has(kw)) continue;
+      seen.add(kw);
+      const useRef = modeOverride === "ref" ? true : modeOverride === "scalar" ? false : Boolean(desc.isRef);
+      parts.push(useRef ? `{${kw} [:db/id :block/title]}` : kw);
+    }
+    return parts.join(" ");
+  }
+  function readDescriptorValue(raw, desc) {
+    if (!raw || typeof raw !== "object" || !desc) return void 0;
+    const val = readPropValue(raw, desc.ident, desc.name);
+    if (val !== void 0) return val;
+    if (raw.properties && typeof raw.properties === "object") {
+      return readPropValue(raw.properties, desc.ident, desc.name);
+    }
+    return void 0;
+  }
+  function isUnresolvedRefObject(val) {
+    return Boolean(val) && typeof val === "object" && !Array.isArray(val) && val["db/id"] !== void 0 && val.title === void 0 && val["block/title"] === void 0 && val.content === void 0;
   }
   async function findEntitiesBySyncIdGraphWide(logseqApi, syncId, trackingDesc, opts = {}) {
     const empty = { match: null, matches: [], duplicateCount: 0 };
@@ -10757,6 +10843,45 @@ ${preserved.join("\n")}` : preserved.join("\n");
           }
         } catch (_) {
         }
+      }
+    }
+    return {
+      match: collected[0] || null,
+      matches: collected,
+      duplicateCount: collected.length
+    };
+  }
+  async function findMarkdownBlockBySyncIdGraphWide(logseqApi, syncId) {
+    const empty = { match: null, matches: [], duplicateCount: 0 };
+    if (!syncId) return empty;
+    if (typeof logseqApi?.DB?.datascriptQuery !== "function") return empty;
+    const queryFn = logseqApi.DB.datascriptQuery.bind(logseqApi.DB);
+    const target = String(syncId);
+    const seenKeys = /* @__PURE__ */ new Set();
+    const collected = [];
+    const pushHit = (hit) => {
+      if (!hit || typeof hit !== "object") return;
+      if (hit["block/name"] || hit.name) return;
+      if (hit["block/pre-block?"] || hit["preBlock?"]) return;
+      const uuid = getEntityUuid(hit);
+      if (!uuid || seenKeys.has(uuid)) return;
+      seenKeys.add(uuid);
+      collected.push(hit);
+    };
+    const queries = [
+      `[:find (pull ?b [:block/uuid :block/content :block/properties :block/properties-text-values :block/name :block/pre-block?]) :in $ ?target :where [?b :block/properties ?props] [(get ?props :reading-sync-id) ?sid] [(= ?sid ?target)]]`,
+      `[:find (pull ?b [:block/uuid :block/content :block/properties :block/properties-text-values :block/name :block/pre-block?]) :in $ ?target :where [?b :block/properties-text-values ?props] [(get ?props :reading-sync-id) ?sid] [(= ?sid ?target)]]`
+    ];
+    for (const q of queries) {
+      try {
+        const res = await queryFn(q, target);
+        if (Array.isArray(res)) {
+          for (const row of res) {
+            const hit = Array.isArray(row) ? row[0] : row;
+            if (hit) pushHit(hit);
+          }
+        }
+      } catch (_) {
       }
     }
     return {
@@ -10926,14 +11051,138 @@ ${preserved.join("\n")}` : preserved.join("\n");
     }
     return { supported: anyQuerySucceeded, map, blockPageIds };
   }
+  function isMarkdownPreBlock(block) {
+    if (!block || typeof block !== "object") return false;
+    if (block["preBlock?"] === true || block.preBlock === true) return true;
+    const raw = String(block.content || block.title || "").replace(/\r\n/g, "\n").trim();
+    if (!raw) return true;
+    return raw.split("\n").every((line) => INLINE_PROP_RE.test(line));
+  }
+  async function resolveMarkdownPreBlock(logseqApi, page, shouldAbort, dryRun, writer) {
+    if (!page || !page.uuid) return null;
+    let tree = [];
+    if (typeof logseqApi?.Editor?.getPageBlocksTree === "function") {
+      try {
+        tree = await logseqApi.Editor.getPageBlocksTree(page.uuid) || [];
+      } catch (_) {
+        tree = [];
+      }
+    }
+    if (Array.isArray(tree) && tree.length > 0) {
+      const explicit = tree.find((b) => b && (b["preBlock?"] === true || b.preBlock === true));
+      if (explicit && explicit.uuid) return explicit;
+      if (tree[0] && tree[0].uuid && isMarkdownPreBlock(tree[0])) return tree[0];
+      if (!dryRun && tree[0] && tree[0].uuid) {
+        if (typeof logseqApi?.Editor?.prependBlockInPage === "function") {
+          assertNotAborted(shouldAbort);
+          const prep = writer ? await writer.prependBlockInPage(page.uuid, "") : await logseqApi.Editor.prependBlockInPage(page.uuid, "");
+          return prep || tree[0];
+        }
+        if (typeof logseqApi?.Editor?.insertBlock === "function") {
+          assertNotAborted(shouldAbort);
+          const ins = writer ? await writer.insertBlock(tree[0].uuid, "", { before: true, sibling: true }) : await logseqApi.Editor.insertBlock(tree[0].uuid, "", { before: true, sibling: true });
+          return ins || tree[0];
+        }
+      }
+      return tree[0] && tree[0].uuid ? tree[0] : null;
+    }
+    if (!dryRun) {
+      if (typeof logseqApi?.Editor?.prependBlockInPage === "function") {
+        assertNotAborted(shouldAbort);
+        const prep = writer ? await writer.prependBlockInPage(page.uuid, "") : await logseqApi.Editor.prependBlockInPage(page.uuid, "");
+        return prep || null;
+      }
+      if (typeof logseqApi?.Editor?.appendBlockInPage === "function") {
+        assertNotAborted(shouldAbort);
+        const app = writer ? await writer.appendBlockInPage(page.uuid, "") : await logseqApi.Editor.appendBlockInPage(page.uuid, "");
+        return app || null;
+      }
+    }
+    return null;
+  }
+  async function readPagePropsSafe(logseqApi, page, isDbGraph = true, pagePropsCache = null, scanOpts = null) {
+    if (!page) return /* @__PURE__ */ Object.create(null);
+    const cacheKey = page.uuid || "";
+    const skipPreBlockWhenPropsPresent = Boolean(scanOpts && scanOpts.skipPreBlockWhenPropsPresent);
+    const preBlockLoaded = scanOpts && scanOpts.preBlockLoaded instanceof Set ? scanOpts.preBlockLoaded : null;
+    if (pagePropsCache && cacheKey && pagePropsCache.has(cacheKey)) {
+      if (isDbGraph || skipPreBlockWhenPropsPresent || preBlockLoaded && preBlockLoaded.has(cacheKey)) {
+        return pagePropsCache.get(cacheKey);
+      }
+    }
+    let apiProps = null;
+    if (typeof logseqApi?.Editor?.getPageProperties === "function") {
+      try {
+        const p = await logseqApi.Editor.getPageProperties(page.uuid || page.id || page.name);
+        if (p && typeof p === "object") apiProps = p;
+      } catch (_) {
+      }
+    }
+    const baseProps = mergeNonEmptyProps(page.propertiesTextValues, page.properties, apiProps);
+    const shouldSkipPreBlock = isDbGraph || !page.uuid || typeof logseqApi?.Editor?.getPageBlocksTree !== "function" || skipPreBlockWhenPropsPresent && Object.keys(baseProps).length > 0;
+    let preBlockProps = null;
+    let preBlockTextProps = null;
+    let preBlockInlineProps = null;
+    if (!shouldSkipPreBlock) {
+      try {
+        const tree = await logseqApi.Editor.getPageBlocksTree(page.uuid) || [];
+        const preBlock = tree.find(
+          (b) => b && (b["preBlock?"] === true || b["block/pre-block?"] === true || b.preBlock === true)
+        ) || (tree[0] && isMarkdownPreBlock(tree[0]) ? tree[0] : null);
+        if (preBlock) {
+          if (preBlock.propertiesTextValues && typeof preBlock.propertiesTextValues === "object") {
+            preBlockTextProps = preBlock.propertiesTextValues;
+          }
+          if (preBlock.properties && typeof preBlock.properties === "object") {
+            preBlockProps = preBlock.properties;
+          }
+          preBlockInlineProps = parseInlineProperties(preBlock.content || preBlock.title || "");
+        }
+        if (preBlockLoaded && cacheKey) preBlockLoaded.add(cacheKey);
+      } catch (_) {
+      }
+    }
+    const merged = mergeNonEmptyProps(
+      preBlockInlineProps,
+      preBlockTextProps,
+      preBlockProps,
+      baseProps
+    );
+    if (pagePropsCache && cacheKey) {
+      pagePropsCache.set(cacheKey, merged);
+    }
+    return merged;
+  }
+  async function readBlockPropsSafe(logseqApi, block) {
+    const merged = getBlockPropsMerged(block);
+    if (typeof logseqApi?.Editor?.getBlockProperties === "function" && block && block.uuid) {
+      try {
+        const p = await logseqApi.Editor.getBlockProperties(block.uuid);
+        if (p && typeof p === "object") {
+          return mergeNonEmptyProps(merged, p);
+        }
+      } catch (_) {
+      }
+    }
+    return merged;
+  }
   async function prefetchMarkdownPages(logseqApi, cacheCtx) {
     if (typeof logseqApi?.Editor?.getAllPages === "function") {
       const allMdPages = await logseqApi.Editor.getAllPages() || [];
       cacheCtx.allMdPages = allMdPages;
       cacheCtx.mdPageSyncIdMap = /* @__PURE__ */ new Map();
-      const scanOpts = { skipPreBlockWhenPropsPresent: true, preBlockLoaded: cacheCtx.preBlockLoaded };
+      const scanOpts = {
+        skipPreBlockWhenPropsPresent: true,
+        preBlockLoaded: cacheCtx.preBlockLoaded
+      };
       for (const p of allMdPages) {
-        const props = await readPagePropsSafe(logseqApi, p, false, cacheCtx.pagePropsCache, scanOpts);
+        const props = await readPagePropsSafe(
+          logseqApi,
+          p,
+          false,
+          cacheCtx.pagePropsCache,
+          scanOpts
+        );
         const sid = extractPropString(readPropValue(props, null, PROP_SYNC_ID));
         if (sid) {
           addToMdPageSyncIdMap(cacheCtx, sid, p);
@@ -10941,70 +11190,6 @@ ${preserved.join("\n")}` : preserved.join("\n");
       }
     }
     await prefetchGlobalMdSyncIdMap(logseqApi, cacheCtx);
-  }
-  function buildBlockPullSpec(descriptors, modeOverride, baseAttrs = PULL_BLOCK_ATTRS) {
-    const parts = [baseAttrs];
-    const seen = /* @__PURE__ */ new Set();
-    for (const desc of descriptors) {
-      if (!desc) continue;
-      const kw = toEdnKeyword(typeof desc === "string" ? desc : desc.ident);
-      if (!kw || seen.has(kw)) continue;
-      seen.add(kw);
-      const useRef = modeOverride === "ref" ? true : modeOverride === "scalar" ? false : Boolean(desc.isRef);
-      parts.push(useRef ? `{${kw} [:db/id :block/title]}` : kw);
-    }
-    return parts.join(" ");
-  }
-  function readDescriptorValue(raw, desc) {
-    if (!raw || typeof raw !== "object" || !desc) return void 0;
-    const val = readPropValue(raw, desc.ident, desc.name);
-    if (val !== void 0) return val;
-    if (raw.properties && typeof raw.properties === "object") {
-      return readPropValue(raw.properties, desc.ident, desc.name);
-    }
-    return void 0;
-  }
-  async function findMarkdownBlockBySyncIdGraphWide(logseqApi, syncId) {
-    const empty = { match: null, matches: [], duplicateCount: 0 };
-    if (!syncId) return empty;
-    if (typeof logseqApi?.DB?.datascriptQuery !== "function") return empty;
-    const queryFn = logseqApi.DB.datascriptQuery.bind(logseqApi.DB);
-    const target = String(syncId);
-    const seenKeys = /* @__PURE__ */ new Set();
-    const collected = [];
-    const pushHit = (hit) => {
-      if (!hit || typeof hit !== "object") return;
-      if (hit["block/name"] || hit.name) return;
-      if (hit["block/pre-block?"] || hit["preBlock?"]) return;
-      const uuid = getEntityUuid(hit);
-      if (!uuid || seenKeys.has(uuid)) return;
-      seenKeys.add(uuid);
-      collected.push(hit);
-    };
-    const queries = [
-      `[:find (pull ?b [:block/uuid :block/content :block/properties :block/properties-text-values :block/name :block/pre-block?]) :in $ ?target :where [?b :block/properties ?props] [(get ?props :reading-sync-id) ?sid] [(= ?sid ?target)]]`,
-      `[:find (pull ?b [:block/uuid :block/content :block/properties :block/properties-text-values :block/name :block/pre-block?]) :in $ ?target :where [?b :block/properties-text-values ?props] [(get ?props :reading-sync-id) ?sid] [(= ?sid ?target)]]`
-    ];
-    for (const q of queries) {
-      try {
-        const res = await queryFn(q, target);
-        if (Array.isArray(res)) {
-          for (const row of res) {
-            const hit = Array.isArray(row) ? row[0] : row;
-            if (hit) pushHit(hit);
-          }
-        }
-      } catch (_) {
-      }
-    }
-    return {
-      match: collected[0] || null,
-      matches: collected,
-      duplicateCount: collected.length
-    };
-  }
-  function isUnresolvedRefObject(val) {
-    return Boolean(val) && typeof val === "object" && !Array.isArray(val) && val["db/id"] !== void 0 && val.title === void 0 && val["block/title"] === void 0 && val.content === void 0;
   }
   async function loadDbBlockIndexForPage(logseqApi, pageId, pageUuid, schema, stats, dupTracker) {
     const index = /* @__PURE__ */ new Map();
@@ -11017,8 +11202,16 @@ ${preserved.join("\n")}` : preserved.join("\n");
     const renderedHashDesc = schema.trackingProps && schema.trackingProps.renderedHash;
     const roleDesc = schema.trackingProps && schema.trackingProps.role;
     const processedDesc = schema.processedProp;
-    const trackingSet = new Set([syncIdDesc, contentHashDesc, renderedHashDesc, roleDesc].filter(Boolean));
-    const descriptors = [syncIdDesc, contentHashDesc, renderedHashDesc, roleDesc, processedDesc].filter(Boolean);
+    const trackingSet = new Set(
+      [syncIdDesc, contentHashDesc, renderedHashDesc, roleDesc].filter(Boolean)
+    );
+    const descriptors = [
+      syncIdDesc,
+      contentHashDesc,
+      renderedHashDesc,
+      roleDesc,
+      processedDesc
+    ].filter(Boolean);
     const alternateDescriptors = descriptors.map(
       (desc) => trackingSet.has(desc) ? { ...desc, isRef: !Boolean(desc.isRef) } : desc
     );
@@ -11181,194 +11374,168 @@ ${preserved.join("\n")}` : preserved.join("\n");
         });
       }
       if (Array.isArray(blk.children) && blk.children.length > 0) {
-        await indexBlocksRecursively(logseqApi, blk.children, bySyncId, byUuid, schema, stats, localDupTracker);
+        await indexBlocksRecursively(
+          logseqApi,
+          blk.children,
+          bySyncId,
+          byUuid,
+          schema,
+          stats,
+          localDupTracker
+        );
       }
     }
     if (!dupTracker) {
       flushSamePageDuplicateWarnings(localDupTracker, stats);
     }
   }
-  async function entityHasTag(logseqApi, entity, tagEntity, isDbGraph, skipQuery = false) {
-    if (!entity || !tagEntity) return false;
-    const tagId = getEntityId(tagEntity);
-    const tagUuid = getEntityUuid(tagEntity);
-    const tagIdent = getEntityIdent(tagEntity).toLowerCase();
-    const tagTitle = getEntityTitle(tagEntity).toLowerCase();
-    const matchesTagRef = (ref) => {
-      if (ref === void 0 || ref === null) return false;
-      if (typeof ref === "string") {
-        const lower = stripLeadingColon(ref).toLowerCase();
-        return tagUuid && ref === tagUuid || tagIdent && lower === tagIdent || tagTitle && lower === tagTitle;
-      }
-      if (typeof ref === "number") {
-        return tagId !== void 0 && ref === tagId;
-      }
-      if (typeof ref === "object") {
-        const rId = getEntityId(ref);
-        const rUuid = getEntityUuid(ref);
-        const rIdent = getEntityIdent(ref).toLowerCase();
-        const rTitle = getEntityTitle(ref).toLowerCase();
-        return tagId !== void 0 && rId === tagId || tagUuid && rUuid === tagUuid || tagIdent && rIdent === tagIdent || tagTitle && rTitle === tagTitle;
-      }
-      return false;
+
+  // src/engine/book-page.js
+  function renderBookPageTitle(book, settings) {
+    const rawTemplate = sanitizeWikiLinkText2(settings && settings.bookPageTitleTemplate || "{{title}}") || "{{title}}";
+    const values = Object.assign(/* @__PURE__ */ Object.create(null), {
+      title: sanitizeTemplateValue(book && book.title) || "Untitled Book",
+      author: getFirstAuthor(book),
+      year: sanitizeTemplateValue(book && book.year),
+      source: sanitizeTemplateValue(
+        book && (book.sourceName || formatSourceDisplayName(book.sourceId)) || ""
+      )
+    });
+    let rendered = rawTemplate.replace(/\{\{\s*(title|author|year|source)\s*\}\}/gi, (_, key) => {
+      const k = key.toLowerCase();
+      return Object.prototype.hasOwnProperty.call(values, k) ? values[k] : "";
+    });
+    rendered = rendered.replace(/\/{2,}/g, "/").replace(/\(\s*(?:[,;:\-–—/|]\s*)+/g, "(").replace(/(?:\s*[,;:\-–—/|])+\s*\)/g, ")").replace(/\(\s*\)/g, "").replace(/\s+[-–—/|:]\s+(?=[-–—/|:]\s)/g, " ").replace(/^\s*[,;:\-–—/|]+\s*/, "").replace(/\s*[,;:\-–—/|]+\s*$/, "").replace(/\s+/g, " ").trim();
+    return rendered || values.title;
+  }
+  function buildDisambiguationCandidates(baseTitle, book, opts = {}) {
+    const candidates = [];
+    const seen = /* @__PURE__ */ new Set();
+    const push = (t) => {
+      const clean = String(t || "").replace(/\s+/g, " ").trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      candidates.push(clean);
     };
-    const inlineTags = [].concat(Array.isArray(entity.tags) ? entity.tags : []).concat(Array.isArray(entity["block/tags"]) ? entity["block/tags"] : []);
-    if (inlineTags.some(matchesTagRef)) {
+    if (opts.namespaceFirst && !/^Books\//i.test(baseTitle)) {
+      push(`Books/${baseTitle}`);
+    }
+    if (opts.collisionSuffix) {
+      const suffix = sanitizeTemplateValue(opts.collisionSuffix) || "Book";
+      push(`${baseTitle} (${suffix})`);
+    }
+    const firstAuthor = getFirstAuthor(book);
+    const year = sanitizeTemplateValue(book && book.year);
+    const sourceName = sanitizeTemplateValue(
+      book && (book.sourceName || formatSourceDisplayName(book.sourceId)) || ""
+    );
+    if (firstAuthor) push(`${baseTitle} (${firstAuthor})`);
+    if (firstAuthor && year) push(`${baseTitle} (${firstAuthor}, ${year})`);
+    if (year) push(`${baseTitle} (${year})`);
+    if (sourceName) push(`${baseTitle} (${sourceName})`);
+    return candidates;
+  }
+  function isSameBookIdentity(bookA, bookB) {
+    if (!bookA || !bookB) return false;
+    if (bookA.externalBookId && bookB.externalBookId && bookA.externalBookId === bookB.externalBookId) {
       return true;
     }
-    if (skipQuery) {
-      return false;
-    }
-    const entityId = getEntityId(entity);
-    if (isDbGraph && entityId !== void 0 && typeof logseqApi?.DB?.datascriptQuery === "function") {
-      const query = `[:find (pull ?t [:db/id :db/ident :block/uuid :block/title]) :in $ ?p :where [?p :block/tags ?t]]`;
-      try {
-        const res = await logseqApi.DB.datascriptQuery(query, entityId);
-        if (Array.isArray(res)) {
-          for (const row of res) {
-            if (row && matchesTagRef(row[0])) return true;
-          }
-        }
-      } catch (_) {
-      }
+    const isbnA = normalizeIsbn(bookA.isbn);
+    const isbnB = normalizeIsbn(bookB.isbn);
+    if (isbnA && isbnB && isbnA === isbnB) {
+      return true;
     }
     return false;
   }
-  async function addBlockTagIfMissing(logseqApi, entity, tagEntity, isDbGraph, shouldAbort, writer, skipQuery = false) {
-    if (!entity || !tagEntity || typeof logseqApi?.Editor?.addBlockTag !== "function") return false;
-    const entityUuid = getEntityUuid(entity);
-    const tagId = getEntityUuid(tagEntity) || getEntityId(tagEntity);
-    if (!entityUuid || tagId === void 0) return false;
-    if (await entityHasTag(logseqApi, entity, tagEntity, isDbGraph, skipQuery)) return false;
-    assertNotAborted(shouldAbort);
-    if (writer) {
-      await writer.addBlockTag(entityUuid, tagId);
-    } else {
-      await logseqApi.Editor.addBlockTag(entityUuid, tagId);
-    }
-    return true;
-  }
-  async function setPropertySafe(logseqApi, blockId, key, value, options, shouldAbort, writer) {
-    if (typeof logseqApi?.Editor?.upsertBlockProperty !== "function") return;
-    assertNotAborted(shouldAbort);
-    if (writer) {
-      await writer.upsertBlockProperty(blockId, key, value, options);
-    } else {
-      await logseqApi.Editor.upsertBlockProperty(blockId, key, value, options);
-    }
-  }
-  function isMarkdownPreBlock(block) {
-    if (!block || typeof block !== "object") return false;
-    if (block["preBlock?"] === true || block.preBlock === true) return true;
-    const raw = String(block.content || block.title || "").replace(/\r\n/g, "\n").trim();
-    if (!raw) return true;
-    return raw.split("\n").every((line) => INLINE_PROP_RE.test(line));
-  }
-  async function resolveMarkdownPreBlock(logseqApi, page, shouldAbort, dryRun, writer) {
-    if (!page || !page.uuid) return null;
-    let tree = [];
-    if (typeof logseqApi?.Editor?.getPageBlocksTree === "function") {
-      try {
-        tree = await logseqApi.Editor.getPageBlocksTree(page.uuid) || [];
-      } catch (_) {
-        tree = [];
+  function defaultFilterEntries(entries, settings = {}) {
+    const onlyNotes = settings.onlyEntriesWithNotes === true;
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      if (!entry) continue;
+      if (onlyNotes && !String(entry.note || "").trim()) continue;
+      if (entry.syncId) {
+        if (seen.has(entry.syncId)) continue;
+        seen.add(entry.syncId);
       }
+      out.push(entry);
     }
-    if (Array.isArray(tree) && tree.length > 0) {
-      const explicit = tree.find((b) => b && (b["preBlock?"] === true || b.preBlock === true));
-      if (explicit && explicit.uuid) return explicit;
-      if (tree[0] && tree[0].uuid && isMarkdownPreBlock(tree[0])) return tree[0];
-      if (!dryRun && tree[0] && tree[0].uuid) {
-        if (typeof logseqApi?.Editor?.prependBlockInPage === "function") {
-          assertNotAborted(shouldAbort);
-          const prep = writer ? await writer.prependBlockInPage(page.uuid, "") : await logseqApi.Editor.prependBlockInPage(page.uuid, "");
-          return prep || tree[0];
-        }
-        if (typeof logseqApi?.Editor?.insertBlock === "function") {
-          assertNotAborted(shouldAbort);
-          const ins = writer ? await writer.insertBlock(tree[0].uuid, "", { before: true, sibling: true }) : await logseqApi.Editor.insertBlock(tree[0].uuid, "", { before: true, sibling: true });
-          return ins || tree[0];
+    return out;
+  }
+  function planBatchBookTitles(payloads, settings, filterEntriesFn = defaultFilterEntries) {
+    const plans = /* @__PURE__ */ new Map();
+    const activeItems = [];
+    for (let i = 0; i < payloads.length; i++) {
+      const payload = payloads[i];
+      if (!payload || !payload.book) continue;
+      const entries = filterEntriesFn(payload.entries, settings);
+      if (entries.length === 0) continue;
+      const baseTitle = renderBookPageTitle(payload.book, settings);
+      activeItems.push({ index: i, book: payload.book, baseTitle });
+    }
+    const groups = /* @__PURE__ */ new Map();
+    for (const item of activeItems) {
+      const key = item.baseTitle.toLowerCase();
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item);
+    }
+    const reservedLower = /* @__PURE__ */ new Set();
+    for (const item of activeItems) {
+      const group = groups.get(item.baseTitle.toLowerCase());
+      const distinctBooks = [];
+      for (const member of group) {
+        if (!distinctBooks.some((b) => isSameBookIdentity(b, member.book))) {
+          distinctBooks.push(member.book);
         }
       }
-      return tree[0] && tree[0].uuid ? tree[0] : null;
-    }
-    if (!dryRun) {
-      if (typeof logseqApi?.Editor?.prependBlockInPage === "function") {
-        assertNotAborted(shouldAbort);
-        const prep = writer ? await writer.prependBlockInPage(page.uuid, "") : await logseqApi.Editor.prependBlockInPage(page.uuid, "");
-        return prep || null;
-      }
-      if (typeof logseqApi?.Editor?.appendBlockInPage === "function") {
-        assertNotAborted(shouldAbort);
-        const app = writer ? await writer.appendBlockInPage(page.uuid, "") : await logseqApi.Editor.appendBlockInPage(page.uuid, "");
-        return app || null;
+      if (distinctBooks.length <= 1) {
+        reservedLower.add(item.baseTitle.toLowerCase());
+        plans.set(item.index, {
+          baseTitle: item.baseTitle,
+          targetTitle: item.baseTitle,
+          disambiguated: false,
+          pageCollision: null,
+          reason: ""
+        });
       }
     }
-    return null;
-  }
-  async function readPagePropsSafe(logseqApi, page, isDbGraph = true, pagePropsCache = null, scanOpts = null) {
-    if (!page) return /* @__PURE__ */ Object.create(null);
-    const cacheKey = page.uuid || "";
-    const skipPreBlockWhenPropsPresent = Boolean(scanOpts && scanOpts.skipPreBlockWhenPropsPresent);
-    const preBlockLoaded = scanOpts && scanOpts.preBlockLoaded instanceof Set ? scanOpts.preBlockLoaded : null;
-    if (pagePropsCache && cacheKey && pagePropsCache.has(cacheKey)) {
-      if (isDbGraph || skipPreBlockWhenPropsPresent || preBlockLoaded && preBlockLoaded.has(cacheKey)) {
-        return pagePropsCache.get(cacheKey);
-      }
-    }
-    let apiProps = null;
-    if (typeof logseqApi?.Editor?.getPageProperties === "function") {
-      try {
-        const p = await logseqApi.Editor.getPageProperties(page.uuid || page.id || page.name);
-        if (p && typeof p === "object") apiProps = p;
-      } catch (_) {
-      }
-    }
-    const baseProps = mergeNonEmptyProps(page.propertiesTextValues, page.properties, apiProps);
-    const shouldSkipPreBlock = isDbGraph || !page.uuid || typeof logseqApi?.Editor?.getPageBlocksTree !== "function" || skipPreBlockWhenPropsPresent && Object.keys(baseProps).length > 0;
-    let preBlockProps = null;
-    let preBlockTextProps = null;
-    let preBlockInlineProps = null;
-    if (!shouldSkipPreBlock) {
-      try {
-        const tree = await logseqApi.Editor.getPageBlocksTree(page.uuid) || [];
-        const preBlock = tree.find((b) => b && (b["preBlock?"] === true || b["block/pre-block?"] === true || b.preBlock === true)) || (tree[0] && isMarkdownPreBlock(tree[0]) ? tree[0] : null);
-        if (preBlock) {
-          if (preBlock.propertiesTextValues && typeof preBlock.propertiesTextValues === "object") {
-            preBlockTextProps = preBlock.propertiesTextValues;
-          }
-          if (preBlock.properties && typeof preBlock.properties === "object") {
-            preBlockProps = preBlock.properties;
-          }
-          preBlockInlineProps = parseInlineProperties(preBlock.content || preBlock.title || "");
+    for (const group of groups.values()) {
+      const distinctBooks = [];
+      for (const member of group) {
+        if (!distinctBooks.some((b) => isSameBookIdentity(b, member.book))) {
+          distinctBooks.push(member.book);
         }
-        if (preBlockLoaded && cacheKey) preBlockLoaded.add(cacheKey);
-      } catch (_) {
       }
-    }
-    const merged = mergeNonEmptyProps(
-      preBlockInlineProps,
-      preBlockTextProps,
-      preBlockProps,
-      baseProps
-    );
-    if (pagePropsCache && cacheKey) {
-      pagePropsCache.set(cacheKey, merged);
-    }
-    return merged;
-  }
-  async function readBlockPropsSafe(logseqApi, block) {
-    const merged = getBlockPropsMerged(block);
-    if (typeof logseqApi?.Editor?.getBlockProperties === "function" && block && block.uuid) {
-      try {
-        const p = await logseqApi.Editor.getBlockProperties(block.uuid);
-        if (p && typeof p === "object") {
-          return mergeNonEmptyProps(merged, p);
+      if (distinctBooks.length <= 1) continue;
+      const assignedByIdentity = [];
+      for (const item of group) {
+        const existingAssign = assignedByIdentity.find((a) => isSameBookIdentity(a.book, item.book));
+        if (existingAssign) {
+          plans.set(item.index, { ...existingAssign.plan });
+          continue;
         }
-      } catch (_) {
+        const candidates = buildDisambiguationCandidates(item.baseTitle, item.book);
+        let chosen = candidates.find((c) => !reservedLower.has(c.toLowerCase())) || "";
+        if (!chosen) {
+          let n = 2;
+          while (reservedLower.has(`${item.baseTitle} (${n})`.toLowerCase())) n++;
+          chosen = `${item.baseTitle} (${n})`;
+        }
+        reservedLower.add(chosen.toLowerCase());
+        const plan = {
+          baseTitle: item.baseTitle,
+          targetTitle: chosen,
+          disambiguated: true,
+          pageCollision: "same-title",
+          reason: `Saved "${item.baseTitle}" as "${chosen}" because multiple books in this sync share the same title.`
+        };
+        assignedByIdentity.push({ book: item.book, plan });
+        plans.set(item.index, plan);
       }
     }
-    return merged;
+    return plans;
   }
   function extractTagNamesFromMdProp(rawTags) {
     const out = [];
@@ -11385,7 +11552,17 @@ ${preserved.join("\n")}` : preserved.join("\n");
     const list = Array.isArray(rawAliases) ? rawAliases : String(rawAliases).split(/[,\n]+/);
     return list.map((item) => sanitizeWikiLinkText2(String(item || "").replace(/^#+/, ""))).filter(Boolean);
   }
-  var AUTHOR_SUFFIXES = /* @__PURE__ */ new Set(["jr", "sr", "ii", "iii", "iv", "v", "phd", "md", "esq"]);
+  var AUTHOR_SUFFIXES = /* @__PURE__ */ new Set([
+    "jr",
+    "sr",
+    "ii",
+    "iii",
+    "iv",
+    "v",
+    "phd",
+    "md",
+    "esq"
+  ]);
   function tokenizeAuthorName(raw) {
     const cleaned = String(raw || "").replace(/\[\[/g, "").replace(/\]\]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
     if (!cleaned) return [];
@@ -11459,7 +11636,9 @@ ${preserved.join("\n")}` : preserved.join("\n");
   async function findPageByIsbn(logseqApi, isbn, schema, allMdPages, settings, cacheCtx) {
     const targetIsbn = normalizeIsbn(isbn);
     if (!targetIsbn) return null;
-    const isbnPropName = String(settings && settings.isbnProperty || DEFAULT_META_PROP_NAMES.isbn).trim();
+    const isbnPropName = String(
+      settings && settings.isbnProperty || DEFAULT_META_PROP_NAMES.isbn
+    ).trim();
     if (schema.isDbGraph && typeof logseqApi?.DB?.datascriptQuery === "function") {
       const isbnDesc = schema.metaProps && schema.metaProps.isbn;
       const isbnProp = isbnDesc && isbnDesc.entity || findBestProperty(schema.properties, isbnPropName, null);
@@ -11575,7 +11754,11 @@ ${preserved.join("\n")}` : preserved.join("\n");
     const authorPropDef = schema.isDbGraph ? schema.metaProps.author : null;
     const authorPropName = String(settings.authorProperty || DEFAULT_META_PROP_NAMES.author).trim();
     const rawExistingAuthor = authorPropDef ? readPropValue(props, authorPropDef.entity, authorPropDef.name) : readPropValue(props, null, authorPropName);
-    const existingAuthorStr = await resolvePropDisplayString(logseqApi, rawExistingAuthor, schema.isDbGraph);
+    const existingAuthorStr = await resolvePropDisplayString(
+      logseqApi,
+      rawExistingAuthor,
+      schema.isDbGraph
+    );
     const desiredBookTag = String(settings.bookTag || "Book").trim();
     let hasBookTag = false;
     if (schema.isDbGraph) {
@@ -11611,7 +11794,11 @@ ${preserved.join("\n")}` : preserved.join("\n");
     if (!entityPage) {
       if (dryRun) return null;
       assertNotAborted(shouldAbort);
-      entityPage = writer ? await writer.createPage(cleanName, {}, { redirect: false, createFirstBlock: false }) : await logseqApi.Editor.createPage(cleanName, {}, { redirect: false, createFirstBlock: false });
+      entityPage = writer ? await writer.createPage(cleanName, {}, { redirect: false, createFirstBlock: false }) : await logseqApi.Editor.createPage(
+        cleanName,
+        {},
+        { redirect: false, createFirstBlock: false }
+      );
       if (entityPage && schema.isDbGraph && tagEntity) {
         await addBlockTagIfMissing(logseqApi, entityPage, tagEntity, true, shouldAbort, writer, true);
       }
@@ -11710,9 +11897,19 @@ ${preserved.join("\n")}` : preserved.join("\n");
       page = await findPageByIsbn(logseqApi, book.isbn, schema, allMdPages, settings, cacheCtx);
     }
     if (!page) {
-      let existingCandidate = await findPageByTitleOrAlias(logseqApi, desiredTitle, allMdPages, cacheCtx);
+      let existingCandidate = await findPageByTitleOrAlias(
+        logseqApi,
+        desiredTitle,
+        allMdPages,
+        cacheCtx
+      );
       if (!existingCandidate && !disambiguated && book.title && book.title.toLowerCase() !== desiredTitle.toLowerCase()) {
-        const fallbackCandidate = await findPageByTitleOrAlias(logseqApi, book.title, allMdPages, cacheCtx);
+        const fallbackCandidate = await findPageByTitleOrAlias(
+          logseqApi,
+          book.title,
+          allMdPages,
+          cacheCtx
+        );
         if (fallbackCandidate) {
           const fallbackCheck = await inspectCandidatePage(
             logseqApi,
@@ -11728,13 +11925,22 @@ ${preserved.join("\n")}` : preserved.join("\n");
         }
       }
       if (existingCandidate) {
-        const check = await inspectCandidatePage(logseqApi, existingCandidate, book, schema, settings, cacheCtx);
+        const check = await inspectCandidatePage(
+          logseqApi,
+          existingCandidate,
+          book,
+          schema,
+          settings,
+          cacheCtx
+        );
         if (check.verdict === "reuse") {
           page = existingCandidate;
         } else if (check.verdict === "conflict-concept" && collisionPolicy === "attach") {
           page = existingCandidate;
           pageCollision = "concept-page";
-          const safeTitle = sanitizeWikiLinkText2(getEntityTitle(existingCandidate) || desiredTitle);
+          const safeTitle = sanitizeWikiLinkText2(
+            getEntityTitle(existingCandidate) || desiredTitle
+          );
           stats.warnings.push(
             `Added this book's details and highlights to your existing "[[${safeTitle}]]" page, as set in your Settings.`
           );
@@ -11746,12 +11952,24 @@ ${preserved.join("\n")}` : preserved.join("\n");
           });
           let resolvedTitle = "";
           for (const altTitle of candidateNames) {
-            const altExisting = await findPageByTitleOrAlias(logseqApi, altTitle, allMdPages, cacheCtx);
+            const altExisting = await findPageByTitleOrAlias(
+              logseqApi,
+              altTitle,
+              allMdPages,
+              cacheCtx
+            );
             if (!altExisting) {
               resolvedTitle = altTitle;
               break;
             }
-            const altCheck = await inspectCandidatePage(logseqApi, altExisting, book, schema, settings, cacheCtx);
+            const altCheck = await inspectCandidatePage(
+              logseqApi,
+              altExisting,
+              book,
+              schema,
+              settings,
+              cacheCtx
+            );
             if (altCheck.verdict === "reuse") {
               page = altExisting;
               resolvedTitle = altTitle;
@@ -11762,12 +11980,24 @@ ${preserved.join("\n")}` : preserved.join("\n");
             let n = 2;
             while (n < 100) {
               const numbered = `${baseTitle} (${n})`;
-              const numExisting = await findPageByTitleOrAlias(logseqApi, numbered, allMdPages, cacheCtx);
+              const numExisting = await findPageByTitleOrAlias(
+                logseqApi,
+                numbered,
+                allMdPages,
+                cacheCtx
+              );
               if (!numExisting) {
                 resolvedTitle = numbered;
                 break;
               }
-              const numCheck = await inspectCandidatePage(logseqApi, numExisting, book, schema, settings, cacheCtx);
+              const numCheck = await inspectCandidatePage(
+                logseqApi,
+                numExisting,
+                book,
+                schema,
+                settings,
+                cacheCtx
+              );
               if (numCheck.verdict === "reuse") {
                 page = numExisting;
                 resolvedTitle = numbered;
@@ -11788,7 +12018,14 @@ ${preserved.join("\n")}` : preserved.join("\n");
       }
     }
     if (!page && dryRun) {
-      return { page: null, pageCreated: false, tagAdded: false, targetTitle: desiredTitle, disambiguated, pageCollision };
+      return {
+        page: null,
+        pageCreated: false,
+        tagAdded: false,
+        targetTitle: desiredTitle,
+        disambiguated,
+        pageCollision
+      };
     }
     if (!page) {
       const initialProps = {};
@@ -11833,7 +12070,9 @@ ${preserved.join("\n")}` : preserved.join("\n");
           const originalTitle = desiredTitle;
           const parts = originalTitle.split("/").map((seg) => seg.trim()).filter(Boolean);
           const parentSegments = parts.slice(0, -1);
-          const collidingParent = parentSegments.find((seg) => Boolean(findBestTag(schema.tags, seg)));
+          const collidingParent = parentSegments.find(
+            (seg) => Boolean(findBestTag(schema.tags, seg))
+          );
           if (!collidingParent && parentSegments.length > 0) {
             let prefix = "";
             for (const seg of parentSegments) {
@@ -11842,10 +12081,14 @@ ${preserved.join("\n")}` : preserved.join("\n");
                 const existingParent = typeof logseqApi?.Editor?.getPage === "function" ? await logseqApi.Editor.getPage(prefix) : null;
                 if (!existingParent) {
                   assertNotAborted(shouldAbort);
-                  await writer.createPage(prefix, {}, {
-                    redirect: false,
-                    createFirstBlock: false
-                  });
+                  await writer.createPage(
+                    prefix,
+                    {},
+                    {
+                      redirect: false,
+                      createFirstBlock: false
+                    }
+                  );
                 }
               } catch (parentErr) {
                 if (isAbortError2(parentErr)) throw parentErr;
@@ -11896,10 +12139,25 @@ ${preserved.join("\n")}` : preserved.join("\n");
       throw new Error(`Could not find or create page for book: ${desiredTitle}`);
     }
     if (dryRun) {
-      return { page, pageCreated: false, tagAdded: false, targetTitle: desiredTitle, disambiguated, pageCollision };
+      return {
+        page,
+        pageCreated: false,
+        tagAdded: false,
+        targetTitle: desiredTitle,
+        disambiguated,
+        pageCollision
+      };
     }
     if (schema.isDbGraph && schema.bookTag) {
-      tagAdded = await addBlockTagIfMissing(logseqApi, page, schema.bookTag, true, shouldAbort, writer, pageCreated);
+      tagAdded = await addBlockTagIfMissing(
+        logseqApi,
+        page,
+        schema.bookTag,
+        true,
+        shouldAbort,
+        writer,
+        pageCreated
+      );
     }
     const existingProps = await readPagePropsSafe(
       logseqApi,
@@ -11919,7 +12177,15 @@ ${preserved.join("\n")}` : preserved.join("\n");
     const syncIdKey = schema.trackingProps.syncId.ident;
     if (!extractPropString(readPropValue(existingProps, syncIdKey, PROP_SYNC_ID))) {
       const targetUuid = await getMdPropTargetUuid();
-      await setPropertySafe(logseqApi, targetUuid, syncIdKey, book.externalBookId, void 0, shouldAbort, writer);
+      await setPropertySafe(
+        logseqApi,
+        targetUuid,
+        syncIdKey,
+        book.externalBookId,
+        void 0,
+        shouldAbort,
+        writer
+      );
       invalidatePagePropsCache(page.uuid);
       if (schema.isDbGraph) {
         addToGlobalSyncIdMap(cacheCtx, book.externalBookId, page, true);
@@ -11936,7 +12202,15 @@ ${preserved.join("\n")}` : preserved.join("\n");
           const existingRawTags = extractPropString(readPropValue(existingProps, null, "tags"));
           const nextTags = existingRawTags ? `${existingRawTags}, ${formattedTag}` : formattedTag;
           const targetUuid = await getMdPropTargetUuid();
-          await setPropertySafe(logseqApi, targetUuid, "tags", nextTags, void 0, shouldAbort, writer);
+          await setPropertySafe(
+            logseqApi,
+            targetUuid,
+            "tags",
+            nextTags,
+            void 0,
+            shouldAbort,
+            writer
+          );
           invalidatePagePropsCache(page.uuid);
         }
       }
@@ -11958,7 +12232,9 @@ ${preserved.join("\n")}` : preserved.join("\n");
         const currentVal = readPropValue(existingProps, metaDef.entity, metaDef.name);
         if (currentVal !== void 0) continue;
         if (metaDef.isNode) {
-          const names = Array.isArray(rawValue) ? rawValue.map((v) => sanitizeWikiLinkText2(v)).filter(Boolean) : [sanitizeWikiLinkText2(String(rawValue).replace(/^\[\[/, "").replace(/\]\]$/, ""))].filter(Boolean);
+          const names = Array.isArray(rawValue) ? rawValue.map((v) => sanitizeWikiLinkText2(v)).filter(Boolean) : [
+            sanitizeWikiLinkText2(String(rawValue).replace(/^\[\[/, "").replace(/\]\]$/, ""))
+          ].filter(Boolean);
           if (names.length === 0) continue;
           const nodeTag = field === "author" ? schema.authorTag : null;
           if (field === "author" && names.length > 1 && !metaDef.isMany) {
@@ -12031,7 +12307,15 @@ ${preserved.join("\n")}` : preserved.join("\n");
             }
             val = parsedYear;
           }
-          await setPropertySafe(logseqApi, page.uuid, metaDef.key, val, void 0, shouldAbort, writer);
+          await setPropertySafe(
+            logseqApi,
+            page.uuid,
+            metaDef.key,
+            val,
+            void 0,
+            shouldAbort,
+            writer
+          );
           invalidatePagePropsCache(page.uuid);
         }
       } else {
@@ -12107,19 +12391,49 @@ ${preserved.join("\n")}` : preserved.join("\n");
     }
     return created || null;
   }
-  async function findSyncedChild(logseqApi, parentBlock, schema) {
-    const children = Array.isArray(parentBlock && parentBlock.children) ? parentBlock.children : [];
-    const roleIdent = schema.trackingProps.role.ident;
-    for (const rawChild of children) {
-      const child = await resolveBlockTuple(logseqApi, rawChild);
-      if (!child) continue;
-      const props = await readBlockPropsSafe(logseqApi, child);
-      const role = extractPropString(readPropValue(props, roleIdent, PROP_ROLE));
-      if (role === ROLE_SYNCED_CHILD) {
-        return child;
+
+  // src/engine/reconcile.js
+  function preserveForeignInlineProps(existingRawText, nextContent) {
+    const nextStr = String(nextContent == null ? "" : nextContent).replace(/\r\n/g, "\n");
+    if (!existingRawText) return nextStr;
+    const existingNextKeys = /* @__PURE__ */ new Set();
+    for (const line of nextStr.split("\n")) {
+      const m = line.match(INLINE_PROP_RE);
+      if (m) existingNextKeys.add(m[1].trim().toLowerCase());
+    }
+    const preserved = [];
+    for (const line of String(existingRawText).replace(/\r\n/g, "\n").split("\n")) {
+      const m = line.match(INLINE_PROP_RE);
+      if (!m) continue;
+      const keyLower = m[1].trim().toLowerCase();
+      if (keyLower.startsWith("reading-sync-")) continue;
+      if (existingNextKeys.has(keyLower)) continue;
+      existingNextKeys.add(keyLower);
+      preserved.push(line);
+    }
+    if (preserved.length === 0) return nextStr;
+    return nextStr ? `${nextStr}
+${preserved.join("\n")}` : preserved.join("\n");
+  }
+  function buildMdBlockWithForeignAndTracking(baseBody, existingRawText, trackingProps) {
+    const withForeign = preserveForeignInlineProps(existingRawText, baseBody);
+    const effectiveRenderedHash = model_default.stableHash(
+      formatter_default.normalizeBlockTextForCompare(withForeign)
+    );
+    const lines = [];
+    if (withForeign) lines.push(withForeign);
+    for (const [k, v] of Object.entries({
+      ...trackingProps,
+      [PROP_RENDERED_HASH]: effectiveRenderedHash
+    })) {
+      if (v !== void 0 && v !== null && String(v).trim() !== "") {
+        lines.push(`${k}:: ${v}`);
       }
     }
-    return null;
+    return {
+      content: lines.join("\n"),
+      renderedHash: effectiveRenderedHash
+    };
   }
   function buildMdBlockTextWithProps(body, propMap) {
     const lines = body ? [body] : [];
@@ -12187,7 +12501,15 @@ ${propLines.join("\n")}` : propLines.join("\n");
     if (!blk || !blk.uuid || !schema.isDbGraph || !schema.quoteTag) return;
     await addBlockTagIfMissing(logseqApi, blk, schema.quoteTag, true, shouldAbort, writer);
     if (schema.locationProp && schema.locationProp.entity && entryLocator) {
-      await setPropertySafe(logseqApi, blk.uuid, schema.locationProp.key, entryLocator, void 0, shouldAbort, writer);
+      await setPropertySafe(
+        logseqApi,
+        blk.uuid,
+        schema.locationProp.key,
+        entryLocator,
+        void 0,
+        shouldAbort,
+        writer
+      );
     }
     if (schema.sourceProp && schema.sourceProp.entity && page) {
       const pageId = getEntityId(page);
@@ -12206,7 +12528,15 @@ ${propLines.join("\n")}` : propLines.join("\n");
         const pageTitle = page.title || page.name || "";
         if (pageTitle) {
           const value = schema.sourceProp.isMany ? [pageTitle] : pageTitle;
-          await setPropertySafe(logseqApi, blk.uuid, schema.sourceProp.key, value, void 0, shouldAbort, writer);
+          await setPropertySafe(
+            logseqApi,
+            blk.uuid,
+            schema.sourceProp.key,
+            value,
+            void 0,
+            shouldAbort,
+            writer
+          );
         }
       }
     }
@@ -12275,6 +12605,20 @@ ${propLines.join("\n")}` : propLines.join("\n");
       entryLocator
     };
   }
+  async function findSyncedChild(logseqApi, parentBlock, schema) {
+    const children = Array.isArray(parentBlock && parentBlock.children) ? parentBlock.children : [];
+    const roleIdent = schema.trackingProps.role.ident;
+    for (const rawChild of children) {
+      const child = await resolveBlockTuple(logseqApi, rawChild);
+      if (!child) continue;
+      const props = await readBlockPropsSafe(logseqApi, child);
+      const role = extractPropString(readPropValue(props, roleIdent, PROP_ROLE));
+      if (role === ROLE_SYNCED_CHILD) {
+        return child;
+      }
+    }
+    return null;
+  }
   async function reconcileEntry(logseqApi, page, parentContainer, entry, schema, settings, indexBySyncId, stats, bookStats, opts) {
     const dryRun = Boolean(opts && opts.dryRun);
     const shouldAbort = typeof (opts && opts.shouldAbort) === "function" ? opts.shouldAbort : () => false;
@@ -12296,7 +12640,9 @@ ${propLines.join("\n")}` : propLines.join("\n");
     const mdProcessedName = !schema.isDbGraph && schema.processedProp ? schema.processedProp.name : "";
     const parentTextForHash = mdProcessedName ? `${parentText}
 ${mdProcessedName}:: false` : parentText;
-    const parentRenderedHash = model_default.stableHash(formatter_default.normalizeBlockTextForCompare(parentTextForHash));
+    const parentRenderedHash = model_default.stableHash(
+      formatter_default.normalizeBlockTextForCompare(parentTextForHash)
+    );
     const childRenderedHash = childText ? model_default.stableHash(formatter_default.normalizeBlockTextForCompare(childText)) : "";
     const syncIdIdent = schema.trackingProps.syncId.ident;
     const contentHashIdent = schema.trackingProps.contentHash.ident;
@@ -12308,9 +12654,9 @@ ${mdProcessedName}:: false` : parentText;
     const recordSyncedEntryId = () => {
       if (syncedEntryIdSet && entry.syncId) syncedEntryIdSet.add(entry.syncId);
     };
-    let indexed = indexBySyncId.get(entry.syncId) || null;
+    const indexed = indexBySyncId.get(entry.syncId) || null;
     let existing = indexed ? indexed.block || indexed : null;
-    let resolvedProps = indexed && indexed.resolvedProps ? indexed.resolvedProps : null;
+    const resolvedProps = indexed && indexed.resolvedProps ? indexed.resolvedProps : null;
     if (!existing) {
       let lookup;
       if (schema.isDbGraph && cacheCtx && cacheCtx.globalSyncIdSupported && cacheCtx.globalSyncIdMap) {
@@ -12439,7 +12785,15 @@ ${mdProcessedName}:: false` : parentText;
       }
       try {
         if (created && created.uuid && schema.isDbGraph) {
-          await setPropertySafe(logseqApi, created.uuid, syncIdIdent, entry.syncId, void 0, shouldAbort, writer);
+          await setPropertySafe(
+            logseqApi,
+            created.uuid,
+            syncIdIdent,
+            entry.syncId,
+            void 0,
+            shouldAbort,
+            writer
+          );
           await setPropertySafe(
             logseqApi,
             created.uuid,
@@ -12450,10 +12804,26 @@ ${mdProcessedName}:: false` : parentText;
             writer
           );
           if (schema.processedProp && schema.processedProp.entity) {
-            await setPropertySafe(logseqApi, created.uuid, schema.processedProp.key, false, void 0, shouldAbort, writer);
+            await setPropertySafe(
+              logseqApi,
+              created.uuid,
+              schema.processedProp.key,
+              false,
+              void 0,
+              shouldAbort,
+              writer
+            );
           }
           if (quoteStyle === "quote-tag" && parentIsQuote) {
-            await applyQuoteTagMetadata(logseqApi, created, page, entryLocator, schema, shouldAbort, writer);
+            await applyQuoteTagMetadata(
+              logseqApi,
+              created,
+              page,
+              entryLocator,
+              schema,
+              shouldAbort,
+              writer
+            );
           }
           if (matchedColorTag) {
             const colorTag = findBestTag(schema.tags, matchedColorTag);
@@ -12468,7 +12838,9 @@ ${mdProcessedName}:: false` : parentText;
             [PROP_RENDERED_HASH]: childRenderedHash
           });
           assertNotAborted(shouldAbort);
-          const childCreated = await writer.insertBlock(created.uuid, childContent, { sibling: false });
+          const childCreated = await writer.insertBlock(created.uuid, childContent, {
+            sibling: false
+          });
           if (childCreated && childCreated.uuid && schema.isDbGraph) {
             await setPropertySafe(
               logseqApi,
@@ -12489,12 +12861,28 @@ ${mdProcessedName}:: false` : parentText;
               writer
             );
             if (quoteStyle === "quote-tag" && childIsQuote) {
-              await applyQuoteTagMetadata(logseqApi, childCreated, page, entryLocator, schema, shouldAbort, writer);
+              await applyQuoteTagMetadata(
+                logseqApi,
+                childCreated,
+                page,
+                entryLocator,
+                schema,
+                shouldAbort,
+                writer
+              );
             }
           }
         }
         if (created && created.uuid && schema.isDbGraph) {
-          await setPropertySafe(logseqApi, created.uuid, contentHashIdent, entry.contentHash, void 0, shouldAbort, writer);
+          await setPropertySafe(
+            logseqApi,
+            created.uuid,
+            contentHashIdent,
+            entry.contentHash,
+            void 0,
+            shouldAbort,
+            writer
+          );
         }
       } catch (postInsertErr) {
         if (created && isAbortError2(postInsertErr)) {
@@ -12633,13 +13021,33 @@ ${mdProcessedName}:: false` : parentText;
           writer
         );
         if (quoteStyle === "quote-tag" && parentIsQuote) {
-          await applyQuoteTagMetadata(logseqApi, existing, page, entryLocator, schema, shouldAbort, writer);
+          await applyQuoteTagMetadata(
+            logseqApi,
+            existing,
+            page,
+            entryLocator,
+            schema,
+            shouldAbort,
+            writer
+          );
         }
         if (!storedHash) {
           if (schema.processedProp && schema.processedProp.entity) {
-            const curProc = readPropValue(existingProps, schema.processedProp.ident, schema.processedProp.name);
+            const curProc = readPropValue(
+              existingProps,
+              schema.processedProp.ident,
+              schema.processedProp.name
+            );
             if (curProc === void 0) {
-              await setPropertySafe(logseqApi, existing.uuid, schema.processedProp.key, false, void 0, shouldAbort, writer);
+              await setPropertySafe(
+                logseqApi,
+                existing.uuid,
+                schema.processedProp.key,
+                false,
+                void 0,
+                shouldAbort,
+                writer
+              );
             }
           }
           if (matchedColorTag) {
@@ -12704,7 +13112,9 @@ ${mdProcessedName}:: false` : parentText;
             [PROP_RENDERED_HASH]: childRenderedHash
           });
           assertNotAborted(shouldAbort);
-          const newChild = await writer.insertBlock(existing.uuid, nextChildContent, { sibling: false });
+          const newChild = await writer.insertBlock(existing.uuid, nextChildContent, {
+            sibling: false
+          });
           if (newChild && newChild.uuid && schema.isDbGraph) {
             await setPropertySafe(
               logseqApi,
@@ -12725,7 +13135,15 @@ ${mdProcessedName}:: false` : parentText;
               writer
             );
             if (quoteStyle === "quote-tag" && childIsQuote) {
-              await applyQuoteTagMetadata(logseqApi, newChild, page, entryLocator, schema, shouldAbort, writer);
+              await applyQuoteTagMetadata(
+                logseqApi,
+                newChild,
+                page,
+                entryLocator,
+                schema,
+                shouldAbort,
+                writer
+              );
             }
           }
         }
@@ -12795,10 +13213,9 @@ ${mdProcessedName}:: false` : parentText;
     bookStats.updated++;
     recordSyncedEntryId();
   }
-  function delay(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-  }
-  function filterAndDedupeEntries(entries, settings) {
+
+  // src/sync-engine.js
+  function filterAndDedupeEntries(entries, settings = {}) {
     const onlyNotes = settings.onlyEntriesWithNotes === true;
     const seen = /* @__PURE__ */ new Set();
     const out = [];
@@ -12861,7 +13278,9 @@ ${mdProcessedName}:: false` : parentText;
         locationMatched: false,
         sourcePropertyName: desiredSourcePropName,
         sourceMatched: false,
-        missingColorTags: []
+        missingColorTags: [],
+        willCreateColorTags: [],
+        templateTagCollision: null
       },
       warnings: [],
       errors: []
@@ -12907,7 +13326,11 @@ ${mdProcessedName}:: false` : parentText;
           await ensureWritableSchema(logseqApi, writer, schema, settings, shouldAbort);
         }
       } else {
-        schema = await resolveSchema(logseqApi, settings, isDbGraph, { dryRun, shouldAbort, writer });
+        schema = await resolveSchema(logseqApi, settings, isDbGraph, {
+          dryRun,
+          shouldAbort,
+          writer
+        });
       }
     } catch (err) {
       if (isAbortError2(err) || shouldAbort()) {
@@ -12918,6 +13341,9 @@ ${mdProcessedName}:: false` : parentText;
       }
       throw err;
     }
+    const missingColorTags = Array.isArray(schema.missingColorTags) ? [...schema.missingColorTags] : [];
+    const templateTagCollision = detectTemplateTagCollision(settings, schema);
+    schema.templateTagCollision = templateTagCollision;
     stats.schemaReport = {
       isDbGraph: Boolean(schema.isDbGraph),
       bookTag: String(settings.bookTag || "Book").trim(),
@@ -12930,11 +13356,23 @@ ${mdProcessedName}:: false` : parentText;
       locationMatched: Boolean(schema.locationMatched),
       sourcePropertyName: desiredSourcePropName,
       sourceMatched: Boolean(schema.sourceMatched),
-      missingColorTags: [...schema.missingColorTags || []]
+      missingColorTags,
+      willCreateColorTags: schema.isDbGraph && settings.createMissingColorTags === true ? [...missingColorTags] : [],
+      templateTagCollision
     };
-    if (schema.isDbGraph && Array.isArray(schema.missingColorTags) && schema.missingColorTags.length > 0) {
+    if (dryRun && templateTagCollision) {
+      const {
+        parentSegment: seg,
+        template: rawTemplate,
+        suggestedTemplate
+      } = templateTagCollision;
       stats.warnings.push(
-        `colorTagMap references tags not found in this DB graph: ${schema.missingColorTags.join(", ")}.`
+        `Page title template "${rawTemplate}" uses "${seg}/" as a namespace, which conflicts with the #${seg} tag in Logseq DB graphs and will fall back to "${suggestedTemplate}". Consider using "${suggestedTemplate}" or a non-tag prefix like "Reading/{{title}}".`
+      );
+    }
+    if (schema.isDbGraph && missingColorTags.length > 0 && !(dryRun && settings.createMissingColorTags === true)) {
+      stats.warnings.push(
+        `colorTagMap references tags not found in this DB graph: ${missingColorTags.join(", ")}.`
       );
     }
     const processedSetting = String(settings.processedProperty || "").trim();
@@ -12955,7 +13393,7 @@ ${mdProcessedName}:: false` : parentText;
     }
     const sectionHeading = settings.syncSectionHeading !== void 0 ? settings.syncSectionHeading : "Synced Highlights";
     const groupByChapter = settings.groupByChapter === true;
-    const titlePlans = planBatchBookTitles(activePayloads, settings);
+    const titlePlans = planBatchBookTitles(activePayloads, settings, filterAndDedupeEntries);
     const cacheCtx = {
       pagePropsCache: /* @__PURE__ */ new Map(),
       preBlockLoaded: /* @__PURE__ */ new Set(),
@@ -13343,14 +13781,21 @@ ${mdProcessedName}:: false` : parentText;
           const canInsertChild = parentBlock && parentBlock.uuid && typeof logseqApi?.Editor?.insertBlock === "function";
           const linesToLog = [];
           if (booksWithNewEntries.length > 10) {
-            const totalHighlights = booksWithNewEntries.reduce((s, b) => s + b.addedHighlights, 0);
+            const totalHighlights = booksWithNewEntries.reduce(
+              (s, b) => s + b.addedHighlights,
+              0
+            );
             const totalNotes = booksWithNewEntries.reduce((s, b) => s + b.addedNotes, 0);
             const totalAdded = booksWithNewEntries.reduce((s, b) => s + b.added, 0);
             const countText = formatJournalEntryCounts(totalHighlights, totalNotes, totalAdded);
             linesToLog.push(`Imported notes from ${booksWithNewEntries.length} books (${countText})`);
           } else {
             for (const item of booksWithNewEntries) {
-              const countText = formatJournalEntryCounts(item.addedHighlights, item.addedNotes, item.added);
+              const countText = formatJournalEntryCounts(
+                item.addedHighlights,
+                item.addedNotes,
+                item.added
+              );
               linesToLog.push(`[[${item.pageTitle}]] (${countText})`);
             }
           }
@@ -13374,7 +13819,12 @@ ${mdProcessedName}:: false` : parentText;
       }
     }
     stats.syncedEntryIds = Array.from(syncedEntryIdSet);
-    emitProgress("done", stats.aborted ? stats.booksProcessed : activePayloads.length, activePayloads.length, "");
+    emitProgress(
+      "done",
+      stats.aborted ? stats.booksProcessed : activePayloads.length,
+      activePayloads.length,
+      ""
+    );
     return stats;
   }
   async function previewPayloads(logseqApi, payloads, settings = {}, opts = {}) {
@@ -13390,6 +13840,9 @@ ${mdProcessedName}:: false` : parentText;
     syncPayloads,
     previewPayloads,
     resolveSchema,
+    ensureWritableSchema,
+    detectTemplateTagCollision,
+    filterAndDedupeEntries,
     findByName,
     extractPropString,
     isNodeProperty,
@@ -13768,15 +14221,17 @@ ${mdProcessedName}:: false` : parentText;
   function renderServerCard(adapter15, busy) {
     const id = escapeHtml(adapter15.id);
     const name = adapter15.name || adapter15.id || "Server";
-    const isExpired = adapter15.sessionExpired === true;
-    const dotClass = isExpired ? "lrs-status-dot lrs-status-dot-warn" : "lrs-status-dot lrs-status-dot-ok";
-    const authPillClass = isExpired ? "lrs-server-auth-pill lrs-server-auth-pill-warn" : "lrs-server-auth-pill";
+    const isPaused = adapter15.paused === true && !adapter15.configured;
+    const isExpired = !isPaused && adapter15.sessionExpired === true;
+    const dotClass = isExpired || isPaused ? "lrs-status-dot lrs-status-dot-warn" : "lrs-status-dot lrs-status-dot-ok";
+    const authPillClass = isExpired || isPaused ? "lrs-server-auth-pill lrs-server-auth-pill-warn" : "lrs-server-auth-pill";
     const metaParts = [];
     if (adapter15.connectionLabel) {
       metaParts.push(`<span class="lrs-server-card-meta">${escapeHtml(adapter15.connectionLabel)}</span>`);
     }
-    if (adapter15.authStatusLabel) {
-      metaParts.push(`<span class="${authPillClass}">${escapeHtml(adapter15.authStatusLabel)}</span>`);
+    const authLabel = adapter15.authStatusLabel || (isPaused ? "Paused" : "");
+    if (authLabel) {
+      metaParts.push(`<span class="${authPillClass}">${escapeHtml(authLabel)}</span>`);
     }
     const rawStability = typeof adapter15.stability === "string" ? adapter15.stability.trim().toLowerCase() : "";
     const tooltipParts = [];
@@ -13791,6 +14246,30 @@ ${mdProcessedName}:: false` : parentText;
       tooltipAttr
     )}>${rawStability}</span>` : "";
     const nameTitleAttr = stabilityPillHtml ? "" : tooltipAttr;
+    if (isPaused) {
+      return `
+      <div class="lrs-server-card lrs-server-card-paused" data-server-card-id="${id}">
+        <div class="lrs-server-card-header">
+          <div class="lrs-server-card-title-row">
+            <span class="${dotClass}" aria-hidden="true"></span>
+            <span class="lrs-server-card-name"${nameTitleAttr}>${escapeHtml(name)}</span>
+            ${stabilityPillHtml}
+          </div>
+          ${metaParts.length > 0 ? `<div class="lrs-server-card-sub">${metaParts.join("")}</div>` : ""}
+        </div>
+        <button
+          type="button"
+          class="lrs-btn lrs-btn-primary"
+          data-pause-adapter-id="${id}"
+          ${busy ? "disabled" : ""}
+        >${escapeHtml(`Resume ${name}`)}</button>
+        <div class="lrs-server-card-actions">
+          <button type="button" class="lrs-btn lrs-btn-subtle" data-setup-adapter-id="${id}" ${busy ? "disabled" : ""}>Update Login</button>
+          <button type="button" class="lrs-btn lrs-btn-subtle" data-signout-adapter-id="${id}" ${busy ? "disabled" : ""}>Sign Out</button>
+        </div>
+      </div>
+    `;
+    }
     const expiredBanner = isExpired ? `
       <div class="lrs-server-expired" role="alert">
         <span>Session expired \u2014 sign in again to continue syncing.</span>
@@ -13802,6 +14281,15 @@ ${mdProcessedName}:: false` : parentText;
         >Sign In Again</button>
       </div>
     ` : "";
+    const pauseBtn = `
+    <button
+      type="button"
+      class="lrs-btn lrs-btn-subtle lrs-server-resync-btn"
+      data-pause-adapter-id="${id}"
+      title="Temporarily pause syncing for this server without signing out."
+      ${busy ? "disabled" : ""}
+    >Pause</button>
+  `;
     const fullResyncBtn = adapter15.hasCursor === true ? `
         <button
           type="button"
@@ -13834,7 +14322,10 @@ ${mdProcessedName}:: false` : parentText;
         <button type="button" class="lrs-btn lrs-btn-subtle" data-setup-adapter-id="${id}" ${busy ? "disabled" : ""}>Update Login</button>
         <button type="button" class="lrs-btn lrs-btn-subtle" data-signout-adapter-id="${id}" ${busy ? "disabled" : ""}>Sign Out</button>
       </div>
-      ${fullResyncBtn}
+      <div class="lrs-server-card-extra">
+        ${pauseBtn}
+        ${fullResyncBtn}
+      </div>
     </div>
   `;
   }
@@ -13874,14 +14365,16 @@ ${mdProcessedName}:: false` : parentText;
   }
   function renderServerTabPanel(state, remoteAdapters, configuredRemotes, activeTab, busy, showQuickSetup) {
     const isHidden = activeTab !== "server";
-    const unconnectedRemotes = remoteAdapters.filter((a) => a && !a.configured);
+    const pausedRemotes = remoteAdapters.filter((a) => a && !a.configured && a.paused);
+    const activeOrPausedRemotes = [...configuredRemotes, ...pausedRemotes];
+    const unconnectedRemotes = remoteAdapters.filter((a) => a && !a.configured && !a.paused);
     const autoSyncNotice = state && state.autoSyncNotice ? String(state.autoSyncNotice) : "";
     const noticeHtml = autoSyncNotice ? `<div class="lrs-autosync-pill">${escapeHtml(autoSyncNotice)}</div>` : "";
-    const cardsHtml = configuredRemotes.map((adapter15) => renderServerCard(adapter15, busy)).join("");
+    const cardsHtml = activeOrPausedRemotes.map((adapter15) => renderServerCard(adapter15, busy)).join("");
     const connectHtml = renderConnectServerCard(
       state,
       remoteAdapters,
-      configuredRemotes,
+      activeOrPausedRemotes,
       unconnectedRemotes,
       busy,
       showQuickSetup
@@ -14043,6 +14536,9 @@ ${mdProcessedName}:: false` : parentText;
     if (!report || typeof report !== "object") return "";
     const missingProps = Array.isArray(report.missingProperties) ? report.missingProperties : [];
     const matchedProps = Array.isArray(report.matchedProperties) ? report.matchedProperties : [];
+    const willCreateColorTags = Array.isArray(report.willCreateColorTags) ? report.willCreateColorTags.filter(Boolean) : [];
+    const missingColorTags = Array.isArray(report.missingColorTags) ? report.missingColorTags.filter(Boolean) : [];
+    const templateCollision = report.templateTagCollision && typeof report.templateTagCollision === "object" ? report.templateTagCollision : null;
     if (!report.isDbGraph) {
       return `<div class="lrs-badges"><span class="lrs-badge lrs-badge-ok">Markdown graph</span></div>`;
     }
@@ -14050,6 +14546,8 @@ ${mdProcessedName}:: false` : parentText;
     const summaryTokens = [];
     const hasBookTagWarning = Boolean(report.bookTag && !report.matchedBookTag);
     let hasSkippedOptionalProps = false;
+    let hasMissingColorTags = false;
+    let hasExpandedNotice = false;
     if (report.bookTag) {
       const cls = report.matchedBookTag ? "lrs-badge-ok" : "lrs-badge-warn";
       const label = report.matchedBookTag ? `#${report.bookTag} matched` : `#${report.bookTag} will be created`;
@@ -14077,6 +14575,32 @@ ${mdProcessedName}:: false` : parentText;
       badges.push(`<span class="lrs-badge lrs-badge-ok">${escapeHtml(sourcePropertyName)}</span>`);
       summaryTokens.push(sourcePropertyName);
     }
+    if (willCreateColorTags.length > 0) {
+      hasExpandedNotice = true;
+      const formatted = willCreateColorTags.map((t) => `#${String(t).replace(/^#+/, "")}`).join(", ");
+      badges.push(
+        `<span class="lrs-badge lrs-badge-ok">Color tags to create: ${escapeHtml(formatted)}</span>`
+      );
+    } else if (missingColorTags.length > 0) {
+      hasSkippedOptionalProps = true;
+      hasMissingColorTags = true;
+      const formatted = missingColorTags.map((t) => `#${String(t).replace(/^#+/, "")}`).join(", ");
+      badges.push(
+        `<span class="lrs-badge lrs-badge-warn">Missing color tags (skipped): ${escapeHtml(
+          formatted
+        )}</span>`
+      );
+    }
+    if (templateCollision) {
+      hasExpandedNotice = true;
+      const seg = String(templateCollision.parentSegment || report.bookTag || "Book");
+      const suggested = String(templateCollision.suggestedTemplate || "{{title}} (Book)");
+      badges.push(
+        `<span class="lrs-badge lrs-badge-warn">Template namespace "${escapeHtml(
+          seg
+        )}/" conflicts with #${escapeHtml(seg)} tag (will use "${escapeHtml(suggested)}")</span>`
+      );
+    }
     if (missingProps.length > 0) {
       hasSkippedOptionalProps = true;
       badges.push(
@@ -14086,7 +14610,7 @@ ${mdProcessedName}:: false` : parentText;
       );
     }
     if (badges.length === 0) return "";
-    if (!hasSkippedOptionalProps && !hasBookTagWarning) {
+    if (!hasSkippedOptionalProps && !hasBookTagWarning && !hasExpandedNotice) {
       const summaryText = summaryTokens.length > 0 ? summaryTokens.join(", ") : `${badges.length} matched`;
       return `
       <details class="lrs-schema-details">
@@ -14095,7 +14619,14 @@ ${mdProcessedName}:: false` : parentText;
       </details>
     `;
     }
-    const helperHtml = hasSkippedOptionalProps ? `<div class="lrs-helper">To fill these automatically, turn on 'Create missing metadata properties' under Settings \u2192 Logseq Property Mapping.</div>` : "";
+    let helperHtml = "";
+    if (missingProps.length > 0 && hasMissingColorTags) {
+      helperHtml = `<div class="lrs-helper">To create these automatically, turn on 'Create missing metadata properties' and 'Create missing highlight color tags' under Settings \u2192 Logseq Property Mapping.</div>`;
+    } else if (hasMissingColorTags) {
+      helperHtml = `<div class="lrs-helper">To create these automatically, turn on 'Create missing highlight color tags' under Settings \u2192 Logseq Property Mapping.</div>`;
+    } else if (hasSkippedOptionalProps) {
+      helperHtml = `<div class="lrs-helper">To fill these automatically, turn on 'Create missing metadata properties' under Settings \u2192 Logseq Property Mapping.</div>`;
+    }
     return `
     <div class="lrs-badges">${badges.join("")}</div>
     ${helperHtml}
@@ -14174,18 +14705,21 @@ ${mdProcessedName}:: false` : parentText;
     const busyConfirmLabel = isFilePreview ? "Importing\u2026" : "Syncing\u2026";
     const confirmText = `${verb} ${actionableNoteCount} Note${actionableNoteCount === 1 ? "" : "s"} (${actionableBookCount} Book${actionableBookCount === 1 ? "" : "s"})`;
     const primaryBtn = actionableNoteCount > 0 ? `<button type="button" class="lrs-btn lrs-btn-primary" id="lrs-confirm-sync-btn" ${busy ? "disabled" : ""}>${busy ? escapeHtml(busyConfirmLabel) : escapeHtml(confirmText)}</button>` : "";
+    const emptyNoticeHtml = actionableNoteCount === 0 ? `<div class="lrs-preview-empty" id="lrs-preview-empty">Nothing new to import \u2014 everything selected is already up to date in Logseq.</div>` : "";
+    const dismissBtnHtml = actionableNoteCount > 0 ? `<button type="button" class="lrs-btn" id="lrs-preview-dismiss-btn" aria-label="Discard preview" ${busy ? "disabled" : ""}>Discard Preview</button>` : `<button type="button" class="lrs-btn lrs-btn-primary" id="lrs-preview-dismiss-btn" aria-label="Discard preview" ${busy ? "disabled" : ""}>Done</button>`;
     return `
     <div class="lrs-preview" id="lrs-preview-card">
       <div class="lrs-preview-banner">Preview Only \u2014 Nothing has been written to Logseq yet</div>
       <div class="lrs-preview-context">${escapeHtml(contextParts.join(" \xB7 "))}</div>
       <div class="lrs-preview-totals">${escapeHtml(impactText)}</div>
+      ${emptyNoticeHtml}
       ${schemaHtml}
       ${samplesHtml}
       ${selectAllHtml}
       ${filterInputHtml}
       ${bookRows}
       <div class="lrs-preview-footer">
-        <button type="button" class="lrs-btn" id="lrs-preview-dismiss-btn" aria-label="Discard preview" ${busy ? "disabled" : ""}>Discard Preview</button>
+        ${dismissBtnHtml}
         ${primaryBtn}
       </div>
     </div>
@@ -14785,6 +15319,10 @@ ${mdProcessedName}:: false` : parentText;
       grid-template-columns: 1fr 1fr;
       gap: 5px;
     }
+    .lrs-server-card-extra {
+      display: flex;
+      gap: 5px;
+    }
     .lrs-server-resync-btn {
       font-size: 11.5px;
       padding: 5px 8px;
@@ -15055,6 +15593,15 @@ ${mdProcessedName}:: false` : parentText;
       font-size: 12.5px;
       font-weight: 600;
       color: var(--lrs-fg);
+      line-height: 1.35;
+    }
+    .lrs-preview-empty {
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--lrs-success-border);
+      background: var(--lrs-success-bg);
+      color: var(--lrs-success-fg);
+      font-size: 12px;
       line-height: 1.35;
     }
     .lrs-schema-details {
@@ -15438,7 +15985,7 @@ ${mdProcessedName}:: false` : parentText;
     getStyles: getHostStyles
   };
 
-  // index.js
+  // src/runtime/constants.js
   var MAX_IMPORT_FILE_BYTES = 25 * 1024 * 1024;
   var MAX_IMPORT_BATCH_BYTES = 50 * 1024 * 1024;
   var MIN_AUTO_SYNC_MINUTES = 1;
@@ -15491,17 +16038,31 @@ ${mdProcessedName}:: false` : parentText;
     ".m4b"
   ]);
   var MAX_TOMBSTONES = 1e5;
-  var MAX_SYNC_HISTORY = 10;
+  var MAX_HISTORY_ENTRIES = 10;
   var MAX_MANIFEST_BOOKS = 20;
   var MAX_CREATED_BLOCKS2 = 500;
   var UNIFIED_DEFAULT_ACCEPT = ".txt,.html,.htm,.csv,.json,.jsonld,.lua,.annot,.xml,.md,.markdown,.mrexpt";
   var SECRET_FIELD_KEY_RE = /password|token|apikey|api_key|clientsecret|client_secret|secret/i;
   var STARTER_QUERIES = [
+    ";; === Logseq Database (DB) Graph Queries ===",
     ";; Reading Sync \u2014 All Synced Books (Logseq DB)",
     "{{query (page-tags #Book)}}",
     "",
     ";; Reading Sync \u2014 All Synced Quotes (Logseq DB, when using #Quote style)",
     "{{query (and #Quote (property :Source))}}",
+    "",
+    ";; Reading Sync \u2014 Synced Books via Datalog (Logseq DB)",
+    "#+BEGIN_QUERY",
+    '{:title "All Synced Books (Logseq DB)"',
+    " :query [:find (pull ?p [*])",
+    "         :where",
+    "         [?p :block/tags ?t]",
+    '         [?t :block/title "Book"]]}',
+    "#+END_QUERY",
+    "",
+    ";; === Logseq Markdown Graph Queries ===",
+    ";; Reading Sync \u2014 All Synced Books (Logseq Markdown)",
+    '{{query (page-property :tags "Book")}}',
     "",
     ";; Reading Sync \u2014 Recent Synced Highlights (Markdown & Datalog)",
     "#+BEGIN_QUERY",
@@ -15526,11 +16087,169 @@ ${mdProcessedName}:: false` : parentText;
     '         [(not= ?role "synced-child")]',
     "         [(get ?p :processed? false) ?done]",
     "         [(not= ?done true)]]}",
-    "#+END_QUERY",
-    "",
-    ";; Reading Sync \u2014 All Synced Books (Logseq Markdown)",
-    '{{query (page-property :tags "Book")}}'
+    "#+END_QUERY"
   ].join("\n");
+  function getSafeLocalStorage() {
+    try {
+      if (typeof globalThis === "undefined") return null;
+      const isNode = typeof process !== "undefined" && process && process.versions && Boolean(process.versions.node);
+      const desc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+      if (!desc) return null;
+      if (isNode && typeof desc.get === "function" && !("value" in desc)) {
+        const hasFileFlag = Array.isArray(process.execArgv) && process.execArgv.some((a) => String(a).startsWith("--localstorage-file"));
+        if (!hasFileFlag) return null;
+      }
+      const ls = "value" in desc ? desc.value : globalThis.localStorage;
+      if (!ls || typeof ls.getItem !== "function" || typeof ls.setItem !== "function") {
+        return null;
+      }
+      return ls;
+    } catch (_) {
+      return null;
+    }
+  }
+  function getUtf8ByteLength(str) {
+    const value = String(str || "");
+    if (typeof TextEncoder === "function") {
+      return new TextEncoder().encode(value).length;
+    }
+    if (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function") {
+      return Buffer.byteLength(value, "utf8");
+    }
+    return value.length;
+  }
+  function createAbortControllerSafe() {
+    if (typeof AbortController === "function") {
+      return new AbortController();
+    }
+    return null;
+  }
+  function isAbortError3(err) {
+    return Boolean(err && err.name === "AbortError");
+  }
+  function isSessionExpiredError(err) {
+    return Boolean(err && (err.code === "SESSION_EXPIRED" || err.sessionExpired === true));
+  }
+  function normalizeBookId(raw) {
+    return String(raw == null ? "" : raw).trim();
+  }
+  function normalizeIsbnValue(raw) {
+    if (model_default && typeof model_default.normalizeIsbn13 === "function") {
+      const normalized = model_default.normalizeIsbn13(raw);
+      if (normalized) return normalized;
+    }
+    return String(raw == null ? "" : raw).replace(/[^0-9a-zA-Z]/g, "").toUpperCase();
+  }
+  function unwrapPropValue(val, depth = 0) {
+    if (val === void 0 || val === null || depth > 5) return "";
+    if (typeof val === "string") return val.trim();
+    if (typeof val === "number" || typeof val === "boolean") return String(val);
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        const s = unwrapPropValue(item, depth + 1);
+        if (s) return s;
+      }
+      return "";
+    }
+    if (typeof val === "object") {
+      for (const field of ["title", "block/title", "value", "content", "name", "block/name"]) {
+        if (val[field] !== void 0 && val[field] !== null) {
+          const s = unwrapPropValue(val[field], depth + 1);
+          if (s) return s;
+        }
+      }
+    }
+    return "";
+  }
+  function normalizePropSuffix(raw) {
+    const stripped = String(raw == null ? "" : raw).replace(/^:+/, "").trim();
+    const slashIdx = stripped.lastIndexOf("/");
+    const tail = slashIdx !== -1 ? stripped.slice(slashIdx + 1) : stripped;
+    return tail.replace(/[-_\s]+/g, "").toLowerCase();
+  }
+  function findPagePropValue(pageProps, candidateNames) {
+    if (!pageProps || typeof pageProps !== "object") return "";
+    const targets = new Set(
+      (candidateNames || []).map((n) => normalizePropSuffix(n)).filter(Boolean)
+    );
+    for (const name of candidateNames || []) {
+      if (!name) continue;
+      if (Object.prototype.hasOwnProperty.call(pageProps, name)) {
+        const val = unwrapPropValue(pageProps[name]);
+        if (val) return val;
+      }
+    }
+    for (const [k, v] of Object.entries(pageProps)) {
+      if (targets.has(normalizePropSuffix(k))) {
+        const val = unwrapPropValue(v);
+        if (val) return val;
+      }
+    }
+    return "";
+  }
+  function formatBookTitlesHint(books, maxTitles = 3) {
+    if (!Array.isArray(books) || books.length === 0) return "";
+    const changed = books.filter((b) => (Number(b.added) || 0) > 0 || (Number(b.updated) || 0) > 0);
+    const source = changed.length > 0 ? changed : books;
+    const titles = source.map((b) => String(b.title || b.pageName || "").trim()).filter(Boolean);
+    if (titles.length === 0) return "";
+    const shown = titles.slice(0, maxTitles);
+    const remaining = titles.length - shown.length;
+    return remaining > 0 ? `${shown.join(", ")} +${remaining} more` : shown.join(", ");
+  }
+  function getOrderedFileAdapters2(registry) {
+    const files = registry && typeof registry.getFileAdapters === "function" ? registry.getFileAdapters() : [];
+    const rank = (adapter15) => {
+      if (!adapter15 || !adapter15.id) return 500;
+      if (adapter15.id === "readwise-csv") return 1e3;
+      if (adapter15.id === "libby") return 900;
+      const idx = AUTO_DETECT_ORDER.indexOf(adapter15.id);
+      return idx !== -1 ? idx : 500;
+    };
+    return files.slice().sort((a, b) => rank(a) - rank(b));
+  }
+  function appendAll(target, source) {
+    if (!Array.isArray(target) || !Array.isArray(source)) return;
+    for (let i = 0; i < source.length; i++) {
+      target.push(source[i]);
+    }
+  }
+  function safeLogError(prefix, err) {
+    if (typeof console !== "undefined" && typeof console.error === "function") {
+      console.error(prefix, redactError(err));
+    }
+  }
+  function safeLogWarn(prefix, err) {
+    if (typeof console !== "undefined" && typeof console.warn === "function") {
+      console.warn(prefix, redactError(err));
+    }
+  }
+  function formatErrorWithCorsHint(err, url) {
+    const rawMsg = err && err.message ? String(err.message) : String(err || "");
+    if (!url || /cors|cross-origin/i.test(rawMsg)) {
+      return rawMsg;
+    }
+    const hint = detectCorsError(err, url);
+    if (!hint) return rawMsg;
+    return rawMsg ? `${rawMsg} ${hint}` : hint;
+  }
+  function formatStats(label, stats) {
+    const parts = [
+      `${stats.added} added`,
+      `${stats.updated} updated`,
+      `${stats.unchanged} unchanged`
+    ];
+    if (stats.skippedLocalEdit > 0) {
+      parts.push(`${stats.skippedLocalEdit} local edits kept`);
+    }
+    if (stats.skippedDeleted > 0) {
+      parts.push(`${stats.skippedDeleted} deleted notes skipped`);
+    }
+    const base = `${label}: ${parts.join(", ")}`;
+    return stats.errors && stats.errors.length > 0 ? `${base} (${stats.errors.length} error${stats.errors.length === 1 ? "" : "s"})` : base;
+  }
+
+  // src/runtime/settings-schema.js
   var FALLBACK_CONNECTION_SCHEMA = [
     {
       key: "grimmoryEnabled",
@@ -15568,6 +16287,18 @@ ${mdProcessedName}:: false` : parentText;
       description: "When enabled, also syncs book-level notebook entries alongside highlights and reading notes."
     }
   ];
+  var ADVANCED_SETTING_KEYS = /* @__PURE__ */ new Set([
+    "targetGraph",
+    "allowInsecureHttp",
+    "bookPageTitleTemplate",
+    "pageTitleCollisionPolicy",
+    "collisionSuffix",
+    "includeSourceLink",
+    "syncSectionHeading",
+    "insertAt",
+    "processedProperty",
+    "colorTagMap"
+  ]);
   function buildAutoSyncSafetySchema() {
     return [
       {
@@ -15635,7 +16366,7 @@ ${mdProcessedName}:: false` : parentText;
         type: "string",
         default: "{{title}}",
         title: "Book page title template",
-        description: "Pattern for new book page names. Supports {{title}}, {{author}}, {{year}}, and {{source}} (for example, '{{title}} (Book)' or 'Books/{{title}}')."
+        description: "Pattern for new book page names. Supports {{title}}, {{author}}, {{year}}, and {{source}} (for example, '{{title}} (Book)' or 'Reading/{{title}}'). In Logseq Database graphs, do not use your Book tag name as a folder prefix (avoid 'Book/{{title}}' when Book tag is 'Book')."
       },
       {
         key: "pageTitleCollisionPolicy",
@@ -15644,7 +16375,7 @@ ${mdProcessedName}:: false` : parentText;
         enumChoices: ["disambiguate", "attach", "namespace"],
         enumPicker: "select",
         title: "When a book shares a name with an existing note page",
-        description: "Choose what happens if a book title matches a non-book page like 'Flow'. 'disambiguate' creates a separate book page (e.g., 'Flow (Book)'). 'attach' adds highlights to the existing page. 'namespace' creates 'Books/Flow'."
+        description: "Choose what happens if a book title matches a non-book page like 'Flow'. 'disambiguate' creates a separate book page (e.g., 'Flow (Book)'). 'attach' adds highlights to the existing page. 'namespace' creates a namespaced page ('Reading/Flow' or 'Books/Flow'; avoid matching your Book tag name in Database graphs)."
       },
       {
         key: "collisionSuffix",
@@ -15728,6 +16459,13 @@ ${mdProcessedName}:: false` : parentText;
         default: "",
         title: "Highlight color to tag mapping (optional)",
         description: "Optionally tag highlights by color using comma-separated pairs (for example, 'yellow=Reference, pink=Question')."
+      },
+      {
+        key: "showAdvancedSettings",
+        type: "boolean",
+        default: false,
+        title: "Show advanced settings",
+        description: "Reveal optional property mappings, custom page-title templates, per-reader bookmark toggles, and network overrides."
       }
     ];
   }
@@ -15823,6 +16561,13 @@ ${mdProcessedName}:: false` : parentText;
         default: false,
         title: "Create missing metadata properties",
         description: "When off (recommended), only existing Database properties are filled. Turn on to create missing properties and attach them to your book tag."
+      },
+      {
+        key: "createMissingColorTags",
+        type: "boolean",
+        default: false,
+        title: "Create missing highlight color tags",
+        description: "When off, highlight color tags in colorTagMap must already exist in your Database graph. Turn on to create missing color tags automatically."
       }
     ];
   }
@@ -15863,10 +16608,19 @@ ${mdProcessedName}:: false` : parentText;
     }
     return collected;
   }
-  function buildSettingsSchema(registry) {
+  function buildSettingsSchema(activeRegistry, opts = {}) {
+    if (opts && opts.showAdvanced === false) {
+      const autoSyncItems = buildAutoSyncSafetySchema().filter(
+        (item) => !ADVANCED_SETTING_KEYS.has(item.key)
+      );
+      const noteLayoutItems = buildNoteLayoutSchema().filter(
+        (item) => !ADVANCED_SETTING_KEYS.has(item.key)
+      );
+      return [...autoSyncItems, ...noteLayoutItems];
+    }
     const seenKeys = /* @__PURE__ */ new Set();
-    const remoteAdapters = registry && typeof registry.getRemoteAdapters === "function" ? registry.getRemoteAdapters() : [];
-    const fileAdapters = registry && typeof registry.getFileAdapters === "function" ? registry.getFileAdapters() : [];
+    const remoteAdapters = activeRegistry && typeof activeRegistry.getRemoteAdapters === "function" ? activeRegistry.getRemoteAdapters() : [];
+    const fileAdapters = activeRegistry && typeof activeRegistry.getFileAdapters === "function" ? activeRegistry.getFileAdapters() : [];
     const remoteSectionHeading = {
       key: "remoteConnectionsHeading",
       type: "heading",
@@ -15907,14 +16661,7 @@ ${mdProcessedName}:: false` : parentText;
       ...buildPropertyMappingSchema()
     ];
   }
-  var initialRegistry = registry_default;
-  var SETTINGS_SCHEMA = buildSettingsSchema(initialRegistry);
-  function getModelHelper() {
-    return model_default;
-  }
-  function getDefaultAuthStore() {
-    return auth_store_default;
-  }
+  var SETTINGS_SCHEMA = buildSettingsSchema(registry_default);
   function isNonHighlightFileName(fileName) {
     const lower = String(fileName || "").trim().toLowerCase();
     if (!lower) return false;
@@ -16011,32 +16758,9 @@ ${mdProcessedName}:: false` : parentText;
     }
     return patch;
   }
-  function isSessionExpiredError(err) {
-    return Boolean(err && (err.code === "SESSION_EXPIRED" || err.sessionExpired === true));
-  }
-  function getUtf8ByteLength(str) {
-    const value = String(str || "");
-    if (typeof TextEncoder === "function") {
-      return new TextEncoder().encode(value).length;
-    }
-    if (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function") {
-      return Buffer.byteLength(value, "utf8");
-    }
-    return value.length;
-  }
-  function createAbortControllerSafe() {
-    if (typeof AbortController === "function") {
-      return new AbortController();
-    }
-    return null;
-  }
-  function isAbortError3(err) {
-    return Boolean(err && err.name === "AbortError");
-  }
   function checkInsecureHttp(url) {
-    const modelHelper = getModelHelper();
-    if (modelHelper && typeof modelHelper.isInsecureHttpUrl === "function") {
-      return modelHelper.isInsecureHttpUrl(url);
+    if (model_default && typeof model_default.isInsecureHttpUrl === "function") {
+      return model_default.isInsecureHttpUrl(url);
     }
     try {
       const parsed = new URL(String(url || "").trim());
@@ -16047,233 +16771,122 @@ ${mdProcessedName}:: false` : parentText;
       return false;
     }
   }
-  function getSafeLocalStorage() {
+  function computeSettingsHash(settings) {
+    const s = settings && typeof settings === "object" ? settings : {};
+    const keys = Object.keys(s).filter((k) => !SECRET_FIELD_KEY_RE.test(k)).sort();
+    const normalized = {};
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      normalized[k] = s[k];
+    }
     try {
-      if (typeof globalThis === "undefined") return null;
-      const isNode = typeof process !== "undefined" && process && process.versions && Boolean(process.versions.node);
-      const desc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-      if (!desc) return null;
-      if (isNode && typeof desc.get === "function" && !("value" in desc)) {
-        const hasFileFlag = Array.isArray(process.execArgv) && process.execArgv.some((a) => String(a).startsWith("--localstorage-file"));
-        if (!hasFileFlag) return null;
-      }
-      const ls = "value" in desc ? desc.value : globalThis.localStorage;
-      if (!ls || typeof ls.getItem !== "function" || typeof ls.setItem !== "function") {
-        return null;
-      }
-      return ls;
+      return JSON.stringify(normalized);
     } catch (_) {
-      return null;
+      return String(keys.length);
     }
   }
-  function getOrderedFileAdapters2(registry) {
-    const files = registry && typeof registry.getFileAdapters === "function" ? registry.getFileAdapters() : [];
-    const rank = (adapter15) => {
-      if (!adapter15 || !adapter15.id) return 500;
-      if (adapter15.id === "readwise-csv") return 1e3;
-      if (adapter15.id === "libby") return 900;
-      const idx = AUTO_DETECT_ORDER.indexOf(adapter15.id);
-      return idx !== -1 ? idx : 500;
-    };
-    return files.slice().sort((a, b) => rank(a) - rank(b));
-  }
-  function normalizeBookId(raw) {
-    return String(raw == null ? "" : raw).trim();
-  }
-  function normalizeIsbnValue(raw) {
-    const modelHelper = getModelHelper();
-    if (modelHelper && typeof modelHelper.normalizeIsbn13 === "function") {
-      const normalized = modelHelper.normalizeIsbn13(raw);
-      if (normalized) return normalized;
-    }
-    return String(raw == null ? "" : raw).replace(/[^0-9a-zA-Z]/g, "").toUpperCase();
-  }
-  function unwrapPropValue(val, depth = 0) {
-    if (val === void 0 || val === null || depth > 5) return "";
-    if (typeof val === "string") return val.trim();
-    if (typeof val === "number" || typeof val === "boolean") return String(val);
-    if (Array.isArray(val)) {
-      for (const item of val) {
-        const s = unwrapPropValue(item, depth + 1);
-        if (s) return s;
+  function collectInsecureHttpWarnings(settings, remotes) {
+    const warnings = [];
+    for (const adapter15 of remotes || []) {
+      if (!adapter15 || typeof adapter15.getSecurityWarnings !== "function") continue;
+      let result;
+      try {
+        result = adapter15.getSecurityWarnings(settings);
+      } catch (_) {
+        result = null;
       }
-      return "";
-    }
-    if (typeof val === "object") {
-      for (const field of ["title", "block/title", "value", "content", "name", "block/name"]) {
-        if (val[field] !== void 0 && val[field] !== null) {
-          const s = unwrapPropValue(val[field], depth + 1);
-          if (s) return s;
+      if (!result) continue;
+      const list = Array.isArray(result) ? result : [result];
+      for (const item of list) {
+        const msg = String(item || "").trim();
+        if (msg && !warnings.includes(msg)) {
+          warnings.push(msg);
         }
       }
     }
-    return "";
+    return warnings;
   }
-  function normalizePropSuffix(raw) {
-    const stripped = String(raw == null ? "" : raw).replace(/^:+/, "").trim();
-    const slashIdx = stripped.lastIndexOf("/");
-    const tail = slashIdx !== -1 ? stripped.slice(slashIdx + 1) : stripped;
-    return tail.replace(/[-_\s]+/g, "").toLowerCase();
+  function getUnifiedAcceptString(activeRegistry, selectedSource) {
+    const src = String(selectedSource || "auto").trim() || "auto";
+    const files = getOrderedFileAdapters2(activeRegistry);
+    if (src !== "auto") {
+      const adapter15 = files.find((a) => a && a.id === src);
+      return adapter15 && adapter15.fileAccept || ".json,.csv,.txt";
+    }
+    const tokens = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const adapter15 of files) {
+      const accept = String(adapter15 && adapter15.fileAccept || "");
+      for (const raw of accept.split(",")) {
+        const tok = raw.trim().toLowerCase();
+        if (!tok || seen.has(tok)) continue;
+        seen.add(tok);
+        tokens.push(tok);
+      }
+    }
+    return tokens.length > 0 ? tokens.join(",") : UNIFIED_DEFAULT_ACCEPT;
   }
-  function findPagePropValue(pageProps, candidateNames) {
-    if (!pageProps || typeof pageProps !== "object") return "";
-    const targets = new Set(
-      (candidateNames || []).map((n) => normalizePropSuffix(n)).filter(Boolean)
-    );
-    for (const name of candidateNames || []) {
-      if (!name) continue;
-      if (Object.prototype.hasOwnProperty.call(pageProps, name)) {
-        const val = unwrapPropValue(pageProps[name]);
-        if (val) return val;
-      }
+  function getImportGuideForSource(activeRegistry, selectedSource) {
+    const src = String(selectedSource || "auto").trim() || "auto";
+    const files = getOrderedFileAdapters2(activeRegistry);
+    if (src !== "auto") {
+      const adapter15 = files.find((a) => a && a.id === src);
+      return adapter15 && adapter15.exportGuide || "";
     }
-    for (const [k, v] of Object.entries(pageProps)) {
-      if (targets.has(normalizePropSuffix(k))) {
-        const val = unwrapPropValue(v);
-        if (val) return val;
+    const names = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const adapter15 of files) {
+      const rawName = String(adapter15 && adapter15.name || "").trim();
+      if (!rawName) continue;
+      let label = rawName.replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim();
+      if (/^CSV\s*\/\s*Universal Export$/i.test(label)) {
+        label = "CSV spreadsheets";
       }
+      if (!label || seen.has(label)) continue;
+      seen.add(label);
+      names.push(label);
     }
-    return "";
+    if (names.length === 0) {
+      return "Select one or more exported highlight files to import.";
+    }
+    const listText = names.length === 1 ? names[0] : names.length === 2 ? `${names[0]} and ${names[1]}` : `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`;
+    return `Auto-detects files from ${listText}. Pick one or more files to preview.`;
   }
-  function formatBookTitlesHint(books, maxTitles = 3) {
-    if (!Array.isArray(books) || books.length === 0) return "";
-    const changed = books.filter((b) => (Number(b.added) || 0) > 0 || (Number(b.updated) || 0) > 0);
-    const source = changed.length > 0 ? changed : books;
-    const titles = source.map((b) => String(b.title || b.pageName || "").trim()).filter(Boolean);
-    if (titles.length === 0) return "";
-    const shown = titles.slice(0, maxTitles);
-    const remaining = titles.length - shown.length;
-    return remaining > 0 ? `${shown.join(", ")} +${remaining} more` : shown.join(", ");
+  function formatSupportedAppsList(activeRegistry) {
+    const files = getOrderedFileAdapters2(activeRegistry);
+    const names = files.map((a) => a && a.name).filter(Boolean);
+    if (names.length === 0) return "Kindle, KOReader, Kobo, Readest, Moon+ Reader, Libby, Readwise CSV";
+    return names.join(", ");
   }
-  function createRuntime(deps) {
-    const api = deps.logseq;
-    const registry = deps.registry;
-    const engine = deps.engine;
-    const ui = deps.ui;
-    const fetchFn = deps.fetchFn;
-    const authStore = deps && Object.prototype.hasOwnProperty.call(deps, "authStore") ? deps.authStore : getDefaultAuthStore();
-    function getAuthSession(adapterId) {
-      if (!authStore || typeof authStore.getSession !== "function" || !adapterId) return null;
-      try {
-        return authStore.getSession(adapterId) || null;
-      } catch (_) {
-        return null;
-      }
-    }
-    function setAuthSession(adapterId, session, opts) {
-      if (!authStore || typeof authStore.setSession !== "function" || !adapterId) return null;
-      try {
-        return authStore.setSession(adapterId, session, opts);
-      } catch (_) {
-        return null;
-      }
-    }
-    function updateAuthSessionTokens(adapterId, next) {
-      if (!authStore || typeof authStore.updateSessionTokens !== "function" || !adapterId) return null;
-      try {
-        return authStore.updateSessionTokens(adapterId, next);
-      } catch (_) {
-        return null;
-      }
-    }
-    function clearAuthSession(adapterId) {
-      if (!authStore || typeof authStore.clearSession !== "function" || !adapterId) return;
-      try {
-        authStore.clearSession(adapterId);
-      } catch (_) {
-      }
-    }
-    function clearAllAuthMemory() {
-      if (!authStore || typeof authStore.clearAllMemory !== "function") return;
-      try {
-        authStore.clearAllMemory();
-      } catch (_) {
-      }
-    }
-    let syncInProgress = false;
-    let graphEpoch = 0;
-    let activeAbortController = null;
-    let startupTimer = null;
-    let intervalTimer = null;
-    let settingsChangeTimer = null;
-    let selfSettingsUpdateUntil = 0;
-    let pendingSettingsPatch = null;
-    let pendingFilePayloads = null;
-    let pendingPreviewCache = null;
-    let hasCompletedManualSync = false;
-    let selectedBookIds = /* @__PURE__ */ new Set();
+
+  // src/runtime/state-store.js
+  function createStateStore({ uiState, getCurrentGraphName, onRender }) {
+    let cursors = {};
+    let syncHistory = [];
     let ignoredBooks = [];
-    let adapterCursors = {};
-    let sessionExpiredMap = {};
-    let legacyMigrationPromise = null;
     let tombstoneSyncIds = [];
     let tombstoneSet = /* @__PURE__ */ new Set();
     let storageWarnings = [];
-    let autoSyncConsecutiveFailures = 0;
-    let autoSyncSkipTicksRemaining = 0;
-    let syncHistory = [];
-    let panelOpen = false;
-    let keydownBound = false;
-    let currentGraphName = "";
-    let activeTabInitialized = false;
-    const disposers = [];
-    let uiState = {
-      busy: false,
-      activeTab: "files",
-      selectedServerId: "",
-      statusText: "Ready to sync.",
-      statusLevel: "info",
-      lastSummary: "",
-      lastSyncedAt: "",
-      recentBooks: [],
-      warnings: [],
-      errors: [],
-      preview: null,
-      previewFilterQuery: "",
-      hasCompletedManualSync: false,
-      selectedFileSource: "auto",
-      ignoredBooks: [],
-      hasCursor: false,
-      skipDeletedEntries: true,
-      tombstoneCount: 0,
-      syncHistory: [],
-      autoSyncNotice: "",
-      showQuickSetup: false,
-      quickSetupAdapterId: "",
-      quickSetupValues: { url: "", username: "" },
-      quickSetupKeepSignedIn: true,
-      keepSignedIn: true,
-      quickSetupError: "",
-      quickSetupTargetName: "",
-      quickSetup: null,
-      hasSavedPassword: false,
-      remoteAdapters: [],
-      fileAdapters: []
-    };
-    function safeLogError(prefix, err) {
-      if (typeof console !== "undefined" && typeof console.error === "function") {
-        console.error(prefix, redactError(err));
+    let hasCompletedManualSync = false;
+    function renderIfAvailable() {
+      if (typeof onRender === "function") {
+        onRender();
       }
     }
-    function safeLogWarn(prefix, err) {
-      if (typeof console !== "undefined" && typeof console.warn === "function") {
-        console.warn(prefix, redactError(err));
+    function resolveGraphName(graphName) {
+      if (graphName) return String(graphName);
+      if (typeof getCurrentGraphName === "function") {
+        return String(getCurrentGraphName() || "");
       }
+      return "";
     }
-    function formatErrorWithCorsHint(err, url) {
-      const rawMsg = err && err.message ? String(err.message) : String(err || "");
-      if (!url || /cors|cross-origin/i.test(rawMsg)) {
-        return rawMsg;
-      }
-      const hint = detectCorsError(err, url);
-      if (!hint) return rawMsg;
-      return rawMsg ? `${rawMsg} ${hint}` : hint;
+    function getStorageKey(graphName) {
+      const suffix = resolveGraphName(graphName).trim().toLowerCase() || "default";
+      return `${STORAGE_KEY_PREFIX}${suffix}`;
     }
-    function appendAll(target, source) {
-      if (!Array.isArray(target) || !Array.isArray(source)) return;
-      for (let i = 0; i < source.length; i++) {
-        target.push(source[i]);
-      }
+    function getTombstonesStorageKey(graphName) {
+      const suffix = resolveGraphName(graphName).trim().toLowerCase() || "default";
+      return `${TOMBSTONES_KEY_PREFIX}${suffix}`;
     }
     function addStorageWarning(msg) {
       const clean = String(msg || "").trim();
@@ -16302,25 +16915,20 @@ ${mdProcessedName}:: false` : parentText;
       }
       return out;
     }
-    function clearPendingPreviewCache() {
-      pendingPreviewCache = null;
-    }
-    function computeSettingsHash(settings) {
-      const s = settings && typeof settings === "object" ? settings : {};
-      const keys = Object.keys(s).filter((k) => !SECRET_FIELD_KEY_RE.test(k)).sort();
-      const normalized = {};
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
-        normalized[k] = s[k];
-      }
-      try {
-        return JSON.stringify(normalized);
-      } catch (_) {
-        return String(keys.length);
-      }
-    }
     function hasAnyCursor() {
-      return Object.keys(adapterCursors).some((k) => Boolean(adapterCursors[k]));
+      return Object.keys(cursors).some((k) => Boolean(cursors[k]));
+    }
+    function getCursor(adapterId) {
+      return adapterId && cursors[adapterId] ? cursors[adapterId] : void 0;
+    }
+    function applyPendingCursors(pendingCursors) {
+      if (!pendingCursors || typeof pendingCursors !== "object") return;
+      const keys = Object.keys(pendingCursors);
+      if (keys.length === 0) return;
+      for (const key of keys) {
+        cursors[key] = pendingCursors[key];
+      }
+      uiState.hasCursor = hasAnyCursor();
     }
     function getIgnoredBookIdSet() {
       return new Set(ignoredBooks.map((b) => normalizeBookId(b && b.id)).filter(Boolean));
@@ -16329,6 +16937,39 @@ ${mdProcessedName}:: false` : parentText;
       if (!settings || settings.skipDeletedEntries !== true) return null;
       if (tombstoneSet.size === 0) return null;
       return tombstoneSet;
+    }
+    function loadTombstoneArray(rawList) {
+      tombstoneSyncIds = [];
+      tombstoneSet = /* @__PURE__ */ new Set();
+      if (!Array.isArray(rawList)) return;
+      for (let i = 0; i < rawList.length; i++) {
+        const id = String(rawList[i] == null ? "" : rawList[i]).trim();
+        if (!id || tombstoneSet.has(id)) continue;
+        tombstoneSet.add(id);
+        tombstoneSyncIds.push(id);
+      }
+      if (tombstoneSyncIds.length > MAX_TOMBSTONES) {
+        const overflow = tombstoneSyncIds.length - MAX_TOMBSTONES;
+        const evicted = tombstoneSyncIds.splice(0, overflow);
+        for (let i = 0; i < evicted.length; i++) {
+          tombstoneSet.delete(evicted[i]);
+        }
+        addStorageWarning(
+          `Deleted-note memory exceeded ${MAX_TOMBSTONES.toLocaleString()} entries; dropped ${evicted.length} oldest ${evicted.length === 1 ? "ID" : "IDs"}.`
+        );
+      }
+    }
+    function saveTombstones() {
+      try {
+        const ls = getSafeLocalStorage();
+        if (!ls) return;
+        ls.setItem(getTombstonesStorageKey(), JSON.stringify(tombstoneSyncIds));
+      } catch (err) {
+        safeLogWarn("[Reading Sync] Could not save deleted-note memory:", err);
+        addStorageWarning(
+          "Browser storage is full \u2014 deleted-note memory could not be saved. Free storage space or reset deleted-note memory in Reading Sync."
+        );
+      }
     }
     function recordTombstones(entryIds) {
       if (!Array.isArray(entryIds) || entryIds.length === 0) return false;
@@ -16353,6 +16994,19 @@ ${mdProcessedName}:: false` : parentText;
       }
       uiState.tombstoneCount = tombstoneSet.size;
       return added;
+    }
+    function resetTombstones() {
+      tombstoneSyncIds = [];
+      tombstoneSet = /* @__PURE__ */ new Set();
+      uiState.tombstoneCount = 0;
+      storageWarnings = storageWarnings.filter((w) => !/deleted-note memory/i.test(w));
+      uiState.warnings = mergeStorageWarnings(
+        (uiState.warnings || []).filter((w) => !/deleted-note memory/i.test(w))
+      );
+      saveTombstones();
+      uiState.statusText = "Deleted-note memory cleared. Notes deleted in Logseq can be re-imported on the next sync.";
+      uiState.statusLevel = "info";
+      renderIfAvailable();
     }
     function buildHistoryManifest(stats) {
       const s = stats && typeof stats === "object" ? stats : {};
@@ -16408,56 +17062,56 @@ ${mdProcessedName}:: false` : parentText;
         rec.details = entry.details.slice(0, MAX_MANIFEST_BOOKS);
       }
       syncHistory.unshift(rec);
-      if (syncHistory.length > MAX_SYNC_HISTORY) {
-        syncHistory.length = MAX_SYNC_HISTORY;
+      if (syncHistory.length > MAX_HISTORY_ENTRIES) {
+        syncHistory.length = MAX_HISTORY_ENTRIES;
       }
       uiState.syncHistory = syncHistory.slice();
     }
-    function getSettings() {
-      const base = api && api.settings || {};
-      return pendingSettingsPatch ? { ...base, ...pendingSettingsPatch } : base;
-    }
-    function getStorageKey(graphName) {
-      const suffix = String(graphName || currentGraphName || "default").trim().toLowerCase() || "default";
-      return `${STORAGE_KEY_PREFIX}${suffix}`;
-    }
-    function getTombstonesStorageKey(graphName) {
-      const suffix = String(graphName || currentGraphName || "default").trim().toLowerCase() || "default";
-      return `${TOMBSTONES_KEY_PREFIX}${suffix}`;
-    }
-    function loadTombstoneArray(rawList) {
-      tombstoneSyncIds = [];
-      tombstoneSet = /* @__PURE__ */ new Set();
-      if (!Array.isArray(rawList)) return;
-      for (let i = 0; i < rawList.length; i++) {
-        const id = String(rawList[i] == null ? "" : rawList[i]).trim();
-        if (!id || tombstoneSet.has(id)) continue;
-        tombstoneSet.add(id);
-        tombstoneSyncIds.push(id);
+    function recordSyncedBooks(books) {
+      if (!Array.isArray(books) || books.length === 0) return;
+      const merged = [];
+      const seen = /* @__PURE__ */ new Set();
+      const sorted = books.slice().sort((a, b) => {
+        const scoreA = (Number(a.added) || 0) + (Number(a.updated) || 0);
+        const scoreB = (Number(b.added) || 0) + (Number(b.updated) || 0);
+        return scoreB - scoreA;
+      });
+      for (const item of [...sorted, ...uiState.recentBooks]) {
+        const key = String(item && (item.pageName || item.title) || "").toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        merged.push({
+          title: item.title || item.pageName,
+          pageName: item.pageName || item.title,
+          added: Number(item.added) || 0,
+          updated: Number(item.updated) || 0,
+          unchanged: Number(item.unchanged) || 0,
+          skippedLocalEdit: Number(item.skippedLocalEdit) || 0
+        });
+        if (merged.length >= 12) break;
       }
-      if (tombstoneSyncIds.length > MAX_TOMBSTONES) {
-        const overflow = tombstoneSyncIds.length - MAX_TOMBSTONES;
-        const evicted = tombstoneSyncIds.splice(0, overflow);
-        for (let i = 0; i < evicted.length; i++) {
-          tombstoneSet.delete(evicted[i]);
-        }
-        addStorageWarning(
-          `Deleted-note memory exceeded ${MAX_TOMBSTONES.toLocaleString()} entries; dropped ${evicted.length} oldest ${evicted.length === 1 ? "ID" : "IDs"}.`
-        );
-      }
+      uiState.recentBooks = merged;
     }
-    function saveTombstones() {
+    function savePersistedState() {
       try {
         const ls = getSafeLocalStorage();
         if (!ls) return;
         ls.setItem(
-          getTombstonesStorageKey(currentGraphName),
-          JSON.stringify(tombstoneSyncIds)
+          getStorageKey(),
+          JSON.stringify({
+            lastSyncedAt: uiState.lastSyncedAt || "",
+            lastSummary: uiState.lastSummary || "",
+            hasCompletedManualSync: Boolean(hasCompletedManualSync),
+            lastSyncedBooks: Array.isArray(uiState.recentBooks) ? uiState.recentBooks.slice(0, 12) : [],
+            ignoredBooks: ignoredBooks.slice(),
+            adapterCursors: { ...cursors },
+            syncHistory: syncHistory.slice(0, MAX_HISTORY_ENTRIES)
+          })
         );
       } catch (err) {
-        safeLogWarn("[Reading Sync] Could not save deleted-note memory:", err);
+        safeLogWarn("[Reading Sync] Could not save sync state:", err);
         addStorageWarning(
-          "Browser storage is full \u2014 deleted-note memory could not be saved. Free storage space or reset deleted-note memory in Reading Sync."
+          "Browser storage is full \u2014 sync cursors and history could not be saved. Free storage space or reset deleted-note memory in Reading Sync."
         );
       }
     }
@@ -16503,10 +17157,10 @@ ${mdProcessedName}:: false` : parentText;
               }
             }
             if (parsed.adapterCursors && typeof parsed.adapterCursors === "object" && !Array.isArray(parsed.adapterCursors)) {
-              adapterCursors = {};
+              cursors = {};
               for (const [k, v] of Object.entries(parsed.adapterCursors)) {
                 if (typeof k === "string" && typeof v === "string" && v.trim()) {
-                  adapterCursors[k] = v.trim();
+                  cursors[k] = v.trim();
                 }
               }
             }
@@ -16515,7 +17169,7 @@ ${mdProcessedName}:: false` : parentText;
               migratedLegacyTombstones = true;
             }
             if (Array.isArray(parsed.syncHistory)) {
-              syncHistory = parsed.syncHistory.filter((item) => item && typeof item === "object").slice(0, MAX_SYNC_HISTORY);
+              syncHistory = parsed.syncHistory.filter((item) => item && typeof item === "object").slice(0, MAX_HISTORY_ENTRIES);
             }
           }
         }
@@ -16531,48 +17185,22 @@ ${mdProcessedName}:: false` : parentText;
         safeLogWarn("[Reading Sync] Could not load persisted state:", err);
       }
     }
-    function savePersistedState() {
-      try {
-        const ls = getSafeLocalStorage();
-        if (!ls) return;
-        ls.setItem(
-          getStorageKey(currentGraphName),
-          JSON.stringify({
-            lastSyncedAt: uiState.lastSyncedAt || "",
-            lastSummary: uiState.lastSummary || "",
-            hasCompletedManualSync: Boolean(hasCompletedManualSync),
-            lastSyncedBooks: Array.isArray(uiState.recentBooks) ? uiState.recentBooks.slice(0, 12) : [],
-            ignoredBooks: ignoredBooks.slice(),
-            adapterCursors: { ...adapterCursors },
-            syncHistory: syncHistory.slice(0, MAX_SYNC_HISTORY)
-          })
-        );
-      } catch (err) {
-        safeLogWarn("[Reading Sync] Could not save sync state:", err);
-        addStorageWarning(
-          "Browser storage is full \u2014 sync cursors and history could not be saved. Free storage space or reset deleted-note memory in Reading Sync."
-        );
+    function ignoreBook(id, title) {
+      const cleanId = normalizeBookId(id);
+      if (!cleanId) return;
+      if (!ignoredBooks.some((b) => normalizeBookId(b && b.id) === cleanId)) {
+        ignoredBooks.push({ id: cleanId, title: String(title || cleanId).trim() });
+        uiState.ignoredBooks = ignoredBooks.slice();
+        savePersistedState();
       }
     }
-    async function refreshCurrentGraphName() {
-      if (api && api.App && typeof api.App.getCurrentGraph === "function") {
-        try {
-          const g = await api.App.getCurrentGraph();
-          currentGraphName = g && g.name ? String(g.name) : "";
-        } catch (_) {
-          currentGraphName = "";
-        }
-      }
-      return currentGraphName;
-    }
-    function getRemoteAdapterById(id) {
-      const target = String(id || "").trim();
-      if (!target || !registry || typeof registry.getRemoteAdapters !== "function") return null;
-      return registry.getRemoteAdapters().find((a) => a && a.id === target) || null;
-    }
-    function getPreferredRemoteAdapter2() {
-      const remotes = registry && typeof registry.getRemoteAdapters === "function" ? registry.getRemoteAdapters() : [];
-      return getRemoteAdapterById(uiState.quickSetupAdapterId) || remotes.find((a) => a && a.id === "grimmory") || remotes.find((a) => a && a.quickSetup) || remotes[0] || null;
+    function clearIgnoredBooks() {
+      ignoredBooks = [];
+      uiState.ignoredBooks = [];
+      savePersistedState();
+      uiState.statusText = "Cleared ignored books list.";
+      uiState.statusLevel = "info";
+      renderIfAvailable();
     }
     function loadPersistedActiveTab() {
       try {
@@ -16592,18 +17220,2317 @@ ${mdProcessedName}:: false` : parentText;
       } catch (_) {
       }
     }
-    function setActiveTab(tab, opts = {}) {
-      const next = tab === "server" ? "server" : "files";
-      uiState.activeTab = next;
-      activeTabInitialized = true;
-      persistActiveTab(next);
-      if (opts.render !== false) {
-        renderPanel();
+    function resetForGraphSwitch() {
+      hasCompletedManualSync = false;
+      ignoredBooks = [];
+      cursors = {};
+      tombstoneSyncIds = [];
+      tombstoneSet = /* @__PURE__ */ new Set();
+      storageWarnings = [];
+      syncHistory = [];
+      uiState.preview = null;
+      uiState.warnings = [];
+      uiState.errors = [];
+      uiState.recentBooks = [];
+      uiState.lastSummary = "";
+      uiState.lastSyncedAt = "";
+      uiState.ignoredBooks = [];
+      uiState.hasCursor = false;
+      uiState.tombstoneCount = 0;
+      uiState.syncHistory = [];
+    }
+    return {
+      get cursors() {
+        return cursors;
+      },
+      get syncHistory() {
+        return syncHistory;
+      },
+      get ignoredBooks() {
+        return ignoredBooks;
+      },
+      get tombstoneSyncIds() {
+        return tombstoneSyncIds;
+      },
+      get tombstoneSet() {
+        return tombstoneSet;
+      },
+      get storageWarnings() {
+        return storageWarnings;
+      },
+      getHasCompletedManualSync: () => hasCompletedManualSync,
+      setHasCompletedManualSync: (val) => {
+        hasCompletedManualSync = Boolean(val);
+      },
+      getCursor,
+      applyPendingCursors,
+      hasAnyCursor,
+      getIgnoredBookIdSet,
+      getTombstoneSetForSettings,
+      addStorageWarning,
+      mergeStorageWarnings,
+      loadPersistedState,
+      savePersistedState,
+      saveTombstones,
+      loadTombstoneArray,
+      recordTombstones,
+      resetTombstones,
+      recordSyncHistory,
+      buildHistoryManifest,
+      recordSyncedBooks,
+      ignoreBook,
+      clearIgnoredBooks,
+      loadPersistedActiveTab,
+      persistActiveTab,
+      resetForGraphSwitch
+    };
+  }
+
+  // src/runtime/scheduler.js
+  function createScheduler({ api, getSettings, runAutoSync }) {
+    let startupTimer = null;
+    let intervalTimer = null;
+    let settingsChangeTimer = null;
+    let autoSyncConsecutiveFailures = 0;
+    let autoSyncSkipTicksRemaining = 0;
+    function recordAutoSyncFailure() {
+      autoSyncConsecutiveFailures++;
+      autoSyncSkipTicksRemaining = Math.min(
+        MAX_BACKOFF_MULTIPLIER,
+        Math.pow(2, autoSyncConsecutiveFailures - 1)
+      );
+    }
+    function recordAutoSyncSuccess() {
+      autoSyncConsecutiveFailures = 0;
+      autoSyncSkipTicksRemaining = 0;
+    }
+    function resetBackoff() {
+      autoSyncConsecutiveFailures = 0;
+      autoSyncSkipTicksRemaining = 0;
+    }
+    async function checkTargetGraphGuard(isAutoSync) {
+      if (!isAutoSync) return true;
+      const target = String(getSettings().targetGraph || "").trim();
+      if (!target) return true;
+      if (!api || !api.App || typeof api.App.getCurrentGraph !== "function") return true;
+      try {
+        const current = await api.App.getCurrentGraph();
+        const name = current && current.name ? String(current.name).trim() : "";
+        if (!name) return false;
+        return name.toLowerCase() === target.toLowerCase();
+      } catch (_) {
+        return false;
       }
+    }
+    function clearIntervalTimer() {
+      if (intervalTimer !== null) {
+        clearInterval(intervalTimer);
+        intervalTimer = null;
+      }
+    }
+    function clearTimers() {
+      if (startupTimer !== null) {
+        clearTimeout(startupTimer);
+        startupTimer = null;
+      }
+      clearIntervalTimer();
+      if (settingsChangeTimer !== null) {
+        clearTimeout(settingsChangeTimer);
+        settingsChangeTimer = null;
+      }
+    }
+    function configureSchedule() {
+      clearIntervalTimer();
+      const settings = getSettings();
+      const rawMinutes = Number(settings.autoSyncIntervalMinutes);
+      if (Number.isFinite(rawMinutes) && rawMinutes > 0) {
+        const clampedMinutes = Math.min(
+          MAX_AUTO_SYNC_MINUTES,
+          Math.max(MIN_AUTO_SYNC_MINUTES, rawMinutes)
+        );
+        intervalTimer = setInterval(() => {
+          if (autoSyncSkipTicksRemaining > 0) {
+            autoSyncSkipTicksRemaining--;
+            return;
+          }
+          runAutoSync().catch((e) => {
+            recordAutoSyncFailure();
+            safeLogError("[Reading Sync]", e);
+          });
+        }, clampedMinutes * 60 * 1e3);
+      }
+    }
+    function scheduleStartupSyncIfEnabled() {
+      if (getSettings().autoSyncOnStartup === true) {
+        const jitterMs = STARTUP_JITTER_MIN_MS + Math.floor(Math.random() * (STARTUP_JITTER_MAX_MS - STARTUP_JITTER_MIN_MS + 1));
+        startupTimer = setTimeout(() => {
+          startupTimer = null;
+          runAutoSync().catch((e) => safeLogError("[Reading Sync]", e));
+        }, jitterMs);
+      }
+    }
+    function scheduleDebouncedSettingsSync(fn, delayMs = SETTINGS_DEBOUNCE_MS) {
+      if (settingsChangeTimer !== null) {
+        clearTimeout(settingsChangeTimer);
+      }
+      settingsChangeTimer = setTimeout(() => {
+        settingsChangeTimer = null;
+        fn();
+      }, delayMs);
+    }
+    return {
+      get autoSyncConsecutiveFailures() {
+        return autoSyncConsecutiveFailures;
+      },
+      get autoSyncSkipTicksRemaining() {
+        return autoSyncSkipTicksRemaining;
+      },
+      recordAutoSyncFailure,
+      recordAutoSyncSuccess,
+      resetBackoff,
+      checkTargetGraphGuard,
+      configureSchedule,
+      scheduleStartupSyncIfEnabled,
+      scheduleDebouncedSettingsSync,
+      clearIntervalTimer,
+      clearTimers
+    };
+  }
+
+  // src/runtime/import-pipeline.js
+  function createImportPipeline({
+    api,
+    registry,
+    engine,
+    uiState,
+    runtimeState,
+    stateStore,
+    getSettings,
+    notify,
+    clearPendingPreviewCache,
+    getPanelController
+  }) {
+    async function readEntryFilesRecursive(entry, out) {
+      if (!entry) return;
+      if (entry.isFile && typeof entry.file === "function") {
+        await new Promise((resolve) => {
+          entry.file(
+            (file) => {
+              if (file) out.push(file);
+              resolve();
+            },
+            () => resolve()
+          );
+        });
+        return;
+      }
+      if (entry.isDirectory && typeof entry.createReader === "function") {
+        const reader = entry.createReader();
+        let batch;
+        do {
+          batch = await new Promise((resolve) => {
+            reader.readEntries(
+              (entries) => resolve(Array.isArray(entries) ? entries : []),
+              () => resolve([])
+            );
+          });
+          for (const child of batch) {
+            await readEntryFilesRecursive(child, out);
+          }
+        } while (batch.length > 0);
+      }
+    }
+    async function extractFilesFromDataTransfer(dt) {
+      if (!dt) return { files: [], hasDirectory: false };
+      const items = dt.items ? Array.from(dt.items) : [];
+      const entries = items.map(
+        (item) => item && typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null
+      ).filter(Boolean);
+      if (entries.length > 0) {
+        const hasDirectory = entries.some((e) => Boolean(e && e.isDirectory));
+        const collected = [];
+        for (const entry of entries) {
+          await readEntryFilesRecursive(entry, collected);
+        }
+        return { files: collected, hasDirectory };
+      }
+      return { files: Array.from(dt.files || []).filter(Boolean), hasDirectory: false };
+    }
+    async function handleFolderOrDropImport(files, opts = {}) {
+      const panel = getPanelController();
+      const rawFiles = Array.from(files || []).filter(Boolean);
+      if (rawFiles.length === 0) return null;
+      const shouldFilter = Boolean(opts.fromFolder || opts.filterNoise);
+      let targetFiles = rawFiles;
+      let skippedCount = 0;
+      if (shouldFilter) {
+        const filtered = filterFolderFiles(rawFiles);
+        targetFiles = filtered.kept;
+        skippedCount = filtered.skippedCount;
+        if (targetFiles.length === 0) {
+          const msg = skippedCount > 0 ? `No supported highlight files found in folder (skipped ${skippedCount} non-highlight file${skippedCount === 1 ? "" : "s"}).` : "No highlight files found in folder.";
+          uiState.statusText = msg;
+          uiState.statusLevel = "info";
+          panel.renderPanel();
+          return {
+            booksProcessed: 0,
+            added: 0,
+            updated: 0,
+            unchanged: 0,
+            skippedLocalEdit: 0,
+            skippedDeleted: 0,
+            skippedNoiseFiles: skippedCount,
+            errors: []
+          };
+        }
+      }
+      const importOpts = {
+        dryRun: true,
+        fromPanel: true,
+        fromDrop: Boolean(opts.fromDrop),
+        fromFolder: Boolean(opts.fromFolder)
+      };
+      const selected = String(uiState.selectedFileSource || "auto").trim() || "auto";
+      const result = selected !== "auto" ? await importFilesWithAdapter(selected, targetFiles, importOpts) : await autoDetectAndImportFiles(targetFiles, importOpts);
+      if (result && typeof result === "object" && skippedCount > 0) {
+        result.skippedNoiseFiles = skippedCount;
+      }
+      return result;
+    }
+    async function commitFilePayloads(pending, opts = {}) {
+      const panel = getPanelController();
+      const notifyOpts = {
+        fromPanel: Boolean(opts && opts.fromPanel),
+        forceToast: Boolean(opts && opts.forceToast)
+      };
+      const hasExplicitSelectedIds = Boolean(opts && Array.isArray(opts.selectedBookIds));
+      const explicitSelectedIds = hasExplicitSelectedIds ? opts.selectedBookIds : null;
+      const providedPrefetchedState = opts && opts.prefetchedState && typeof opts.prefetchedState === "object" ? opts.prefetchedState : null;
+      if (runtimeState.syncInProgress) {
+        await notify("Reading Sync is already running.", "info", notifyOpts);
+        return null;
+      }
+      const myEpoch = runtimeState.graphEpoch;
+      const controller = createAbortControllerSafe();
+      runtimeState.activeAbortController = controller;
+      const shouldAbort = () => runtimeState.graphEpoch !== myEpoch || Boolean(controller && controller.signal.aborted);
+      runtimeState.syncInProgress = true;
+      uiState.busy = true;
+      uiState.warnings = stateStore.mergeStorageWarnings([]);
+      uiState.errors = [];
+      uiState.statusLevel = "info";
+      uiState.statusText = `Importing ${pending.adapterName}\u2026`;
+      panel.renderPanel();
+      const settings = getSettings();
+      const ignoredBookIds = Array.from(stateStore.getIgnoredBookIdSet());
+      const tombstoneIds = stateStore.getTombstoneSetForSettings(settings);
+      const onProgress = panel.createProgressHandler("Importing");
+      try {
+        const stats = await engine.syncPayloads(api, pending.payloads, settings, {
+          dryRun: false,
+          shouldAbort,
+          onProgress,
+          selectedBookIds: hasExplicitSelectedIds ? explicitSelectedIds : void 0,
+          ignoredBookIds: ignoredBookIds.length > 0 ? ignoredBookIds : void 0,
+          tombstoneSyncIds: tombstoneIds || void 0,
+          prefetchedState: providedPrefetchedState || void 0
+        });
+        const allErrors = [...pending.fileErrors || [], ...stats.errors || []];
+        stats.errors = allErrors;
+        uiState.warnings = stateStore.mergeStorageWarnings(stats.warnings || []);
+        uiState.errors = allErrors;
+        if (stats.aborted || runtimeState.graphEpoch !== myEpoch) {
+          uiState.preview = null;
+          uiState.previewFilterQuery = "";
+          runtimeState.pendingFilePayloads = null;
+          clearPendingPreviewCache();
+          runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+          uiState.statusText = "Import cancelled.";
+          uiState.statusLevel = "warning";
+          return stats;
+        }
+        uiState.preview = null;
+        runtimeState.pendingFilePayloads = null;
+        clearPendingPreviewCache();
+        runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+        if (stateStore.recordTombstones(stats.syncedEntryIds)) {
+          stateStore.saveTombstones();
+        }
+        const manifest = stateStore.buildHistoryManifest(stats);
+        stateStore.recordSyncHistory({
+          source: pending.adapterName,
+          added: stats.added,
+          updated: stats.updated,
+          unchanged: stats.unchanged,
+          skippedLocalEdit: stats.skippedLocalEdit,
+          skippedDeleted: stats.skippedDeleted,
+          bookCount: stats.booksProcessed,
+          ok: allErrors.length === 0,
+          error: allErrors.length > 0 ? allErrors[0] : void 0,
+          ...manifest || {}
+        });
+        const timeStr = (/* @__PURE__ */ new Date()).toLocaleTimeString();
+        const summary = formatStats(`Imported ${pending.adapterName}`, stats);
+        const bookTitlesHint = formatBookTitlesHint(stats.syncedBooks, 3);
+        uiState.lastSyncedAt = timeStr;
+        uiState.lastSummary = `${summary} \xB7 ${timeStr}`;
+        uiState.statusText = allErrors.length > 0 ? "Import finished with warnings." : "Import complete.";
+        uiState.statusLevel = allErrors.length > 0 ? "warning" : "success";
+        if (allErrors.length === 0) {
+          stateStore.setHasCompletedManualSync(true);
+        }
+        stateStore.recordSyncedBooks(stats.syncedBooks);
+        stateStore.savePersistedState();
+        stats.warnings = stateStore.mergeStorageWarnings(stats.warnings || []);
+        uiState.warnings = stats.warnings;
+        const toastMsg = stats.added > 0 && bookTitlesHint ? `Reading Sync \u2014 Imported ${stats.added} new note${stats.added === 1 ? "" : "s"} in ${bookTitlesHint}` : `Reading Sync \u2014 ${summary}`;
+        await notify(toastMsg, allErrors.length > 0 ? "warning" : "success", notifyOpts);
+        return stats;
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        stateStore.recordSyncHistory({
+          source: pending.adapterName,
+          added: 0,
+          updated: 0,
+          unchanged: 0,
+          skippedLocalEdit: 0,
+          skippedDeleted: 0,
+          bookCount: 0,
+          ok: false,
+          error: msg
+        });
+        stateStore.savePersistedState();
+        uiState.statusText = "Import failed.";
+        uiState.statusLevel = "error";
+        uiState.lastSummary = msg;
+        uiState.errors = [msg];
+        await notify(`Reading Sync import failed: ${msg}`, "error", notifyOpts);
+        throw err;
+      } finally {
+        runtimeState.syncInProgress = false;
+        runtimeState.activeAbortController = null;
+        uiState.busy = false;
+        panel.renderPanel();
+      }
+    }
+    function shouldBypassEmptyDropOrFolderPreview(opts, stats, allErrors) {
+      const isDropOrFolder = Boolean(opts && (opts.fromDrop === true || opts.fromFolder === true));
+      if (!isDropOrFolder) return false;
+      const actionableCount = (Number(stats && stats.added) || 0) + (Number(stats && stats.updated) || 0);
+      const hasWarnings = Boolean(stats && Array.isArray(stats.warnings) && stats.warnings.length > 0);
+      return actionableCount === 0 && allErrors.length === 0 && !hasWarnings && (Number(stats && stats.booksProcessed) || 0) > 0;
+    }
+    async function autoDetectAndImportFiles(files, opts = {}) {
+      const panel = getPanelController();
+      const isDryRun = Boolean(opts && opts.dryRun === true);
+      const notifyOpts = {
+        fromPanel: Boolean(opts && opts.fromPanel),
+        forceToast: Boolean(opts && opts.forceToast)
+      };
+      if (runtimeState.syncInProgress) {
+        await notify("Reading Sync is already running.", "info", notifyOpts);
+        return null;
+      }
+      const fileList = Array.from(files || []).filter(Boolean);
+      if (fileList.length === 0) return null;
+      runtimeState.pendingFilePayloads = null;
+      clearPendingPreviewCache();
+      uiState.preview = null;
+      runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+      const declaredBatchBytes = fileList.reduce(
+        (sum, f) => sum + (f && typeof f.size === "number" && f.size > 0 ? f.size : 0),
+        0
+      );
+      if (declaredBatchBytes > MAX_IMPORT_BATCH_BYTES) {
+        const msg = `Selected files total ${(declaredBatchBytes / (1024 * 1024)).toFixed(
+          1
+        )} MB, which exceeds the 50 MB per-batch import limit. Please import them in smaller batches.`;
+        uiState.errors = [msg];
+        uiState.statusText = "Import failed.";
+        uiState.statusLevel = "error";
+        uiState.lastSummary = msg;
+        panel.renderPanel();
+        await notify(`Reading Sync import failed: ${msg}`, "error", notifyOpts);
+        return {
+          booksProcessed: 0,
+          added: 0,
+          updated: 0,
+          unchanged: 0,
+          skippedLocalEdit: 0,
+          skippedDeleted: 0,
+          errors: [msg]
+        };
+      }
+      const myEpoch = runtimeState.graphEpoch;
+      const controller = createAbortControllerSafe();
+      runtimeState.activeAbortController = controller;
+      const shouldAbort = () => runtimeState.graphEpoch !== myEpoch || Boolean(controller && controller.signal.aborted);
+      runtimeState.syncInProgress = true;
+      uiState.busy = true;
+      uiState.warnings = stateStore.mergeStorageWarnings([]);
+      uiState.errors = [];
+      uiState.statusLevel = "info";
+      uiState.statusText = fileList.length === 1 ? `${isDryRun ? "Detecting format of" : "Importing"} ${fileList[0].name || "file"}\u2026` : `${isDryRun ? "Detecting formats of" : "Importing"} ${fileList.length} files\u2026`;
+      panel.renderPanel();
+      const settings = getSettings();
+      const ignoredBookIds = Array.from(stateStore.getIgnoredBookIdSet());
+      const tombstoneIds = stateStore.getTombstoneSetForSettings(settings);
+      const orderedAdapters = getOrderedFileAdapters2(registry);
+      const grouped = /* @__PURE__ */ new Map();
+      const combinedPayloads = [];
+      const errors = [];
+      let totalReadBytes = 0;
+      const onProgress = panel.createProgressHandler(isDryRun ? "Previewing" : "Importing");
+      try {
+        for (let i = 0; i < fileList.length; i++) {
+          const file = fileList[i];
+          if (shouldAbort()) break;
+          const fileName = String(file && file.name || "import.txt");
+          panel.updateStatusInPlace(`Checking ${fileName} (${i + 1}/${fileList.length})\u2026`, "info");
+          try {
+            const size = file && typeof file.size === "number" ? file.size : 0;
+            if (size > MAX_IMPORT_FILE_BYTES) {
+              throw new Error(
+                `File is too large (${(size / (1024 * 1024)).toFixed(
+                  1
+                )} MB). Maximum allowed size is 25 MB.`
+              );
+            }
+            if (!file || typeof file.text !== "function") {
+              throw new Error("Could not read file contents.");
+            }
+            const fileText = await file.text();
+            const fileBytesCount = getUtf8ByteLength(fileText);
+            if (fileBytesCount > MAX_IMPORT_FILE_BYTES) {
+              throw new Error("File contents exceed the 25 MB safety limit.");
+            }
+            totalReadBytes += fileBytesCount;
+            if (totalReadBytes > MAX_IMPORT_BATCH_BYTES) {
+              throw new Error(
+                "Selected files exceed the 50 MB per-batch import limit. Please import them in smaller batches."
+              );
+            }
+            const matchedAdapter = orderedAdapters.find(
+              (a) => a && typeof a.canHandleFile === "function" && a.canHandleFile(fileName, fileText)
+            );
+            if (!matchedAdapter) {
+              throw new Error(
+                `Could not recognize this file format. Supported apps: ${formatSupportedAppsList(
+                  registry
+                )}. You can also choose the app manually from the dropdown.`
+              );
+            }
+            let fileBytes;
+            if (matchedAdapter.readAsBinary === true && typeof file.arrayBuffer === "function") {
+              const buf = await file.arrayBuffer();
+              if (buf && buf.byteLength > MAX_IMPORT_FILE_BYTES) {
+                throw new Error("Binary file contents exceed the 25 MB safety limit.");
+              }
+              fileBytes = new Uint8Array(buf);
+            }
+            if (!grouped.has(matchedAdapter.id)) {
+              grouped.set(matchedAdapter.id, { adapter: matchedAdapter, items: [] });
+            }
+            grouped.get(matchedAdapter.id).items.push({ fileName, fileText, fileBytes });
+          } catch (fileErr) {
+            errors.push(
+              `${fileName}: ${fileErr && fileErr.message ? fileErr.message : String(fileErr)}`
+            );
+          }
+        }
+        const matchedAdapterNames = [];
+        for (const { adapter: adapter15, items } of grouped.values()) {
+          if (shouldAbort()) break;
+          matchedAdapterNames.push(adapter15.name || adapter15.id);
+          for (const item of items) {
+            if (shouldAbort()) break;
+            try {
+              const payloads = await adapter15.fetch({
+                settings,
+                fileName: item.fileName,
+                fileText: item.fileText,
+                fileBytes: item.fileBytes,
+                logger: console
+              });
+              if (Array.isArray(payloads)) {
+                appendAll(combinedPayloads, payloads);
+              }
+            } catch (parseErr) {
+              errors.push(
+                `${item.fileName}: ${parseErr && parseErr.message ? parseErr.message : String(parseErr)}`
+              );
+            }
+          }
+        }
+        if (shouldAbort()) {
+          runtimeState.pendingFilePayloads = null;
+          clearPendingPreviewCache();
+          uiState.preview = null;
+          runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+          uiState.statusText = "Import cancelled.";
+          uiState.statusLevel = "warning";
+          return {
+            booksProcessed: 0,
+            added: 0,
+            updated: 0,
+            unchanged: 0,
+            skippedLocalEdit: 0,
+            skippedDeleted: 0,
+            aborted: true,
+            errors
+          };
+        }
+        if (combinedPayloads.length === 0) {
+          runtimeState.pendingFilePayloads = null;
+          clearPendingPreviewCache();
+          uiState.preview = null;
+          runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+          uiState.errors = errors;
+          if (errors.length > 0) {
+            uiState.statusText = "Import failed.";
+            uiState.statusLevel = "error";
+            uiState.lastSummary = errors[0];
+            await notify(`Reading Sync import failed: ${errors[0]}`, "error", notifyOpts);
+          } else {
+            uiState.statusText = "No highlights or notes found in selected file(s).";
+            uiState.statusLevel = "info";
+            uiState.lastSummary = fileList.map((f) => f.name).filter(Boolean).join(", ");
+            await notify(
+              "Reading Sync: no highlights or notes found in selected file(s).",
+              "info",
+              notifyOpts
+            );
+          }
+          return {
+            booksProcessed: 0,
+            added: 0,
+            updated: 0,
+            unchanged: 0,
+            skippedLocalEdit: 0,
+            skippedDeleted: 0,
+            errors
+          };
+        }
+        const adapterLabel = matchedAdapterNames.length > 0 ? matchedAdapterNames.join(", ") : "Auto-Detect Import";
+        const stats = await engine.syncPayloads(api, combinedPayloads, settings, {
+          dryRun: isDryRun,
+          shouldAbort,
+          onProgress,
+          ignoredBookIds: ignoredBookIds.length > 0 ? ignoredBookIds : void 0,
+          tombstoneSyncIds: tombstoneIds || void 0
+        });
+        const allErrors = [...errors, ...stats.errors || []];
+        stats.errors = allErrors;
+        uiState.warnings = stateStore.mergeStorageWarnings(stats.warnings || []);
+        uiState.errors = allErrors;
+        if (stats.aborted) {
+          runtimeState.pendingFilePayloads = null;
+          clearPendingPreviewCache();
+          uiState.preview = null;
+          runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+          uiState.statusText = "Import cancelled.";
+          uiState.statusLevel = "warning";
+          return stats;
+        }
+        if (isDryRun) {
+          const firstFileName = fileList[0] && fileList[0].name ? String(fileList[0].name) : "";
+          const sourceLabel = fileList.length === 1 && firstFileName ? `${adapterLabel} (${firstFileName})` : `${adapterLabel} (${fileList.length} files)`;
+          const adapterIdResolved = matchedAdapterNames.length === 1 ? Array.from(grouped.keys())[0] : "auto";
+          if (shouldBypassEmptyDropOrFolderPreview(opts, stats, allErrors)) {
+            runtimeState.pendingFilePayloads = null;
+            clearPendingPreviewCache();
+            uiState.preview = null;
+            runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+            uiState.statusText = `Everything in ${sourceLabel} is already synced (${stats.unchanged || 0} already in Logseq \u2014 nothing new to import).`;
+            uiState.statusLevel = "success";
+            await notify(`Reading Sync: ${uiState.statusText}`, "success", notifyOpts);
+            return {
+              ...stats,
+              sourceType: "file",
+              sourceLabel,
+              adapterId: adapterIdResolved,
+              detectedAdapters: matchedAdapterNames,
+              totalAdded: 0,
+              totalUpdated: 0,
+              skippedPreview: true
+            };
+          }
+          const preview = panel.buildPreviewState(stats, {
+            sourceType: "file",
+            sourceLabel,
+            adapterId: adapterIdResolved,
+            detectedAdapters: matchedAdapterNames,
+            errors: allErrors
+          });
+          runtimeState.pendingFilePayloads = preview.totalAdded + preview.totalUpdated > 0 ? {
+            adapterId: preview.adapterId,
+            adapterName: adapterLabel,
+            payloads: combinedPayloads,
+            fileErrors: errors
+          } : null;
+          if (runtimeState.pendingFilePayloads && stats && stats.prefetchedState) {
+            runtimeState.pendingPreviewCache = {
+              prefetchedState: stats.prefetchedState,
+              graphEpoch: myEpoch,
+              settingsHash: computeSettingsHash(settings),
+              sourceType: "file",
+              adapterId: preview.adapterId
+            };
+          }
+          uiState.preview = preview;
+          uiState.statusText = `Preview ready (${adapterLabel}) \u2014 ${stats.added} new, ${stats.updated} updated across ${stats.booksProcessed} book${stats.booksProcessed === 1 ? "" : "s"}.`;
+          uiState.statusLevel = allErrors.length > 0 || stats.warnings && stats.warnings.length > 0 ? "warning" : "info";
+          await notify(`Reading Sync: ${uiState.statusText}`, uiState.statusLevel, notifyOpts);
+          return preview;
+        }
+        runtimeState.pendingFilePayloads = null;
+        clearPendingPreviewCache();
+        uiState.preview = null;
+        runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+        if (stateStore.recordTombstones(stats.syncedEntryIds)) {
+          stateStore.saveTombstones();
+        }
+        const manifest = stateStore.buildHistoryManifest(stats);
+        stateStore.recordSyncHistory({
+          source: adapterLabel,
+          added: stats.added,
+          updated: stats.updated,
+          unchanged: stats.unchanged,
+          skippedLocalEdit: stats.skippedLocalEdit,
+          skippedDeleted: stats.skippedDeleted,
+          bookCount: stats.booksProcessed,
+          ok: allErrors.length === 0,
+          error: allErrors.length > 0 ? allErrors[0] : void 0,
+          ...manifest || {}
+        });
+        const timeStr = (/* @__PURE__ */ new Date()).toLocaleTimeString();
+        const summary = formatStats(`Imported ${adapterLabel}`, stats);
+        const bookTitlesHint = formatBookTitlesHint(stats.syncedBooks, 3);
+        uiState.lastSyncedAt = timeStr;
+        uiState.lastSummary = `${summary} \xB7 ${timeStr}`;
+        uiState.statusText = allErrors.length > 0 ? "Import finished with warnings." : "Import complete.";
+        uiState.statusLevel = allErrors.length > 0 ? "warning" : "success";
+        if (allErrors.length === 0) {
+          stateStore.setHasCompletedManualSync(true);
+        }
+        stateStore.recordSyncedBooks(stats.syncedBooks);
+        stateStore.savePersistedState();
+        stats.warnings = stateStore.mergeStorageWarnings(stats.warnings || []);
+        uiState.warnings = stats.warnings;
+        const toastMsg = stats.added > 0 && bookTitlesHint ? `Reading Sync \u2014 Imported ${stats.added} new note${stats.added === 1 ? "" : "s"} in ${bookTitlesHint}` : `Reading Sync \u2014 ${summary}`;
+        await notify(toastMsg, allErrors.length > 0 ? "warning" : "success", notifyOpts);
+        return stats;
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        uiState.statusText = "Import failed.";
+        uiState.statusLevel = "error";
+        uiState.lastSummary = msg;
+        uiState.errors = [msg];
+        await notify(`Reading Sync import failed: ${msg}`, "error", notifyOpts);
+        throw err;
+      } finally {
+        runtimeState.syncInProgress = false;
+        runtimeState.activeAbortController = null;
+        uiState.busy = false;
+        panel.renderPanel();
+      }
+    }
+    async function importFilesWithAdapter(adapterId, files, opts = {}) {
+      const panel = getPanelController();
+      const isDryRun = Boolean(opts && opts.dryRun === true);
+      const notifyOpts = {
+        fromPanel: Boolean(opts && opts.fromPanel),
+        forceToast: Boolean(opts && opts.forceToast)
+      };
+      if (runtimeState.syncInProgress) {
+        await notify("Reading Sync is already running.", "info", notifyOpts);
+        return null;
+      }
+      const adapter15 = registry.getAdapter(adapterId);
+      if (!adapter15) {
+        throw new Error(`Adapter not found: ${adapterId}`);
+      }
+      const fileList = Array.from(files || []).filter(Boolean);
+      if (fileList.length === 0) return null;
+      runtimeState.pendingFilePayloads = null;
+      clearPendingPreviewCache();
+      uiState.preview = null;
+      runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+      const declaredBatchBytes = fileList.reduce(
+        (sum, f) => sum + (f && typeof f.size === "number" && f.size > 0 ? f.size : 0),
+        0
+      );
+      if (declaredBatchBytes > MAX_IMPORT_BATCH_BYTES) {
+        const msg = `Selected files total ${(declaredBatchBytes / (1024 * 1024)).toFixed(
+          1
+        )} MB, which exceeds the 50 MB per-batch import limit. Please import them in smaller batches.`;
+        uiState.errors = [msg];
+        uiState.statusText = "Import failed.";
+        uiState.statusLevel = "error";
+        uiState.lastSummary = msg;
+        panel.renderPanel();
+        await notify(`Reading Sync import failed: ${msg}`, "error", notifyOpts);
+        return {
+          booksProcessed: 0,
+          added: 0,
+          updated: 0,
+          unchanged: 0,
+          skippedLocalEdit: 0,
+          skippedDeleted: 0,
+          errors: [msg]
+        };
+      }
+      const myEpoch = runtimeState.graphEpoch;
+      const controller = createAbortControllerSafe();
+      runtimeState.activeAbortController = controller;
+      const shouldAbort = () => runtimeState.graphEpoch !== myEpoch || Boolean(controller && controller.signal.aborted);
+      runtimeState.syncInProgress = true;
+      uiState.busy = true;
+      uiState.warnings = stateStore.mergeStorageWarnings([]);
+      uiState.errors = [];
+      uiState.statusLevel = "info";
+      uiState.statusText = fileList.length === 1 ? `${isDryRun ? "Previewing" : "Importing"} ${fileList[0].name || "file"}\u2026` : `${isDryRun ? "Previewing" : "Importing"} ${fileList.length} files\u2026`;
+      panel.renderPanel();
+      const settings = getSettings();
+      const ignoredBookIds = Array.from(stateStore.getIgnoredBookIdSet());
+      const tombstoneIds = stateStore.getTombstoneSetForSettings(settings);
+      const combinedPayloads = [];
+      const errors = [];
+      let totalReadBytes = 0;
+      const onProgress = panel.createProgressHandler(isDryRun ? "Previewing" : "Importing");
+      try {
+        for (let i = 0; i < fileList.length; i++) {
+          const file = fileList[i];
+          if (shouldAbort()) break;
+          const fileName = String(file && file.name || "import.json");
+          panel.updateStatusInPlace(
+            `${isDryRun ? "Reading" : "Importing"} ${fileName} (${i + 1}/${fileList.length})\u2026`,
+            "info"
+          );
+          try {
+            const size = file && typeof file.size === "number" ? file.size : 0;
+            if (size > MAX_IMPORT_FILE_BYTES) {
+              throw new Error(
+                `File is too large (${(size / (1024 * 1024)).toFixed(
+                  1
+                )} MB). Maximum allowed size is 25 MB.`
+              );
+            }
+            if (!file || typeof file.text !== "function") {
+              throw new Error("Could not read file contents.");
+            }
+            const fileText = await file.text();
+            const fileBytes = getUtf8ByteLength(fileText);
+            if (fileBytes > MAX_IMPORT_FILE_BYTES) {
+              throw new Error("File contents exceed the 25 MB safety limit.");
+            }
+            totalReadBytes += fileBytes;
+            if (totalReadBytes > MAX_IMPORT_BATCH_BYTES) {
+              throw new Error(
+                "Selected files exceed the 50 MB per-batch import limit. Please import them in smaller batches."
+              );
+            }
+            let binaryBytes;
+            if (adapter15.readAsBinary === true && typeof file.arrayBuffer === "function") {
+              const buf = await file.arrayBuffer();
+              if (buf && buf.byteLength > MAX_IMPORT_FILE_BYTES) {
+                throw new Error("Binary file contents exceed the 25 MB safety limit.");
+              }
+              binaryBytes = new Uint8Array(buf);
+            }
+            const payloads = await adapter15.fetch({
+              settings,
+              fileName,
+              fileText,
+              fileBytes: binaryBytes,
+              logger: console
+            });
+            if (Array.isArray(payloads)) {
+              appendAll(combinedPayloads, payloads);
+            }
+          } catch (fileErr) {
+            errors.push(
+              `${fileName}: ${fileErr && fileErr.message ? fileErr.message : String(fileErr)}`
+            );
+          }
+        }
+        if (shouldAbort()) {
+          runtimeState.pendingFilePayloads = null;
+          clearPendingPreviewCache();
+          uiState.preview = null;
+          runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+          uiState.statusText = "Import cancelled.";
+          uiState.statusLevel = "warning";
+          return {
+            booksProcessed: 0,
+            added: 0,
+            updated: 0,
+            unchanged: 0,
+            skippedLocalEdit: 0,
+            skippedDeleted: 0,
+            aborted: true,
+            errors
+          };
+        }
+        if (combinedPayloads.length === 0) {
+          runtimeState.pendingFilePayloads = null;
+          clearPendingPreviewCache();
+          uiState.preview = null;
+          runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+          uiState.errors = errors;
+          if (errors.length > 0) {
+            uiState.statusText = "Import failed.";
+            uiState.statusLevel = "error";
+            uiState.lastSummary = errors[0];
+            await notify(`Reading Sync import failed: ${errors[0]}`, "error", notifyOpts);
+          } else {
+            uiState.statusText = "No highlights or notes found in selected file(s).";
+            uiState.statusLevel = "info";
+            uiState.lastSummary = fileList.map((f) => f.name).filter(Boolean).join(", ");
+            await notify(
+              "Reading Sync: no highlights or notes found in selected file(s).",
+              "info",
+              notifyOpts
+            );
+          }
+          return {
+            booksProcessed: 0,
+            added: 0,
+            updated: 0,
+            unchanged: 0,
+            skippedLocalEdit: 0,
+            skippedDeleted: 0,
+            errors
+          };
+        }
+        const stats = await engine.syncPayloads(api, combinedPayloads, settings, {
+          dryRun: isDryRun,
+          shouldAbort,
+          onProgress,
+          ignoredBookIds: ignoredBookIds.length > 0 ? ignoredBookIds : void 0,
+          tombstoneSyncIds: tombstoneIds || void 0
+        });
+        const allErrors = [...errors, ...stats.errors || []];
+        stats.errors = allErrors;
+        uiState.warnings = stateStore.mergeStorageWarnings(stats.warnings || []);
+        uiState.errors = allErrors;
+        if (stats.aborted) {
+          runtimeState.pendingFilePayloads = null;
+          clearPendingPreviewCache();
+          uiState.preview = null;
+          runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+          uiState.statusText = "Import cancelled.";
+          uiState.statusLevel = "warning";
+          return stats;
+        }
+        if (isDryRun) {
+          const firstFileName = fileList[0] && fileList[0].name ? String(fileList[0].name) : "";
+          const sourceLabel = fileList.length === 1 && firstFileName ? `${adapter15.name} (${firstFileName})` : `${adapter15.name} (${fileList.length} files)`;
+          if (shouldBypassEmptyDropOrFolderPreview(opts, stats, allErrors)) {
+            runtimeState.pendingFilePayloads = null;
+            clearPendingPreviewCache();
+            uiState.preview = null;
+            runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+            uiState.statusText = `Everything in ${sourceLabel} is already synced (${stats.unchanged || 0} already in Logseq \u2014 nothing new to import).`;
+            uiState.statusLevel = "success";
+            await notify(`Reading Sync: ${uiState.statusText}`, "success", notifyOpts);
+            return {
+              ...stats,
+              sourceType: "file",
+              sourceLabel,
+              adapterId,
+              totalAdded: 0,
+              totalUpdated: 0,
+              skippedPreview: true
+            };
+          }
+          const preview = panel.buildPreviewState(stats, {
+            sourceType: "file",
+            sourceLabel,
+            adapterId,
+            errors: allErrors
+          });
+          runtimeState.pendingFilePayloads = preview.totalAdded + preview.totalUpdated > 0 ? {
+            adapterId,
+            adapterName: adapter15.name,
+            payloads: combinedPayloads,
+            fileErrors: errors
+          } : null;
+          if (runtimeState.pendingFilePayloads && stats && stats.prefetchedState) {
+            runtimeState.pendingPreviewCache = {
+              prefetchedState: stats.prefetchedState,
+              graphEpoch: myEpoch,
+              settingsHash: computeSettingsHash(settings),
+              sourceType: "file",
+              adapterId
+            };
+          }
+          uiState.preview = preview;
+          uiState.statusText = `Preview ready \u2014 ${stats.added} new, ${stats.updated} updated across ${stats.booksProcessed} book${stats.booksProcessed === 1 ? "" : "s"}.`;
+          uiState.statusLevel = allErrors.length > 0 || stats.warnings && stats.warnings.length > 0 ? "warning" : "info";
+          await notify(`Reading Sync: ${uiState.statusText}`, uiState.statusLevel, notifyOpts);
+          return preview;
+        }
+        runtimeState.pendingFilePayloads = null;
+        clearPendingPreviewCache();
+        uiState.preview = null;
+        runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+        if (stateStore.recordTombstones(stats.syncedEntryIds)) {
+          stateStore.saveTombstones();
+        }
+        const manifest = stateStore.buildHistoryManifest(stats);
+        stateStore.recordSyncHistory({
+          source: adapter15.name,
+          added: stats.added,
+          updated: stats.updated,
+          unchanged: stats.unchanged,
+          skippedLocalEdit: stats.skippedLocalEdit,
+          skippedDeleted: stats.skippedDeleted,
+          bookCount: stats.booksProcessed,
+          ok: allErrors.length === 0,
+          error: allErrors.length > 0 ? allErrors[0] : void 0,
+          ...manifest || {}
+        });
+        const timeStr = (/* @__PURE__ */ new Date()).toLocaleTimeString();
+        const summary = formatStats(`Imported ${adapter15.name}`, stats);
+        const bookTitlesHint = formatBookTitlesHint(stats.syncedBooks, 3);
+        uiState.lastSyncedAt = timeStr;
+        uiState.lastSummary = `${summary} \xB7 ${timeStr}`;
+        uiState.statusText = allErrors.length > 0 ? "Import finished with warnings." : "Import complete.";
+        uiState.statusLevel = allErrors.length > 0 ? "warning" : "success";
+        if (allErrors.length === 0) {
+          stateStore.setHasCompletedManualSync(true);
+        }
+        stateStore.recordSyncedBooks(stats.syncedBooks);
+        stateStore.savePersistedState();
+        stats.warnings = stateStore.mergeStorageWarnings(stats.warnings || []);
+        uiState.warnings = stats.warnings;
+        const toastMsg = stats.added > 0 && bookTitlesHint ? `Reading Sync \u2014 Imported ${stats.added} new note${stats.added === 1 ? "" : "s"} in ${bookTitlesHint}` : `Reading Sync \u2014 ${summary}`;
+        await notify(toastMsg, allErrors.length > 0 ? "warning" : "success", notifyOpts);
+        return stats;
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        uiState.statusText = "Import failed.";
+        uiState.statusLevel = "error";
+        uiState.lastSummary = msg;
+        uiState.errors = [msg];
+        await notify(`Reading Sync import failed: ${msg}`, "error", notifyOpts);
+        throw err;
+      } finally {
+        runtimeState.syncInProgress = false;
+        runtimeState.activeAbortController = null;
+        uiState.busy = false;
+        panel.renderPanel();
+      }
+    }
+    async function importFileWithAdapter(adapterId, fileName, fileText, opts = {}) {
+      const text = String(fileText == null ? "" : fileText);
+      const pseudoFile = {
+        name: fileName || "import.json",
+        size: getUtf8ByteLength(text),
+        async text() {
+          return text;
+        }
+      };
+      return importFilesWithAdapter(adapterId, [pseudoFile], opts);
+    }
+    return {
+      readEntryFilesRecursive,
+      extractFilesFromDataTransfer,
+      handleFolderOrDropImport,
+      autoDetectAndImportFiles,
+      importFilesWithAdapter,
+      importFileWithAdapter,
+      commitFilePayloads
+    };
+  }
+
+  // src/runtime/remote-sync.js
+  function createRemoteSyncController({
+    api,
+    registry,
+    engine,
+    fetchFn,
+    uiState,
+    runtimeState,
+    stateStore,
+    scheduler,
+    auth,
+    getSettings,
+    notify,
+    clearPendingPreviewCache,
+    getPanelController,
+    getImportPipeline,
+    getPreferredRemoteAdapter: getPreferredRemoteAdapter2
+  }) {
+    let legacyMigrationPromise = null;
+    function getRemoteEmptyHint(remotes) {
+      const withHint = (remotes || []).find((r) => r && r.emptyHint);
+      return withHint && withHint.emptyHint || "No highlights or notes were returned by this source yet.";
+    }
+    function getSessionExpiredFallbackMsg(adapter15) {
+      const name = adapter15 && adapter15.name || "your server";
+      return `Your ${name} session expired. Sign in again from the Library Server tab.`;
+    }
+    async function safeCheckIsDbGraph2() {
+      if (!api || !api.App || typeof api.App.checkCurrentIsDbGraph !== "function") {
+        return null;
+      }
+      try {
+        return Boolean(await api.App.checkCurrentIsDbGraph());
+      } catch (_) {
+        return null;
+      }
+    }
+    async function resolveEmptySchemaReport(settings) {
+      const isDbGraph = await safeCheckIsDbGraph2();
+      if (isDbGraph === null) return null;
+      if (isDbGraph === false) {
+        return {
+          isDbGraph: false,
+          bookTag: String(settings.bookTag || "Book").trim(),
+          matchedBookTag: false,
+          matchedProperties: [],
+          missingProperties: []
+        };
+      }
+      if (engine && typeof engine.resolveSchema === "function") {
+        try {
+          const schema = await engine.resolveSchema(api, settings, true, { dryRun: true });
+          return {
+            isDbGraph: Boolean(schema && schema.isDbGraph),
+            bookTag: String(settings.bookTag || "Book").trim(),
+            matchedBookTag: Boolean(schema && schema.matchedBookTag),
+            matchedProperties: Array.isArray(schema && schema.matchedMetadataProps) ? [...schema.matchedMetadataProps] : [],
+            missingProperties: Array.isArray(schema && schema.missingMetadataProps) ? [...schema.missingMetadataProps] : []
+          };
+        } catch (_) {
+          return null;
+        }
+      }
+      return null;
+    }
+    function needsLegacyGrimmoryMigration() {
+      const settings = getSettings();
+      const legacyPassword = settings && typeof settings.grimmoryPassword === "string" ? settings.grimmoryPassword : "";
+      const url = settings && settings.grimmoryUrl ? String(settings.grimmoryUrl).trim() : "";
+      const username = settings && settings.grimmoryUsername ? String(settings.grimmoryUsername).trim() : "";
+      if (!legacyPassword || !url || !username) return false;
+      const grimmory = registry && typeof registry.getAdapter === "function" ? registry.getAdapter("grimmory") : null;
+      if (!grimmory || typeof grimmory.signIn !== "function") return false;
+      if (auth.getSession("grimmory")) return false;
+      return true;
+    }
+    async function maybeMigrateLegacyGrimmoryPassword() {
+      if (legacyMigrationPromise) {
+        return legacyMigrationPromise;
+      }
+      if (!needsLegacyGrimmoryMigration()) {
+        return { migrated: false };
+      }
+      const settings = getSettings();
+      const legacyPassword = String(settings.grimmoryPassword);
+      const url = String(settings.grimmoryUrl).trim();
+      const username = String(settings.grimmoryUsername).trim();
+      const grimmory = registry.getAdapter("grimmory");
+      legacyMigrationPromise = (async () => {
+        try {
+          const res = await grimmory.signIn({
+            url,
+            username,
+            password: legacyPassword,
+            settings,
+            fetchFn
+          });
+          if (!res || res.ok === false || !res.session) {
+            return { migrated: false };
+          }
+          auth.setSession("grimmory", res.session, {
+            persist: true,
+            allowBasicSecret: false
+          });
+          delete runtimeState.sessionExpiredMap.grimmory;
+          const scrubPatch = { grimmoryPassword: "" };
+          runtimeState.pendingSettingsPatch = {
+            ...runtimeState.pendingSettingsPatch || {},
+            ...scrubPatch
+          };
+          runtimeState.selfSettingsUpdateUntil = Date.now() + 2e3;
+          if (api && typeof api.updateSettings === "function") {
+            await api.updateSettings(scrubPatch);
+          } else if (api) {
+            api.settings = { ...api.settings || {}, ...scrubPatch };
+          }
+          return { migrated: true };
+        } catch (err) {
+          safeLogWarn("[Reading Sync] Legacy Grimmory password migration deferred:", err);
+          return { migrated: false };
+        } finally {
+          legacyMigrationPromise = null;
+        }
+      })();
+      return legacyMigrationPromise;
+    }
+    async function signOutAdapter(adapterId) {
+      const id = String(adapterId || "").trim();
+      if (!id) return false;
+      const adapter15 = registry && typeof registry.getAdapter === "function" ? registry.getAdapter(id) : null;
+      const adapterName = adapter15 && adapter15.name || id;
+      if (adapter15 && typeof adapter15.signOut === "function") {
+        try {
+          await adapter15.signOut({
+            settings: getSettings(),
+            session: auth.getSession(id),
+            fetchFn
+          });
+        } catch (_) {
+        }
+      }
+      auth.clearSession(id);
+      delete runtimeState.sessionExpiredMap[id];
+      if (uiState.showQuickSetup && uiState.quickSetupAdapterId === id) {
+        uiState.showQuickSetup = false;
+        uiState.quickSetupError = "";
+      }
+      uiState.statusText = `Signed out of ${adapterName}.`;
+      uiState.statusLevel = "info";
+      getPanelController().renderPanel();
+      return true;
+    }
+    async function toggleServerEnabled(adapterId, explicitEnabled) {
+      const id = String(adapterId || "").trim();
+      if (!id) return false;
+      const adapter15 = registry && typeof registry.getAdapter === "function" ? registry.getAdapter(id) : null;
+      const adapterName = adapter15 && adapter15.name || id;
+      const settings = getSettings();
+      const enabledKey = `${id}Enabled`;
+      const currentlyEnabled = settings[enabledKey] !== false;
+      const nextEnabled = typeof explicitEnabled === "boolean" ? explicitEnabled : !currentlyEnabled;
+      const patch = { [enabledKey]: nextEnabled };
+      const prevPending = runtimeState.pendingSettingsPatch;
+      runtimeState.pendingSettingsPatch = {
+        ...runtimeState.pendingSettingsPatch || {},
+        ...patch
+      };
+      runtimeState.selfSettingsUpdateUntil = Date.now() + 2e3;
+      try {
+        if (api && typeof api.updateSettings === "function") {
+          await api.updateSettings(patch);
+        } else if (api) {
+          api.settings = { ...api.settings || {}, ...patch };
+        }
+      } catch (err) {
+        runtimeState.pendingSettingsPatch = prevPending;
+        runtimeState.selfSettingsUpdateUntil = 0;
+        throw err;
+      }
+      uiState.statusText = nextEnabled ? `Resumed ${adapterName} sync.` : `Paused ${adapterName} sync (login saved).`;
+      uiState.statusLevel = nextEnabled ? "success" : "info";
+      getPanelController().renderPanel();
+      return nextEnabled;
+    }
+    async function saveQuickSetup(adapterIdOrValues, maybeValues, keepSignedInArg) {
+      const panel = getPanelController();
+      let adapterId = "";
+      let rawValues = {};
+      let keepSignedInOverride;
+      if (typeof adapterIdOrValues === "string") {
+        adapterId = adapterIdOrValues.trim();
+        rawValues = maybeValues && typeof maybeValues === "object" ? { ...maybeValues } : {};
+        if (typeof keepSignedInArg === "boolean") {
+          keepSignedInOverride = keepSignedInArg;
+        } else if (typeof rawValues.keepSignedIn === "boolean") {
+          keepSignedInOverride = rawValues.keepSignedIn;
+        }
+      } else if (adapterIdOrValues && typeof adapterIdOrValues === "object") {
+        rawValues = { ...adapterIdOrValues };
+        adapterId = String(rawValues.adapterId || "").trim();
+        if (typeof rawValues.keepSignedIn === "boolean") {
+          keepSignedInOverride = rawValues.keepSignedIn;
+        } else if (typeof maybeValues === "boolean") {
+          keepSignedInOverride = maybeValues;
+        }
+      }
+      if (!adapterId) {
+        adapterId = uiState.quickSetupAdapterId || (registry && typeof registry.getAdapter === "function" && registry.getAdapter("grimmory") ? "grimmory" : getPreferredRemoteAdapter2() && getPreferredRemoteAdapter2().id || "grimmory");
+      }
+      const adapter15 = registry && typeof registry.getAdapter === "function" ? registry.getAdapter(adapterId) : null;
+      const adapterName = adapter15 && adapter15.name || adapterId;
+      const authType = adapter15 && adapter15.authType || "";
+      const defaultKeepSignedIn = adapter15 && adapter15.quickSetup && typeof adapter15.quickSetup.defaultKeepSignedIn === "boolean" ? adapter15.quickSetup.defaultKeepSignedIn : true;
+      const keepSignedIn = typeof keepSignedInOverride === "boolean" ? keepSignedInOverride : defaultKeepSignedIn;
+      uiState.quickSetupAdapterId = adapterId;
+      if (runtimeState.syncInProgress) {
+        uiState.showQuickSetup = true;
+        uiState.quickSetupError = "A sync or connection test is already running. Please wait a moment and try again.";
+        panel.renderPanel();
+        return null;
+      }
+      const settings = getSettings();
+      const values = { ...rawValues };
+      delete values.adapterId;
+      delete values.keepSignedIn;
+      const schemaFields = adapter15 && adapter15.quickSetup && Array.isArray(adapter15.quickSetup.fields) ? adapter15.quickSetup.fields : null;
+      if (values.url != null) {
+        values.url = String(values.url).trim();
+      }
+      if (values.username != null) {
+        values.username = String(values.username).trim();
+      }
+      if (schemaFields) {
+        for (const field of schemaFields) {
+          if (!field || !field.id || !field.required) continue;
+          const val = values[field.id] != null ? String(values[field.id]).trim() : "";
+          if (!val) {
+            uiState.showQuickSetup = true;
+            uiState.quickSetupError = adapterId === "grimmory" ? "Please enter your server URL, web username, and password." : `Please fill in ${field.label || field.id}.`;
+            panel.renderPanel();
+            return null;
+          }
+        }
+      } else if (adapterId === "grimmory") {
+        if (!values.url || !values.username || !values.password) {
+          uiState.showQuickSetup = true;
+          uiState.quickSetupError = "Please enter your server URL, web username, and password.";
+          panel.renderPanel();
+          return null;
+        }
+      }
+      if (values.url) {
+        let normalizedUrl = values.url.replace(/\/+$/, "");
+        if (model_default && typeof model_default.normalizeBaseUrl === "function") {
+          try {
+            normalizedUrl = model_default.normalizeBaseUrl(values.url);
+          } catch (err) {
+            uiState.showQuickSetup = true;
+            uiState.quickSetupError = err && err.message ? err.message : String(err);
+            panel.renderPanel();
+            return null;
+          }
+        }
+        if (!normalizedUrl) {
+          uiState.showQuickSetup = true;
+          uiState.quickSetupError = "Please enter a valid server URL.";
+          panel.renderPanel();
+          return null;
+        }
+        values.url = normalizedUrl;
+      }
+      const nonSecretPatch = buildNonSecretSettingsPatch(adapterId, values);
+      const candidateSettings = { ...settings, ...nonSecretPatch };
+      if (values.url && checkInsecureHttp(values.url) && !candidateSettings.allowInsecureHttp) {
+        uiState.showQuickSetup = true;
+        uiState.quickSetupError = 'Unencrypted http:// URLs are blocked for security. Use https://, or enable "Allow insecure HTTP connections" under Automatic Sync & Safety (Library Servers Only) in Settings.';
+        panel.renderPanel();
+        return null;
+      }
+      uiState.quickSetupError = "";
+      if (!adapter15) {
+        uiState.showQuickSetup = true;
+        uiState.quickSetupError = `Could not find the ${adapterId === "grimmory" ? "Grimmory" : adapterName} connection module. Try reloading the plugin.`;
+        panel.renderPanel();
+        return null;
+      }
+      if (typeof adapter15.onSettingsChanged === "function") {
+        try {
+          adapter15.onSettingsChanged();
+        } catch (_) {
+        }
+      }
+      const allowBasicSecret = authType === "webdav";
+      let sessionToPersist = null;
+      let returnResults = null;
+      if (typeof adapter15.signIn === "function") {
+        const myEpoch = runtimeState.graphEpoch;
+        const controller = createAbortControllerSafe();
+        runtimeState.activeAbortController = controller;
+        runtimeState.syncInProgress = true;
+        uiState.busy = true;
+        panel.renderPanel();
+        try {
+          const signInCtx = {
+            ...values,
+            credentials: values,
+            fields: values,
+            settings: candidateSettings,
+            fetchFn,
+            logger: console,
+            signal: controller ? controller.signal : void 0,
+            onSessionUpdated: (next) => auth.updateSessionTokens(adapterId, next)
+          };
+          const res = await adapter15.signIn(signInCtx);
+          if (runtimeState.graphEpoch !== myEpoch) {
+            uiState.showQuickSetup = true;
+            uiState.quickSetupError = "Graph changed during sign-in.";
+            return { ok: false, aborted: true, error: "Graph changed during sign-in." };
+          }
+          if (!res || res.ok === false || !res.session) {
+            const errMsg = res && res.error || "Check your server address, username, and password.";
+            uiState.showQuickSetup = true;
+            uiState.quickSetupError = errMsg;
+            return [{ adapter: adapterName, id: adapterId, ok: false, error: errMsg }];
+          }
+          sessionToPersist = res.session;
+          returnResults = [
+            {
+              adapter: adapterName,
+              id: adapterId,
+              ok: true,
+              ...res.info && typeof res.info === "object" ? res.info : {}
+            }
+          ];
+        } catch (err) {
+          if (isAbortError3(err)) {
+            uiState.showQuickSetup = true;
+            uiState.quickSetupError = "Sign-in cancelled.";
+            return { ok: false, aborted: true, error: "Sign-in cancelled." };
+          }
+          const errMsg = formatErrorWithCorsHint(err, values.url || "");
+          uiState.showQuickSetup = true;
+          uiState.quickSetupError = errMsg;
+          return [{ adapter: adapterName, id: adapterId, ok: false, error: errMsg }];
+        } finally {
+          if (!allowBasicSecret) {
+            values.password = "";
+            values.clientSecret = "";
+          }
+          runtimeState.syncInProgress = false;
+          runtimeState.activeAbortController = null;
+          uiState.busy = false;
+        }
+      } else {
+        const candidateSession = {};
+        for (const [k, v] of Object.entries(values)) {
+          if (v !== void 0 && v !== null && v !== "") candidateSession[k] = v;
+        }
+        const results = await testRemoteConnection({
+          settingsOverride: candidateSettings,
+          sessionOverride: { [adapterId]: candidateSession },
+          adapterId,
+          suppressFeedback: true
+        });
+        if (results === null) {
+          uiState.showQuickSetup = true;
+          uiState.quickSetupError = "A sync or connection test is already running. Please wait a moment and try again.";
+          panel.renderPanel();
+          return null;
+        }
+        if (results && results.aborted) {
+          uiState.showQuickSetup = true;
+          uiState.quickSetupError = results.error || "Connection test cancelled.";
+          panel.renderPanel();
+          return results;
+        }
+        const adapterResult = Array.isArray(results) ? results.find((r) => r && r.id === adapterId) : null;
+        if (!adapterResult || !adapterResult.ok) {
+          uiState.showQuickSetup = true;
+          uiState.quickSetupError = adapterResult && adapterResult.error || results && results.error || "Check your server address, username, and password.";
+          panel.renderPanel();
+          return results;
+        }
+        sessionToPersist = candidateSession;
+        returnResults = results;
+      }
+      auth.setSession(adapterId, sessionToPersist, {
+        persist: keepSignedIn,
+        allowBasicSecret
+      });
+      if (!allowBasicSecret) {
+        values.password = "";
+        values.clientSecret = "";
+      }
+      delete runtimeState.sessionExpiredMap[adapterId];
+      if (adapterId === "grimmory" && settings && settings.grimmoryPassword) {
+        nonSecretPatch.grimmoryPassword = "";
+      }
+      const prevPending = runtimeState.pendingSettingsPatch;
+      runtimeState.pendingSettingsPatch = {
+        ...runtimeState.pendingSettingsPatch || {},
+        ...nonSecretPatch
+      };
+      runtimeState.selfSettingsUpdateUntil = Date.now() + 2e3;
+      try {
+        if (api && typeof api.updateSettings === "function") {
+          await api.updateSettings(nonSecretPatch);
+        } else if (api) {
+          api.settings = { ...api.settings || {}, ...nonSecretPatch };
+        }
+      } catch (err) {
+        runtimeState.pendingSettingsPatch = prevPending;
+        runtimeState.selfSettingsUpdateUntil = 0;
+        uiState.showQuickSetup = true;
+        uiState.quickSetupError = err && err.message ? err.message : "Could not save plugin settings.";
+        panel.renderPanel();
+        return null;
+      }
+      uiState.selectedServerId = adapterId;
+      uiState.showQuickSetup = false;
+      uiState.quickSetupError = "";
+      uiState.statusText = `Connected to ${adapterName}.`;
+      uiState.statusLevel = "success";
+      panel.renderPanel();
+      return returnResults;
+    }
+    async function testRemoteConnection(opts = {}) {
+      const panel = getPanelController();
+      const settingsOverride = opts && opts.settingsOverride ? opts.settingsOverride : null;
+      const sessionOverride = opts && opts.sessionOverride ? opts.sessionOverride : null;
+      const targetAdapterId = opts && opts.adapterId ? String(opts.adapterId) : "";
+      const suppressFeedback = Boolean(opts && opts.suppressFeedback);
+      const notifyOpts = {
+        fromPanel: Boolean(opts && opts.fromPanel),
+        forceToast: Boolean(opts && opts.forceToast)
+      };
+      if (runtimeState.syncInProgress) {
+        if (!suppressFeedback) {
+          await notify("Reading Sync is already running.", "info", notifyOpts);
+        }
+        return null;
+      }
+      const settings = settingsOverride || getSettings();
+      const resolveSession = (id) => {
+        if (sessionOverride && Object.prototype.hasOwnProperty.call(sessionOverride, id)) {
+          return sessionOverride[id];
+        }
+        return auth.getSession(id);
+      };
+      let remotes = registry.getRemoteAdapters().filter((a) => Boolean(a.isConfigured(settings, resolveSession(a.id))));
+      if (targetAdapterId) {
+        remotes = remotes.filter((a) => a.id === targetAdapterId);
+      }
+      if (remotes.length === 0) {
+        if (!suppressFeedback) {
+          uiState.statusText = "Connect a library server on the Library Server tab first.";
+          uiState.statusLevel = "warning";
+          uiState.warnings = [];
+          uiState.errors = [];
+          panel.renderPanel();
+          await notify(
+            "Reading Sync: please configure a remote source first.",
+            "warning",
+            notifyOpts
+          );
+        }
+        return null;
+      }
+      const myEpoch = runtimeState.graphEpoch;
+      const controller = createAbortControllerSafe();
+      runtimeState.activeAbortController = controller;
+      runtimeState.syncInProgress = true;
+      uiState.busy = true;
+      if (!suppressFeedback) {
+        uiState.statusText = "Testing connection to " + remotes.map((r) => r.name).join(", ") + "\u2026";
+        uiState.statusLevel = "info";
+        uiState.warnings = stateStore.mergeStorageWarnings(
+          collectInsecureHttpWarnings(settings, remotes)
+        );
+        uiState.errors = [];
+      }
+      panel.renderPanel();
+      const collectedWarnings = suppressFeedback ? [] : uiState.warnings;
+      try {
+        const results = [];
+        for (const adapter15 of remotes) {
+          if (runtimeState.graphEpoch !== myEpoch || controller && controller.signal.aborted) {
+            break;
+          }
+          const adapterSession = resolveSession(adapter15.id);
+          const adapterUrl = adapterSession && adapterSession.baseUrl || settings && settings[`${adapter15.id}Url`] || "";
+          try {
+            const onSessionUpdated = (next) => auth.updateSessionTokens(adapter15.id, next);
+            let info;
+            if (typeof adapter15.testConnection === "function") {
+              info = await adapter15.testConnection({
+                settings,
+                session: adapterSession,
+                onSessionUpdated,
+                fetchFn,
+                logger: console,
+                signal: controller ? controller.signal : void 0
+              });
+            } else {
+              const payloads = await adapter15.fetch({
+                settings,
+                session: adapterSession,
+                onSessionUpdated,
+                fetchFn,
+                logger: console,
+                signal: controller ? controller.signal : void 0
+              });
+              const entryCount = (payloads || []).reduce(
+                (sum, p) => sum + (Array.isArray(p && p.entries) ? p.entries.length : 0),
+                0
+              );
+              info = { ok: true, bookCount: (payloads || []).length, entryCount };
+            }
+            if (info && info.ok !== false) {
+              delete runtimeState.sessionExpiredMap[adapter15.id];
+            } else if (info && isSessionExpiredError(info)) {
+              runtimeState.sessionExpiredMap[adapter15.id] = true;
+            }
+            if (info && info.insecureHttp) {
+              const warn = `${adapter15.name}: Connected over unencrypted http://. Use https:// for security.`;
+              if (!collectedWarnings.includes(warn)) {
+                collectedWarnings.push(warn);
+              }
+            }
+            results.push({
+              adapter: adapter15.name,
+              id: adapter15.id,
+              emptyHint: adapter15.emptyHint || "",
+              ...info
+            });
+          } catch (err) {
+            if (isAbortError3(err)) {
+              if (!suppressFeedback) {
+                uiState.statusText = "Connection test cancelled.";
+                uiState.statusLevel = "warning";
+              }
+              return { ok: false, aborted: true, error: "Connection test cancelled." };
+            }
+            if (isSessionExpiredError(err)) {
+              runtimeState.sessionExpiredMap[adapter15.id] = true;
+            }
+            const msg2 = err && err.message ? formatErrorWithCorsHint(err, adapterUrl) : isSessionExpiredError(err) ? getSessionExpiredFallbackMsg(adapter15) : formatErrorWithCorsHint(err, adapterUrl);
+            results.push({
+              adapter: adapter15.name,
+              id: adapter15.id,
+              ok: false,
+              code: err && err.code ? err.code : void 0,
+              error: msg2
+            });
+          }
+        }
+        if (runtimeState.graphEpoch !== myEpoch) {
+          return { ok: false, aborted: true, error: "Graph changed during connection test." };
+        }
+        const succeeded = results.filter((r) => r.ok);
+        const failed = results.filter((r) => !r.ok);
+        const totalEntries = succeeded.reduce((sum, r) => sum + (Number(r.entryCount) || 0), 0);
+        const perAdapterSummary = results.map((r) => {
+          if (!r.ok) return `${r.adapter}: failed (${r.error})`;
+          return `${r.adapter}: ${r.entryCount} highlight${r.entryCount === 1 ? "" : "s"}/note${r.entryCount === 1 ? "" : "s"} across ${r.bookCount} book${r.bookCount === 1 ? "" : "s"}`;
+        });
+        if (succeeded.length === 0) {
+          if (!suppressFeedback) {
+            const msg2 = failed[0] ? failed[0].error : "Connection failed.";
+            uiState.errors = failed.map((r) => `${r.adapter}: ${r.error}`);
+            uiState.statusText = "Connection failed.";
+            uiState.statusLevel = "error";
+            uiState.lastSummary = perAdapterSummary.join(" \xB7 ");
+            await notify(`Reading Sync connection failed: ${msg2}`, "error", notifyOpts);
+          }
+          return results;
+        }
+        if (suppressFeedback && failed.length > 0) {
+          return results;
+        }
+        uiState.errors = failed.map((r) => `${r.adapter}: ${r.error}`);
+        if (suppressFeedback) {
+          uiState.warnings = collectedWarnings;
+        }
+        const hasWarnings = failed.length > 0 || uiState.warnings.length > 0;
+        const connectedNames = succeeded.map((r) => r.adapter).join(", ");
+        const msg = succeeded.length === 1 && failed.length === 0 ? `Connected to ${succeeded[0].adapter} \u2014 found ${succeeded[0].entryCount} highlight${succeeded[0].entryCount === 1 ? "" : "s"}/note${succeeded[0].entryCount === 1 ? "" : "s"} across ${succeeded[0].bookCount} book${succeeded[0].bookCount === 1 ? "" : "s"}.` : `Connected to ${connectedNames} (${succeeded.length}/${results.length} succeeded).`;
+        uiState.statusText = msg;
+        uiState.statusLevel = hasWarnings ? "warning" : totalEntries === 0 ? "info" : "success";
+        uiState.lastSummary = totalEntries === 0 && failed.length === 0 ? getRemoteEmptyHint(succeeded) : `${perAdapterSummary.join(" \xB7 ")} \xB7 Checked at ${(/* @__PURE__ */ new Date()).toLocaleTimeString()}`;
+        if (!suppressFeedback) {
+          await notify(
+            `Reading Sync: ${msg}${hasWarnings && failed.length > 0 ? " " + failed[0].error : ""}`,
+            hasWarnings ? "warning" : totalEntries === 0 ? "info" : "success",
+            notifyOpts
+          );
+        }
+        return results;
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        if (!suppressFeedback) {
+          uiState.statusText = isAbortError3(err) ? "Connection test cancelled." : "Connection failed.";
+          uiState.statusLevel = isAbortError3(err) ? "warning" : "error";
+          uiState.lastSummary = msg;
+          uiState.errors = isAbortError3(err) ? [] : [msg];
+          await notify(
+            `Reading Sync connection failed: ${msg}`,
+            isAbortError3(err) ? "warning" : "error",
+            notifyOpts
+          );
+        }
+        return { ok: false, error: msg };
+      } finally {
+        runtimeState.syncInProgress = false;
+        runtimeState.activeAbortController = null;
+        uiState.busy = false;
+        panel.renderPanel();
+      }
+    }
+    async function runRemoteSync(opts = {}) {
+      const panel = getPanelController();
+      const isSilent = Boolean(opts && opts.silent);
+      const isDryRun = Boolean(opts && opts.dryRun);
+      const isFullResync = Boolean(opts && opts.fullResync);
+      const providedPrefetchedState = opts && opts.prefetchedState && typeof opts.prefetchedState === "object" ? opts.prefetchedState : null;
+      const hasExplicitSelectedIds = Boolean(opts && Array.isArray(opts.selectedBookIds));
+      const explicitSelectedIds = hasExplicitSelectedIds ? opts.selectedBookIds : null;
+      const targetAdapterId = opts && opts.adapterId ? String(opts.adapterId) : "";
+      const notifyOpts = {
+        fromPanel: Boolean(opts && opts.fromPanel),
+        forceToast: Boolean(opts && opts.forceToast)
+      };
+      if (isSilent) {
+        const allowed = await scheduler.checkTargetGraphGuard(true);
+        if (!allowed) return null;
+      }
+      if (runtimeState.syncInProgress) {
+        if (!isSilent) await notify("Reading Sync is already running.", "info", notifyOpts);
+        return null;
+      }
+      if (needsLegacyGrimmoryMigration()) {
+        runtimeState.syncInProgress = true;
+        try {
+          await maybeMigrateLegacyGrimmoryPassword();
+        } finally {
+          runtimeState.syncInProgress = false;
+        }
+      }
+      const settings = getSettings();
+      let remotes = registry.getRemoteAdapters().filter((a) => Boolean(a.isConfigured(settings, auth.getSession(a.id))));
+      if (targetAdapterId) {
+        remotes = remotes.filter((a) => a.id === targetAdapterId);
+      }
+      if (remotes.length === 0) {
+        uiState.statusText = "Connect a library server on the Library Server tab first.";
+        uiState.statusLevel = "warning";
+        panel.renderPanel();
+        if (!isSilent) {
+          await notify(
+            "Reading Sync: please configure a remote source first.",
+            "warning",
+            notifyOpts
+          );
+        }
+        return null;
+      }
+      const myEpoch = runtimeState.graphEpoch;
+      const controller = createAbortControllerSafe();
+      runtimeState.activeAbortController = controller;
+      const shouldAbort = () => runtimeState.graphEpoch !== myEpoch || Boolean(controller && controller.signal.aborted);
+      if (isDryRun || !providedPrefetchedState) {
+        clearPendingPreviewCache();
+      }
+      runtimeState.syncInProgress = true;
+      uiState.busy = true;
+      uiState.warnings = stateStore.mergeStorageWarnings(
+        collectInsecureHttpWarnings(settings, remotes)
+      );
+      uiState.errors = [];
+      uiState.statusLevel = "info";
+      uiState.statusText = (isDryRun ? "Previewing sync from " : isFullResync ? "Running full resync from " : "Syncing from ") + remotes.map((r) => r.name).join(", ") + "\u2026";
+      panel.renderPanel();
+      const combined = {
+        dryRun: isDryRun,
+        booksProcessed: 0,
+        added: 0,
+        updated: 0,
+        unchanged: 0,
+        skippedLocalEdit: 0,
+        skippedDeleted: 0,
+        syncedEntryIds: [],
+        createdBlocks: [],
+        createdBlocksTotal: 0,
+        fetchedEntries: 0,
+        aborted: false,
+        syncedBooks: [],
+        sampleNotes: [],
+        schemaReport: null,
+        warnings: [...uiState.warnings],
+        errors: []
+      };
+      const pendingCursors = {};
+      const onProgress = panel.createProgressHandler(isDryRun ? "Previewing" : "Syncing");
+      let succeededAdapters = 0;
+      let cachedDryRunPrefetch = null;
+      const ignoredBookIds = Array.from(stateStore.getIgnoredBookIdSet());
+      const tombstoneIds = stateStore.getTombstoneSetForSettings(settings);
+      try {
+        for (const adapter15 of remotes) {
+          if (shouldAbort()) {
+            combined.aborted = true;
+            break;
+          }
+          const adapterSession = auth.getSession(adapter15.id);
+          const adapterUrl = adapterSession && adapterSession.baseUrl || settings && settings[`${adapter15.id}Url`] || "";
+          try {
+            panel.updateStatusInPlace(
+              `${isDryRun ? "Fetching preview from" : "Fetching from"} ${adapter15.name}\u2026`,
+              "info"
+            );
+            const existingCursor = !isFullResync ? stateStore.getCursor(adapter15.id) : void 0;
+            const fetchResult = await adapter15.fetch({
+              settings,
+              session: adapterSession,
+              onSessionUpdated: (next) => auth.updateSessionTokens(adapter15.id, next),
+              fetchFn,
+              logger: console,
+              signal: controller ? controller.signal : void 0,
+              cursor: existingCursor,
+              since: existingCursor,
+              returnEnvelope: true,
+              fullResync: isFullResync
+            });
+            if (shouldAbort()) {
+              combined.aborted = true;
+              break;
+            }
+            delete runtimeState.sessionExpiredMap[adapter15.id];
+            let payloads;
+            let nextCursor = null;
+            let envelopeWarnings = [];
+            if (Array.isArray(fetchResult)) {
+              payloads = fetchResult;
+            } else if (fetchResult && typeof fetchResult === "object") {
+              payloads = Array.isArray(fetchResult.payloads) ? fetchResult.payloads : [];
+              if (typeof fetchResult.nextCursor === "string" && fetchResult.nextCursor.trim()) {
+                nextCursor = fetchResult.nextCursor.trim();
+              }
+              if (Array.isArray(fetchResult.warnings)) {
+                envelopeWarnings = fetchResult.warnings;
+              }
+            } else {
+              payloads = [];
+            }
+            for (let i = 0; i < envelopeWarnings.length; i++) {
+              const w = String(envelopeWarnings[i] || "").trim();
+              if (w && !combined.warnings.includes(w)) {
+                combined.warnings.push(w);
+              }
+            }
+            for (let i = 0; i < payloads.length; i++) {
+              const p = payloads[i];
+              combined.fetchedEntries += Array.isArray(p && p.entries) ? p.entries.length : 0;
+            }
+            const stats = await engine.syncPayloads(api, payloads, settings, {
+              dryRun: isDryRun,
+              shouldAbort,
+              onProgress,
+              selectedBookIds: !isDryRun && hasExplicitSelectedIds ? explicitSelectedIds : void 0,
+              ignoredBookIds: ignoredBookIds.length > 0 ? ignoredBookIds : void 0,
+              tombstoneSyncIds: tombstoneIds || void 0,
+              prefetchedState: !isDryRun && remotes.length === 1 && providedPrefetchedState ? providedPrefetchedState : void 0
+            });
+            succeededAdapters++;
+            if (isDryRun && remotes.length === 1 && stats && stats.prefetchedState) {
+              cachedDryRunPrefetch = stats.prefetchedState;
+            }
+            combined.booksProcessed += stats.booksProcessed || 0;
+            combined.added += stats.added || 0;
+            combined.updated += stats.updated || 0;
+            combined.unchanged += stats.unchanged || 0;
+            combined.skippedLocalEdit += stats.skippedLocalEdit || 0;
+            combined.skippedDeleted += stats.skippedDeleted || 0;
+            if (Array.isArray(stats.syncedEntryIds) && stats.syncedEntryIds.length > 0) {
+              appendAll(combined.syncedEntryIds, stats.syncedEntryIds);
+            }
+            if (Array.isArray(stats.createdBlocks) && stats.createdBlocks.length > 0) {
+              const remaining = MAX_CREATED_BLOCKS2 - combined.createdBlocks.length;
+              if (remaining > 0) {
+                const limit = Math.min(remaining, stats.createdBlocks.length);
+                for (let i = 0; i < limit; i++) {
+                  combined.createdBlocks.push(stats.createdBlocks[i]);
+                }
+              }
+            }
+            if (Number.isFinite(Number(stats.createdBlocksTotal)) && Number(stats.createdBlocksTotal) > 0) {
+              combined.createdBlocksTotal += Number(stats.createdBlocksTotal);
+            } else if (Array.isArray(stats.createdBlocks)) {
+              combined.createdBlocksTotal += stats.createdBlocks.length;
+            }
+            if (stats.aborted) combined.aborted = true;
+            if (stats.schemaReport && !combined.schemaReport) {
+              combined.schemaReport = stats.schemaReport;
+            }
+            if (Array.isArray(stats.syncedBooks) && stats.syncedBooks.length > 0) {
+              appendAll(combined.syncedBooks, stats.syncedBooks);
+            }
+            if (Array.isArray(stats.sampleNotes) && stats.sampleNotes.length > 0 && combined.sampleNotes.length < 3) {
+              appendAll(
+                combined.sampleNotes,
+                stats.sampleNotes.slice(0, 3 - combined.sampleNotes.length)
+              );
+            }
+            if (Array.isArray(stats.warnings)) {
+              for (const w of stats.warnings) {
+                if (!combined.warnings.includes(w)) combined.warnings.push(w);
+              }
+            }
+            const adapterHadErrors = Array.isArray(stats.errors) && stats.errors.length > 0;
+            if (adapterHadErrors) {
+              appendAll(combined.errors, stats.errors);
+            } else if (!isDryRun && !stats.aborted && nextCursor) {
+              let allNonIgnoredSelected = true;
+              if (hasExplicitSelectedIds) {
+                const selectedSet = new Set(
+                  explicitSelectedIds.map((id) => normalizeBookId(id)).filter(Boolean)
+                );
+                const ignoredSet = new Set(ignoredBookIds);
+                for (const p of payloads || []) {
+                  const extId = normalizeBookId(p && p.book && p.book.externalBookId);
+                  if (!extId || ignoredSet.has(extId)) continue;
+                  if (!selectedSet.has(extId)) {
+                    allNonIgnoredSelected = false;
+                    break;
+                  }
+                }
+              }
+              if (allNonIgnoredSelected) {
+                pendingCursors[adapter15.id] = nextCursor;
+              }
+            }
+          } catch (err) {
+            if (isAbortError3(err) || shouldAbort()) {
+              combined.aborted = true;
+              break;
+            }
+            if (isSessionExpiredError(err)) {
+              runtimeState.sessionExpiredMap[adapter15.id] = true;
+            }
+            combined.errors.push(
+              `${adapter15.name}: ${err && err.message ? formatErrorWithCorsHint(err, adapterUrl) : isSessionExpiredError(err) ? getSessionExpiredFallbackMsg(adapter15) : formatErrorWithCorsHint(err, adapterUrl)}`
+            );
+          }
+        }
+        if (runtimeState.graphEpoch !== myEpoch) {
+          combined.aborted = true;
+          clearPendingPreviewCache();
+          uiState.statusText = "Sync cancelled because the graph changed.";
+          uiState.statusLevel = "warning";
+          return combined;
+        }
+        uiState.warnings = stateStore.mergeStorageWarnings(combined.warnings);
+        uiState.errors = combined.errors;
+        if (combined.aborted) {
+          clearPendingPreviewCache();
+          uiState.statusText = "Sync cancelled.";
+          uiState.statusLevel = "warning";
+          if (!isSilent) await notify("Reading Sync cancelled.", "warning", notifyOpts);
+          return combined;
+        }
+        if (isDryRun) {
+          runtimeState.pendingFilePayloads = null;
+          if (succeededAdapters === 0 && combined.errors.length > 0) {
+            clearPendingPreviewCache();
+            uiState.preview = null;
+            runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+            uiState.statusText = "Preview failed.";
+            uiState.statusLevel = "error";
+            uiState.lastSummary = combined.errors[0];
+            if (!isSilent) {
+              await notify(
+                `Reading Sync preview failed: ${combined.errors[0]}`,
+                "error",
+                notifyOpts
+              );
+            }
+            return combined;
+          }
+          if (cachedDryRunPrefetch) {
+            runtimeState.pendingPreviewCache = {
+              prefetchedState: cachedDryRunPrefetch,
+              graphEpoch: myEpoch,
+              settingsHash: computeSettingsHash(settings),
+              sourceType: "remote",
+              adapterId: targetAdapterId || remotes[0] && remotes[0].id || ""
+            };
+          }
+          if (combined.fetchedEntries === 0) {
+            const hint = getRemoteEmptyHint(remotes);
+            if (combined.booksProcessed === 0) {
+              combined.schemaReport = await resolveEmptySchemaReport(settings);
+            }
+            const remoteSourceLabel2 = remotes.map((r) => `${r.name} Server`).join(", ");
+            uiState.lastSummary = hint;
+            uiState.preview = panel.buildPreviewState(combined, {
+              sourceType: "remote",
+              sourceLabel: remoteSourceLabel2,
+              adapterId: targetAdapterId || void 0,
+              emptyHint: hint
+            });
+            uiState.statusText = "Preview ready \u2014 0 highlights/notes found on server.";
+            uiState.statusLevel = combined.errors.length > 0 || combined.warnings.length > 0 ? "warning" : "info";
+            if (!isSilent) {
+              await notify(
+                `Reading Sync: ${uiState.statusText} ${hint}`,
+                uiState.statusLevel,
+                notifyOpts
+              );
+            }
+            return combined;
+          }
+          const remoteSourceLabel = remotes.map((r) => `${r.name} Server`).join(", ");
+          uiState.preview = panel.buildPreviewState(combined, {
+            sourceType: "remote",
+            sourceLabel: remoteSourceLabel,
+            adapterId: targetAdapterId || void 0
+          });
+          uiState.statusText = `Preview ready \u2014 ${combined.added} new, ${combined.updated} updated across ${combined.booksProcessed} book${combined.booksProcessed === 1 ? "" : "s"}.`;
+          uiState.statusLevel = combined.errors.length > 0 || combined.warnings.length > 0 ? "warning" : "info";
+          if (!isSilent) {
+            await notify(`Reading Sync: ${uiState.statusText}`, uiState.statusLevel, notifyOpts);
+          }
+          return combined;
+        }
+        uiState.preview = null;
+        runtimeState.pendingFilePayloads = null;
+        clearPendingPreviewCache();
+        runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+        if (succeededAdapters === 0 && combined.errors.length > 0) {
+          if (isSilent) {
+            scheduler.recordAutoSyncFailure();
+          }
+        } else if (succeededAdapters > 0 && combined.errors.length === 0) {
+          scheduler.recordAutoSyncSuccess();
+        }
+        stateStore.applyPendingCursors(pendingCursors);
+        if (stateStore.recordTombstones(combined.syncedEntryIds)) {
+          stateStore.saveTombstones();
+        }
+        const manifest = stateStore.buildHistoryManifest(combined);
+        const sourceLabel = remotes.map((r) => r.name).join(", ");
+        stateStore.recordSyncHistory({
+          source: sourceLabel,
+          added: combined.added,
+          updated: combined.updated,
+          unchanged: combined.unchanged,
+          skippedLocalEdit: combined.skippedLocalEdit,
+          skippedDeleted: combined.skippedDeleted,
+          bookCount: combined.booksProcessed,
+          ok: combined.errors.length === 0,
+          error: combined.errors.length > 0 ? combined.errors[0] : void 0,
+          ...manifest || {}
+        });
+        if (combined.errors.length === 0 && combined.fetchedEntries === 0) {
+          const hint = getRemoteEmptyHint(remotes);
+          uiState.statusText = "Connected \u2014 0 highlights/notes found on server.";
+          uiState.statusLevel = combined.warnings.length > 0 ? "warning" : "info";
+          uiState.lastSummary = hint;
+          if (!isSilent && succeededAdapters > 0) {
+            stateStore.setHasCompletedManualSync(true);
+          }
+          stateStore.savePersistedState();
+          combined.warnings = stateStore.mergeStorageWarnings(combined.warnings);
+          uiState.warnings = combined.warnings;
+          if (!isSilent) {
+            await notify(
+              `Reading Sync: Connected to ${sourceLabel}, but found 0 highlights/notes on the server. ${hint}`,
+              uiState.statusLevel,
+              notifyOpts
+            );
+          }
+          return combined;
+        }
+        const timeStr = (/* @__PURE__ */ new Date()).toLocaleTimeString();
+        const summary = formatStats("Synced", combined);
+        const bookTitlesHint = formatBookTitlesHint(combined.syncedBooks, 3);
+        const toastDetails = combined.added > 0 || combined.updated > 0 ? `${combined.added > 0 ? `${combined.added} new` : ""}${combined.added > 0 && combined.updated > 0 ? ", " : ""}${combined.updated > 0 ? `${combined.updated} updated` : ""}${bookTitlesHint ? ` in ${bookTitlesHint}` : ""}` : summary;
+        uiState.lastSyncedAt = timeStr;
+        uiState.lastSummary = combined.errors.length > 0 ? `${summary} \u2014 ${combined.errors[0]}` : `${summary} \xB7 ${timeStr}`;
+        if (!isSilent && succeededAdapters > 0 && combined.errors.length === 0) {
+          stateStore.setHasCompletedManualSync(true);
+        }
+        stateStore.recordSyncedBooks(combined.syncedBooks);
+        stateStore.savePersistedState();
+        combined.warnings = stateStore.mergeStorageWarnings(combined.warnings);
+        uiState.warnings = combined.warnings;
+        if (combined.errors.length > 0) {
+          uiState.statusText = "Completed with warnings.";
+          uiState.statusLevel = "warning";
+          await notify(`Reading Sync: ${summary}. ${combined.errors[0]}`, "warning", notifyOpts);
+        } else {
+          uiState.statusText = "Sync complete.";
+          uiState.statusLevel = uiState.warnings.length > 0 ? "warning" : "success";
+          if (!isSilent || combined.added > 0 || combined.updated > 0) {
+            await notify(`Reading Sync \u2014 ${toastDetails}`, uiState.statusLevel, notifyOpts);
+          }
+        }
+        return combined;
+      } finally {
+        runtimeState.syncInProgress = false;
+        runtimeState.activeAbortController = null;
+        uiState.busy = false;
+        panel.renderPanel();
+      }
+    }
+    async function syncCurrentBook(opts = {}) {
+      const panel = getPanelController();
+      const notifyOpts = {
+        fromPanel: Boolean(opts && opts.fromPanel),
+        forceToast: Boolean(opts && opts.forceToast)
+      };
+      if (runtimeState.syncInProgress) {
+        await notify("Reading Sync is already running.", "info", notifyOpts);
+        return null;
+      }
+      const page = api && api.Editor && typeof api.Editor.getCurrentPage === "function" ? await api.Editor.getCurrentPage() : null;
+      if (!page) {
+        const msg = "Open a book page in Logseq to sync just that book.";
+        uiState.statusText = msg;
+        uiState.statusLevel = "info";
+        panel.renderPanel();
+        await notify(`Reading Sync: ${msg}`, "info", notifyOpts);
+        return null;
+      }
+      const settings = getSettings();
+      const remotes = registry.getRemoteAdapters().filter((a) => Boolean(a.isConfigured(settings, auth.getSession(a.id))));
+      if (remotes.length === 0) {
+        const msg = "Configure a remote source first to sync the current book.";
+        uiState.statusText = msg;
+        uiState.statusLevel = "warning";
+        panel.renderPanel();
+        await notify(`Reading Sync: ${msg}`, "warning", notifyOpts);
+        return null;
+      }
+      let pageProps = page.properties && typeof page.properties === "object" ? { ...page.properties } : {};
+      if (api && api.Editor && typeof api.Editor.getPageProperties === "function") {
+        try {
+          const extraProps = await api.Editor.getPageProperties(page.uuid || page.name);
+          if (extraProps && typeof extraProps === "object") {
+            pageProps = { ...pageProps, ...extraProps };
+          }
+        } catch (_) {
+        }
+      }
+      const pageTitle = String(page.title || page.originalName || page.name || "").trim();
+      const titleHint = pageTitle.toLowerCase();
+      const syncIdHint = findPagePropValue(pageProps, [
+        engine.PROP_SYNC_ID,
+        "reading-sync-id",
+        "readingSyncId"
+      ]).toLowerCase();
+      const isbnPropName = String(settings.isbnProperty || "ISBN").trim() || "ISBN";
+      const rawIsbn = findPagePropValue(pageProps, [isbnPropName, "ISBN", "isbn"]);
+      const isbnHint = normalizeIsbnValue(rawIsbn);
+      const myEpoch = runtimeState.graphEpoch;
+      const controller = createAbortControllerSafe();
+      runtimeState.activeAbortController = controller;
+      const shouldAbort = () => runtimeState.graphEpoch !== myEpoch || Boolean(controller && controller.signal.aborted);
+      runtimeState.syncInProgress = true;
+      uiState.busy = true;
+      uiState.warnings = stateStore.mergeStorageWarnings(
+        collectInsecureHttpWarnings(settings, remotes)
+      );
+      uiState.errors = [];
+      uiState.statusLevel = "info";
+      uiState.statusText = `Looking for "${pageTitle || "current page"}"\u2026`;
+      panel.renderPanel();
+      try {
+        let matchedPayload = null;
+        let matchedAdapter = null;
+        const errors = [];
+        for (const adapter15 of remotes) {
+          if (shouldAbort()) break;
+          const adapterSession = auth.getSession(adapter15.id);
+          const adapterUrl = adapterSession && adapterSession.baseUrl || settings && settings[`${adapter15.id}Url`] || "";
+          try {
+            const fetchResult = await adapter15.fetch({
+              settings,
+              session: adapterSession,
+              onSessionUpdated: (next) => auth.updateSessionTokens(adapter15.id, next),
+              fetchFn,
+              logger: console,
+              signal: controller ? controller.signal : void 0,
+              fullResync: true,
+              returnEnvelope: true
+            });
+            const payloads = Array.isArray(fetchResult) ? fetchResult : fetchResult && Array.isArray(fetchResult.payloads) ? fetchResult.payloads : [];
+            if (fetchResult && !Array.isArray(fetchResult) && Array.isArray(fetchResult.warnings)) {
+              uiState.warnings = stateStore.mergeStorageWarnings([
+                ...uiState.warnings,
+                ...fetchResult.warnings
+              ]);
+            }
+            for (const p of payloads) {
+              if (!p || !p.book) continue;
+              const extId = normalizeBookId(p.book.externalBookId).toLowerCase();
+              const bookIsbn = normalizeIsbnValue(p.book.isbn);
+              const bookTitle = String(p.book.title || "").trim().toLowerCase();
+              const renderedTitle = typeof engine.renderBookPageTitle === "function" ? String(engine.renderBookPageTitle(p.book, settings) || "").trim().toLowerCase() : bookTitle;
+              const matchesId = Boolean(syncIdHint && extId && extId === syncIdHint);
+              const matchesIsbn = Boolean(isbnHint && bookIsbn && bookIsbn === isbnHint);
+              const matchesTitle = Boolean(
+                titleHint && (bookTitle === titleHint || renderedTitle === titleHint)
+              );
+              if (matchesId || matchesIsbn || matchesTitle) {
+                matchedPayload = p;
+                matchedAdapter = adapter15;
+                break;
+              }
+            }
+            if (matchedPayload) break;
+          } catch (err) {
+            if (isAbortError3(err) || shouldAbort()) break;
+            if (isSessionExpiredError(err)) {
+              runtimeState.sessionExpiredMap[adapter15.id] = true;
+            }
+            errors.push(
+              `${adapter15.name}: ${err && err.message ? formatErrorWithCorsHint(err, adapterUrl) : isSessionExpiredError(err) ? getSessionExpiredFallbackMsg(adapter15) : formatErrorWithCorsHint(err, adapterUrl)}`
+            );
+          }
+        }
+        if (shouldAbort()) {
+          uiState.statusText = "Sync cancelled.";
+          uiState.statusLevel = "warning";
+          return { aborted: true, errors };
+        }
+        if (!matchedPayload || !matchedAdapter) {
+          const msg = `Could not find a matching book for "${pageTitle || "current page"}" in your connected sources.`;
+          uiState.errors = errors;
+          uiState.statusText = msg;
+          uiState.statusLevel = errors.length > 0 ? "warning" : "info";
+          await notify(`Reading Sync: ${msg}`, uiState.statusLevel, notifyOpts);
+          return null;
+        }
+        const targetBookId = normalizeBookId(matchedPayload.book.externalBookId);
+        const ignoredBookIds = Array.from(stateStore.getIgnoredBookIdSet());
+        const tombstoneIds = stateStore.getTombstoneSetForSettings(settings);
+        const stats = await engine.syncPayloads(api, [matchedPayload], settings, {
+          dryRun: false,
+          shouldAbort,
+          onProgress: panel.createProgressHandler("Syncing"),
+          selectedBookIds: targetBookId ? [targetBookId] : void 0,
+          ignoredBookIds: ignoredBookIds.length > 0 ? ignoredBookIds : void 0,
+          tombstoneSyncIds: tombstoneIds || void 0
+        });
+        stats.errors = [...errors, ...stats.errors || []];
+        uiState.errors = stats.errors;
+        if (stats.ignoredBooksCount > 0 && stats.booksProcessed === 0) {
+          const bookLabel = matchedPayload.book.title || pageTitle;
+          const ignoredMsg = `"${bookLabel}" is on your Ignore list. Click "Clear ignored" in Reading Sync to sync it again.`;
+          uiState.statusText = ignoredMsg;
+          uiState.statusLevel = stats.errors.length > 0 ? "warning" : "info";
+          uiState.lastSummary = ignoredMsg;
+          await notify(`Reading Sync: ${ignoredMsg}`, uiState.statusLevel, notifyOpts);
+          return stats;
+        }
+        if (stateStore.recordTombstones(stats.syncedEntryIds)) {
+          stateStore.saveTombstones();
+        }
+        const manifest = stateStore.buildHistoryManifest(stats);
+        stateStore.recordSyncHistory({
+          source: `${matchedAdapter.name} (${matchedPayload.book.title || pageTitle})`,
+          added: stats.added,
+          updated: stats.updated,
+          unchanged: stats.unchanged,
+          skippedLocalEdit: stats.skippedLocalEdit,
+          skippedDeleted: stats.skippedDeleted,
+          bookCount: stats.booksProcessed,
+          ok: stats.errors.length === 0,
+          error: stats.errors.length > 0 ? stats.errors[0] : void 0,
+          ...manifest || {}
+        });
+        stateStore.recordSyncedBooks(stats.syncedBooks);
+        const timeStr = (/* @__PURE__ */ new Date()).toLocaleTimeString();
+        const summary = formatStats(`Synced "${matchedPayload.book.title || pageTitle}"`, stats);
+        uiState.lastSyncedAt = timeStr;
+        uiState.lastSummary = `${summary} \xB7 ${timeStr}`;
+        uiState.statusText = stats.errors.length > 0 ? "Completed with warnings." : "Sync complete.";
+        uiState.statusLevel = stats.errors.length > 0 ? "warning" : "success";
+        stateStore.savePersistedState();
+        stats.warnings = stateStore.mergeStorageWarnings([
+          ...uiState.warnings,
+          ...stats.warnings || []
+        ]);
+        uiState.warnings = stats.warnings;
+        await notify(`Reading Sync \u2014 ${summary}`, uiState.statusLevel, notifyOpts);
+        return stats;
+      } finally {
+        runtimeState.syncInProgress = false;
+        runtimeState.activeAbortController = null;
+        uiState.busy = false;
+        panel.renderPanel();
+      }
+    }
+    async function confirmPendingPreview(opts = {}) {
+      const panel = getPanelController();
+      const hasPreviewBooks = Boolean(
+        uiState.preview && Array.isArray(uiState.preview.syncedBooks) && uiState.preview.syncedBooks.length > 0
+      );
+      const chosenIds = hasPreviewBooks ? Array.from(runtimeState.selectedBookIds) : void 0;
+      if (hasPreviewBooks && chosenIds.length === 0) {
+        uiState.statusText = "No books selected to sync.";
+        uiState.statusLevel = "warning";
+        panel.renderPanel();
+        return null;
+      }
+      const sourceType = uiState.preview && uiState.preview.sourceType === "file" ? "file" : "remote";
+      const currentSettingsHash = computeSettingsHash(getSettings());
+      let reusablePrefetch = null;
+      const cache = runtimeState.pendingPreviewCache;
+      if (cache && cache.graphEpoch === runtimeState.graphEpoch && cache.settingsHash === currentSettingsHash && cache.sourceType === sourceType) {
+        reusablePrefetch = cache.prefetchedState;
+      }
+      clearPendingPreviewCache();
+      if (sourceType === "file" && runtimeState.pendingFilePayloads) {
+        const pending = runtimeState.pendingFilePayloads;
+        return getImportPipeline().commitFilePayloads(pending, {
+          ...opts,
+          selectedBookIds: chosenIds,
+          prefetchedState: reusablePrefetch || void 0
+        });
+      }
+      const previewAdapterId = uiState.preview && uiState.preview.adapterId ? String(uiState.preview.adapterId) : void 0;
+      runtimeState.pendingFilePayloads = null;
+      return runRemoteSync({
+        silent: false,
+        dryRun: false,
+        adapterId: previewAdapterId,
+        selectedBookIds: chosenIds,
+        prefetchedState: reusablePrefetch || void 0,
+        fromPanel: Boolean(opts && opts.fromPanel),
+        forceToast: Boolean(opts && opts.forceToast)
+      });
+    }
+    return {
+      needsLegacyGrimmoryMigration,
+      maybeMigrateLegacyGrimmoryPassword,
+      saveQuickSetup,
+      signOutAdapter,
+      toggleServerEnabled,
+      toggleAdapterAutoSync: toggleServerEnabled,
+      testRemoteConnection,
+      runRemoteSync,
+      syncCurrentBook,
+      confirmPendingPreview
+    };
+  }
+
+  // src/runtime/panel-controller.js
+  function createPanelController({
+    api,
+    registry,
+    ui,
+    uiState,
+    runtimeState,
+    stateStore,
+    auth,
+    getSettings,
+    clearPendingPreviewCache,
+    cancelActiveSync,
+    getImportPipeline,
+    getRemoteSync,
+    getRemoteAdapterById,
+    getPreferredRemoteAdapter: getPreferredRemoteAdapter2
+  }) {
+    let panelOpen = false;
+    let keydownBound = false;
+    function isPanelOpen() {
+      return panelOpen;
+    }
+    function setPanelOpen(val) {
+      panelOpen = Boolean(val);
     }
     function isAdapterConfigured(adapter15, settings) {
       if (!adapter15 || typeof adapter15.isConfigured !== "function") return false;
-      const session = getAuthSession(adapter15.id);
+      const session = auth.getSession(adapter15.id);
       try {
         return Boolean(adapter15.isConfigured(settings, session));
       } catch (_) {
@@ -16627,14 +19554,17 @@ ${mdProcessedName}:: false` : parentText;
       const remotes = registry && typeof registry.getRemoteAdapters === "function" ? registry.getRemoteAdapters() : [];
       const files = getOrderedFileAdapters2(registry);
       uiState.remoteAdapters = remotes.map((a) => {
-        const session = getAuthSession(a.id);
+        const session = auth.getSession(a.id);
         const configured = isAdapterConfigured(a, settings);
-        const expired = Boolean(sessionExpiredMap[a.id]);
+        const expired = Boolean(runtimeState.sessionExpiredMap[a.id]);
+        const explicitlyDisabled = Boolean(settings && settings[`${a.id}Enabled`] === false);
+        const paused = Boolean(!configured && explicitlyDisabled && session);
         return {
           id: a.id,
           name: a.name,
           shortDescription: a.shortDescription || "",
           configured,
+          paused,
           emptyHint: a.emptyHint || "",
           quickSetup: a.quickSetup || null,
           authType: a.authType || "",
@@ -16642,9 +19572,9 @@ ${mdProcessedName}:: false` : parentText;
           apiVersionTested: a.apiVersionTested || "",
           lastVerified: a.lastVerified || "",
           connectionLabel: extractConnectionLabel(a, settings, session),
-          authStatusLabel: formatAuthStatusLabel(a, configured, session, expired, settings),
+          authStatusLabel: paused ? "Paused" : formatAuthStatusLabel(a, configured, session, expired, settings),
           sessionExpired: expired,
-          hasCursor: Boolean(adapterCursors[a.id])
+          hasCursor: Boolean(stateStore.getCursor(a.id))
         };
       });
       uiState.fileAdapters = files.map((a) => ({
@@ -16658,124 +19588,36 @@ ${mdProcessedName}:: false` : parentText;
         apiVersionTested: a.apiVersionTested || "",
         lastVerified: a.lastVerified || ""
       }));
-      if (!activeTabInitialized) {
-        const savedTab = loadPersistedActiveTab();
+      if (!runtimeState.activeTabInitialized) {
+        const savedTab = stateStore.loadPersistedActiveTab();
         if (savedTab === "files" || savedTab === "server") {
           uiState.activeTab = savedTab;
         } else {
           uiState.activeTab = uiState.remoteAdapters.some((r) => r.configured) ? "server" : "files";
         }
-        activeTabInitialized = true;
+        runtimeState.activeTabInitialized = true;
       }
       if (!uiState.selectedServerId || !remotes.some((a) => a && a.id === uiState.selectedServerId)) {
-        const firstUnconfigured = uiState.remoteAdapters.find((r) => !r.configured);
+        const firstUnconfigured = uiState.remoteAdapters.find((r) => !r.configured && !r.paused);
         uiState.selectedServerId = firstUnconfigured && firstUnconfigured.id || remotes[0] && remotes[0].id || "";
       }
       const activeSetupAdapter = getRemoteAdapterById(uiState.quickSetupAdapterId) || getPreferredRemoteAdapter2();
       uiState.quickSetupTargetName = activeSetupAdapter && activeSetupAdapter.name || "Remote Source";
       uiState.quickSetup = activeSetupAdapter && activeSetupAdapter.quickSetup || null;
-      uiState.hasCompletedManualSync = Boolean(hasCompletedManualSync);
+      uiState.hasCompletedManualSync = stateStore.getHasCompletedManualSync();
       const hasLegacyGrimmoryPassword = Boolean(
         activeSetupAdapter && activeSetupAdapter.id === "grimmory" && settings.grimmoryPassword
       );
       uiState.hasSavedPassword = Boolean(
-        hasLegacyGrimmoryPassword || getAuthSession(activeSetupAdapter && activeSetupAdapter.id)
+        hasLegacyGrimmoryPassword || auth.getSession(activeSetupAdapter && activeSetupAdapter.id)
       );
       uiState.keepSignedIn = uiState.quickSetupKeepSignedIn !== false;
       uiState.autoSyncNotice = computeAutoSyncNotice(settings);
-      uiState.ignoredBooks = ignoredBooks.slice();
-      uiState.hasCursor = hasAnyCursor();
+      uiState.ignoredBooks = stateStore.ignoredBooks.slice();
+      uiState.hasCursor = stateStore.hasAnyCursor();
       uiState.skipDeletedEntries = settings.skipDeletedEntries === true;
-      uiState.tombstoneCount = tombstoneSet.size;
-      uiState.syncHistory = syncHistory.slice();
-    }
-    function getUnifiedAcceptString(selectedSource) {
-      const src = String(selectedSource || "auto").trim() || "auto";
-      const files = getOrderedFileAdapters2(registry);
-      if (src !== "auto") {
-        const adapter15 = files.find((a) => a && a.id === src);
-        return adapter15 && adapter15.fileAccept || ".json,.csv,.txt";
-      }
-      const tokens = [];
-      const seen = /* @__PURE__ */ new Set();
-      for (const adapter15 of files) {
-        const accept = String(adapter15 && adapter15.fileAccept || "");
-        for (const raw of accept.split(",")) {
-          const tok = raw.trim().toLowerCase();
-          if (!tok || seen.has(tok)) continue;
-          seen.add(tok);
-          tokens.push(tok);
-        }
-      }
-      return tokens.length > 0 ? tokens.join(",") : UNIFIED_DEFAULT_ACCEPT;
-    }
-    function getImportGuideForSource(selectedSource) {
-      const src = String(selectedSource || "auto").trim() || "auto";
-      const files = getOrderedFileAdapters2(registry);
-      if (src !== "auto") {
-        const adapter15 = files.find((a) => a && a.id === src);
-        return adapter15 && adapter15.exportGuide || "";
-      }
-      const names = [];
-      const seen = /* @__PURE__ */ new Set();
-      for (const adapter15 of files) {
-        const rawName = String(adapter15 && adapter15.name || "").trim();
-        if (!rawName) continue;
-        let label = rawName.replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim();
-        if (/^CSV\s*\/\s*Universal Export$/i.test(label)) {
-          label = "CSV spreadsheets";
-        }
-        if (!label || seen.has(label)) continue;
-        seen.add(label);
-        names.push(label);
-      }
-      if (names.length === 0) {
-        return "Select one or more exported highlight files to import.";
-      }
-      const listText = names.length === 1 ? names[0] : names.length === 2 ? `${names[0]} and ${names[1]}` : `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`;
-      return `Auto-detects files from ${listText}. Pick one or more files to preview.`;
-    }
-    function formatSupportedAppsList() {
-      const files = getOrderedFileAdapters2(registry);
-      const names = files.map((a) => a && a.name).filter(Boolean);
-      if (names.length === 0) return "Kindle, KOReader, Kobo, Readest, Moon+ Reader, Libby, Readwise CSV";
-      return names.join(", ");
-    }
-    function formatStats(label, stats) {
-      const parts = [
-        `${stats.added} added`,
-        `${stats.updated} updated`,
-        `${stats.unchanged} unchanged`
-      ];
-      if (stats.skippedLocalEdit > 0) {
-        parts.push(`${stats.skippedLocalEdit} local edits kept`);
-      }
-      if (stats.skippedDeleted > 0) {
-        parts.push(`${stats.skippedDeleted} deleted notes skipped`);
-      }
-      const base = `${label}: ${parts.join(", ")}`;
-      return stats.errors && stats.errors.length > 0 ? `${base} (${stats.errors.length} error${stats.errors.length === 1 ? "" : "s"})` : base;
-    }
-    function collectInsecureHttpWarnings(settings, remotes) {
-      const warnings = [];
-      for (const adapter15 of remotes || []) {
-        if (!adapter15 || typeof adapter15.getSecurityWarnings !== "function") continue;
-        let result;
-        try {
-          result = adapter15.getSecurityWarnings(settings);
-        } catch (_) {
-          result = null;
-        }
-        if (!result) continue;
-        const list = Array.isArray(result) ? result : [result];
-        for (const item of list) {
-          const msg = String(item || "").trim();
-          if (msg && !warnings.includes(msg)) {
-            warnings.push(msg);
-          }
-        }
-      }
-      return warnings;
+      uiState.tombstoneCount = stateStore.tombstoneSet.size;
+      uiState.syncHistory = stateStore.syncHistory.slice();
     }
     function ensureLiveRegion() {
       if (typeof document === "undefined") return null;
@@ -16884,7 +19726,9 @@ ${mdProcessedName}:: false` : parentText;
       if (uiState.showQuickSetup) {
         const adapter15 = getRemoteAdapterById(uiState.quickSetupAdapterId) || getPreferredRemoteAdapter2();
         const firstField = adapter15 && adapter15.quickSetup && Array.isArray(adapter15.quickSetup.fields) ? adapter15.quickSetup.fields[0] : null;
-        if (firstField && firstField.id && focusElementById(`lrs-setup-field-${firstField.id}`)) return;
+        if (firstField && firstField.id && focusElementById(`lrs-setup-field-${firstField.id}`)) {
+          return;
+        }
         if (focusElementById("lrs-setup-url")) return;
       }
       if (focusElementById(`lrs-tab-${uiState.activeTab || "files"}`)) return;
@@ -17003,11 +19847,11 @@ ${mdProcessedName}:: false` : parentText;
     function buildPreviewState(stats, extras = {}) {
       uiState.previewFilterQuery = "";
       const rawBooks = Array.isArray(stats && stats.syncedBooks) ? stats.syncedBooks : [];
-      selectedBookIds = /* @__PURE__ */ new Set();
+      runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
       let changedBookCount = 0;
       const syncedBooks = rawBooks.map((book) => {
         const extId = normalizeBookId(book && book.externalBookId);
-        if (extId) selectedBookIds.add(extId);
+        if (extId) runtimeState.selectedBookIds.add(extId);
         if ((Number(book && book.added) || 0) + (Number(book && book.updated) || 0) > 0) {
           changedBookCount++;
         }
@@ -17032,15 +19876,11 @@ ${mdProcessedName}:: false` : parentText;
         totalUpdated: updated,
         selectedCount: syncedBooks.length,
         selectedChangedBookCount: changedBookCount,
-        graphName: currentGraphName || "",
+        graphName: runtimeState.currentGraphName || "",
         sampleNotes: Array.isArray(stats && stats.sampleNotes) ? stats.sampleNotes : [],
         confirmLabel: extras.confirmLabel || defaultConfirmLabel,
         ...extras
       };
-    }
-    function getRemoteEmptyHint(remotes) {
-      const withHint = (remotes || []).find((r) => r && r.emptyHint);
-      return withHint && withHint.emptyHint || "No highlights or notes were returned by this source yet.";
     }
     function captureQuickSetupInputs() {
       if (typeof document === "undefined" || !uiState.showQuickSetup) return { secrets: {} };
@@ -17113,7 +19953,7 @@ ${mdProcessedName}:: false` : parentText;
       uiState.quickSetupKeepSignedIn = adapter15.quickSetup && typeof adapter15.quickSetup.defaultKeepSignedIn === "boolean" ? adapter15.quickSetup.defaultKeepSignedIn : true;
       uiState.keepSignedIn = uiState.quickSetupKeepSignedIn;
       uiState.hasSavedPassword = Boolean(
-        getAuthSession(adapter15.id) || adapter15.id === "grimmory" && settings.grimmoryPassword
+        auth.getSession(adapter15.id) || adapter15.id === "grimmory" && settings.grimmoryPassword
       );
       renderPanel();
       if (uiState.showQuickSetup) {
@@ -17122,83 +19962,77 @@ ${mdProcessedName}:: false` : parentText;
         focusElementById("lrs-open-setup-btn");
       }
     }
-    async function readEntryFilesRecursive(entry, out) {
-      if (!entry) return;
-      if (entry.isFile && typeof entry.file === "function") {
-        await new Promise((resolve) => {
-          entry.file(
-            (file) => {
-              if (file) out.push(file);
-              resolve();
-            },
-            () => resolve()
-          );
-        });
-        return;
+    function setActiveTab(tab, opts = {}) {
+      const next = tab === "server" ? "server" : "files";
+      uiState.activeTab = next;
+      runtimeState.activeTabInitialized = true;
+      stateStore.persistActiveTab(next);
+      if (opts.render !== false) {
+        renderPanel();
       }
-      if (entry.isDirectory && typeof entry.createReader === "function") {
-        const reader = entry.createReader();
-        let batch;
-        do {
-          batch = await new Promise((resolve) => {
-            reader.readEntries(
-              (entries) => resolve(Array.isArray(entries) ? entries : []),
-              () => resolve([])
-            );
-          });
-          for (const child of batch) {
-            await readEntryFilesRecursive(child, out);
+    }
+    function triggerUnifiedFilePicker() {
+      if (typeof document === "undefined") return;
+      const input = document.getElementById("lrs-file-input-unified");
+      if (!input) return;
+      input.value = "";
+      input.onchange = async () => {
+        const files = Array.from(input.files || []);
+        if (files.length === 0) return;
+        const selected = String(uiState.selectedFileSource || "auto").trim() || "auto";
+        const pipeline = getImportPipeline();
+        try {
+          if (selected !== "auto") {
+            await pipeline.importFilesWithAdapter(selected, files, { dryRun: true, fromPanel: true });
+          } else {
+            await pipeline.autoDetectAndImportFiles(files, { dryRun: true, fromPanel: true });
           }
-        } while (batch.length > 0);
-      }
-    }
-    async function extractFilesFromDataTransfer(dt) {
-      if (!dt) return { files: [], hasDirectory: false };
-      const items = dt.items ? Array.from(dt.items) : [];
-      const entries = items.map((item) => item && typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null).filter(Boolean);
-      if (entries.length > 0) {
-        const hasDirectory = entries.some((e) => Boolean(e && e.isDirectory));
-        const collected = [];
-        for (const entry of entries) {
-          await readEntryFilesRecursive(entry, collected);
+        } catch (err) {
+          safeLogError("[Reading Sync] File import failed:", err);
         }
-        return { files: collected, hasDirectory };
-      }
-      return { files: Array.from(dt.files || []).filter(Boolean), hasDirectory: false };
+      };
+      input.click();
     }
-    async function handleFolderOrDropImport(files, opts = {}) {
-      const rawFiles = Array.from(files || []).filter(Boolean);
-      if (rawFiles.length === 0) return null;
-      const shouldFilter = Boolean(opts.fromFolder || opts.filterNoise);
-      let targetFiles = rawFiles;
-      let skippedCount = 0;
-      if (shouldFilter) {
-        const filtered = filterFolderFiles(rawFiles);
-        targetFiles = filtered.kept;
-        skippedCount = filtered.skippedCount;
-        if (targetFiles.length === 0) {
-          const msg = skippedCount > 0 ? `No supported highlight files found in folder (skipped ${skippedCount} non-highlight file${skippedCount === 1 ? "" : "s"}).` : "No highlight files found in folder.";
-          uiState.statusText = msg;
-          uiState.statusLevel = "info";
-          renderPanel();
-          return {
-            booksProcessed: 0,
-            added: 0,
-            updated: 0,
-            unchanged: 0,
-            skippedLocalEdit: 0,
-            skippedDeleted: 0,
-            skippedNoiseFiles: skippedCount,
-            errors: []
-          };
+    function triggerFilePicker(adapterId) {
+      if (typeof document === "undefined") return;
+      const input = document.getElementById("lrs-file-input-unified");
+      if (!input) return;
+      const requested = String(adapterId || "").trim();
+      const filesList = getOrderedFileAdapters2(registry);
+      const matchedAdapter = requested && requested !== "auto" ? filesList.find((a) => a && a.id === requested) : null;
+      const effectiveSource = matchedAdapter ? matchedAdapter.id : "auto";
+      uiState.selectedFileSource = effectiveSource;
+      const sourceSelect = document.getElementById("lrs-file-source-select");
+      if (sourceSelect) {
+        sourceSelect.value = effectiveSource;
+      }
+      const guideEl = document.getElementById("lrs-import-guide");
+      if (guideEl) {
+        guideEl.textContent = getImportGuideForSource(registry, effectiveSource);
+      }
+      const nextAccept = getUnifiedAcceptString(registry, effectiveSource);
+      if (typeof input.setAttribute === "function") {
+        input.setAttribute("accept", nextAccept);
+      } else {
+        input.accept = nextAccept;
+      }
+      input.value = "";
+      input.onchange = async () => {
+        const files = Array.from(input.files || []);
+        if (files.length === 0) return;
+        const selected = effectiveSource || String(uiState.selectedFileSource || "auto").trim() || "auto";
+        const pipeline = getImportPipeline();
+        try {
+          if (selected !== "auto") {
+            await pipeline.importFilesWithAdapter(selected, files, { dryRun: true, fromPanel: true });
+          } else {
+            await pipeline.autoDetectAndImportFiles(files, { dryRun: true, fromPanel: true });
+          }
+        } catch (err) {
+          safeLogError(`[Reading Sync] ${selected} import failed:`, err);
         }
-      }
-      const selected = String(uiState.selectedFileSource || "auto").trim() || "auto";
-      const result = selected !== "auto" ? await importFilesWithAdapter(selected, targetFiles, { dryRun: true, fromPanel: true }) : await autoDetectAndImportFiles(targetFiles, { dryRun: true, fromPanel: true });
-      if (result && typeof result === "object" && skippedCount > 0) {
-        result.skippedNoiseFiles = skippedCount;
-      }
-      return result;
+      };
+      input.click();
     }
     function applyTheme(mode) {
       if (typeof document === "undefined" || !document.documentElement) return;
@@ -17214,8 +20048,20 @@ ${mdProcessedName}:: false` : parentText;
       } catch (_) {
       }
     }
+    async function navigateToBookPage(pageName) {
+      closePanel();
+      if (api && api.App && typeof api.App.pushState === "function") {
+        try {
+          await api.App.pushState("page", { name: pageName });
+        } catch (err) {
+          safeLogError("[Reading Sync] Could not navigate to page:", err);
+        }
+      }
+    }
     function bindPanelEvents() {
       if (typeof document === "undefined") return;
+      const remoteSync = getRemoteSync();
+      const pipeline = getImportPipeline();
       const backdrop = document.getElementById("lrs-backdrop");
       const closeBtn = document.getElementById("lrs-close-btn");
       const settingsBtn = document.getElementById("lrs-settings-btn");
@@ -17287,7 +20133,16 @@ ${mdProcessedName}:: false` : parentText;
         btn.addEventListener("click", () => {
           const adapterId = btn.getAttribute("data-signout-adapter-id") || "";
           if (adapterId) {
-            signOutAdapter(adapterId).catch((e) => safeLogError("[Reading Sync]", e));
+            remoteSync.signOutAdapter(adapterId).catch((e) => safeLogError("[Reading Sync]", e));
+          }
+        });
+      });
+      const pauseButtons = document.querySelectorAll("[data-pause-adapter-id]");
+      pauseButtons.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const adapterId = btn.getAttribute("data-pause-adapter-id") || "";
+          if (adapterId) {
+            remoteSync.toggleServerEnabled(adapterId).catch((e) => safeLogError("[Reading Sync]", e));
           }
         });
       });
@@ -17317,9 +20172,7 @@ ${mdProcessedName}:: false` : parentText;
         const activeAdapter = getRemoteAdapterById(uiState.quickSetupAdapterId) || getRemoteAdapterById(uiState.selectedServerId) || getPreferredRemoteAdapter2();
         const adapterId = activeAdapter ? activeAdapter.id : "grimmory";
         const { values, keepSignedIn } = readQuickSetupFormValues(activeAdapter);
-        saveQuickSetup(adapterId, values, keepSignedIn).catch(
-          (e) => safeLogError("[Reading Sync]", e)
-        );
+        remoteSync.saveQuickSetup(adapterId, values, keepSignedIn).catch((e) => safeLogError("[Reading Sync]", e));
       };
       const setupForm = document.getElementById("lrs-setup-form");
       if (setupForm) {
@@ -17358,34 +20211,28 @@ ${mdProcessedName}:: false` : parentText;
         seenSyncBtns.add(btn);
         btn.addEventListener("click", () => {
           const adapterId = btn.getAttribute("data-remote-sync-id") || void 0;
-          runRemoteSync({ silent: false, adapterId, fromPanel: true }).catch(
-            (e) => safeLogError("[Reading Sync]", e)
-          );
+          remoteSync.runRemoteSync({ silent: false, adapterId, fromPanel: true }).catch((e) => safeLogError("[Reading Sync]", e));
         });
       });
       const previewButtons = document.querySelectorAll("[data-remote-preview-id]");
       previewButtons.forEach((btn) => {
         btn.addEventListener("click", () => {
           const adapterId = btn.getAttribute("data-remote-preview-id") || void 0;
-          runRemoteSync({ silent: false, dryRun: true, adapterId, fromPanel: true }).catch(
-            (e) => safeLogError("[Reading Sync]", e)
-          );
+          remoteSync.runRemoteSync({ silent: false, dryRun: true, adapterId, fromPanel: true }).catch((e) => safeLogError("[Reading Sync]", e));
         });
       });
       if (previewBtn) {
         previewBtn.addEventListener("click", () => {
-          runRemoteSync({ silent: false, dryRun: true, fromPanel: true }).catch(
-            (e) => safeLogError("[Reading Sync]", e)
-          );
+          remoteSync.runRemoteSync({ silent: false, dryRun: true, fromPanel: true }).catch((e) => safeLogError("[Reading Sync]", e));
         });
       }
       if (previewDismissBtn) {
         previewDismissBtn.addEventListener("click", () => {
           uiState.preview = null;
           uiState.previewFilterQuery = "";
-          pendingFilePayloads = null;
+          runtimeState.pendingFilePayloads = null;
           clearPendingPreviewCache();
-          selectedBookIds = /* @__PURE__ */ new Set();
+          runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
           uiState.statusText = "Preview discarded \u2014 no changes were made to Logseq.";
           uiState.statusLevel = "info";
           renderPanel();
@@ -17393,7 +20240,7 @@ ${mdProcessedName}:: false` : parentText;
       }
       if (confirmSyncBtn) {
         confirmSyncBtn.addEventListener("click", () => {
-          confirmPendingPreview({ fromPanel: true }).catch((e) => safeLogError("[Reading Sync]", e));
+          remoteSync.confirmPendingPreview({ fromPanel: true }).catch((e) => safeLogError("[Reading Sync]", e));
         });
       }
       const previewFilterInput = document.getElementById("lrs-preview-filter");
@@ -17421,7 +20268,7 @@ ${mdProcessedName}:: false` : parentText;
           const checked = Boolean(selectAllCheckbox.checked);
           const query = String(uiState.previewFilterQuery || "").trim().toLowerCase();
           if (!query) {
-            selectedBookIds = /* @__PURE__ */ new Set();
+            runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
           }
           const matchedIds = /* @__PURE__ */ new Set();
           for (const book of uiState.preview.syncedBooks) {
@@ -17431,8 +20278,8 @@ ${mdProcessedName}:: false` : parentText;
             const id = normalizeBookId(book && book.externalBookId);
             if (id) {
               matchedIds.add(id);
-              if (checked) selectedBookIds.add(id);
-              else selectedBookIds.delete(id);
+              if (checked) runtimeState.selectedBookIds.add(id);
+              else runtimeState.selectedBookIds.delete(id);
             }
           }
           const rowBoxes = document.querySelectorAll(".lrs-preview-checkbox");
@@ -17469,9 +20316,9 @@ ${mdProcessedName}:: false` : parentText;
             const targetId = normalizeBookId(target.externalBookId) || bookId;
             if (targetId) {
               if (checked) {
-                selectedBookIds.add(targetId);
+                runtimeState.selectedBookIds.add(targetId);
               } else {
-                selectedBookIds.delete(targetId);
+                runtimeState.selectedBookIds.delete(targetId);
               }
             }
             updateConfirmButtonInPlace();
@@ -17498,12 +20345,14 @@ ${mdProcessedName}:: false` : parentText;
           if (idx >= 0 && idx < uiState.preview.syncedBooks.length) {
             const book = uiState.preview.syncedBooks[idx];
             const id = normalizeBookId(book.externalBookId) || bookId;
-            const title = String(rawTitle || book.title || book.pageName || id || "Untitled Book").trim();
+            const title = String(
+              rawTitle || book.title || book.pageName || id || "Untitled Book"
+            ).trim();
             if (id) {
-              ignoreBook(id, title);
+              stateStore.ignoreBook(id, title);
             }
             uiState.preview.syncedBooks.splice(idx, 1);
-            selectedBookIds.delete(id);
+            runtimeState.selectedBookIds.delete(id);
             recomputePreviewTotals(uiState.preview);
             uiState.statusText = `Ignored "${title}". Future syncs will skip it.`;
             uiState.statusLevel = "info";
@@ -17514,30 +20363,26 @@ ${mdProcessedName}:: false` : parentText;
       const clearIgnoredBtn = document.getElementById("lrs-clear-ignored-btn");
       if (clearIgnoredBtn) {
         clearIgnoredBtn.addEventListener("click", () => {
-          clearIgnoredBooks();
+          stateStore.clearIgnoredBooks();
         });
       }
       const fullResyncButtons = document.querySelectorAll("[data-full-resync-id]");
       fullResyncButtons.forEach((btn) => {
         btn.addEventListener("click", () => {
           const adapterId = btn.getAttribute("data-full-resync-id") || void 0;
-          runRemoteSync({ silent: false, fullResync: true, adapterId, fromPanel: true }).catch(
-            (e) => safeLogError("[Reading Sync]", e)
-          );
+          remoteSync.runRemoteSync({ silent: false, fullResync: true, adapterId, fromPanel: true }).catch((e) => safeLogError("[Reading Sync]", e));
         });
       });
       const fullResyncBtn = document.getElementById("lrs-full-resync-btn");
       if (fullResyncBtn) {
         fullResyncBtn.addEventListener("click", () => {
-          runRemoteSync({ silent: false, fullResync: true, fromPanel: true }).catch(
-            (e) => safeLogError("[Reading Sync]", e)
-          );
+          remoteSync.runRemoteSync({ silent: false, fullResync: true, fromPanel: true }).catch((e) => safeLogError("[Reading Sync]", e));
         });
       }
       const resetTombstonesBtn = document.getElementById("lrs-reset-tombstones-btn");
       if (resetTombstonesBtn) {
         resetTombstonesBtn.addEventListener("click", () => {
-          resetTombstones();
+          stateStore.resetTombstones();
         });
       }
       const fileSourceSelect = document.getElementById("lrs-file-source-select");
@@ -17547,11 +20392,11 @@ ${mdProcessedName}:: false` : parentText;
           uiState.selectedFileSource = nextSource;
           const guideEl = document.getElementById("lrs-import-guide");
           if (guideEl) {
-            guideEl.textContent = getImportGuideForSource(nextSource);
+            guideEl.textContent = getImportGuideForSource(registry, nextSource);
           }
           const unifiedInput = document.getElementById("lrs-file-input-unified");
           if (unifiedInput) {
-            const nextAccept = getUnifiedAcceptString(nextSource);
+            const nextAccept = getUnifiedAcceptString(registry, nextSource);
             if (typeof unifiedInput.setAttribute === "function") {
               unifiedInput.setAttribute("accept", nextAccept);
             } else {
@@ -17575,7 +20420,7 @@ ${mdProcessedName}:: false` : parentText;
             const files = Array.from(folderInput.files || []);
             if (files.length === 0) return;
             try {
-              await handleFolderOrDropImport(files, { fromFolder: true });
+              await pipeline.handleFolderOrDropImport(files, { fromFolder: true });
             } catch (err) {
               safeLogError("[Reading Sync] Folder import failed:", err);
             }
@@ -17609,9 +20454,12 @@ ${mdProcessedName}:: false` : parentText;
           if (e && typeof e.preventDefault === "function") e.preventDefault();
           setDragOver(false);
           const dt = e && e.dataTransfer ? e.dataTransfer : null;
-          extractFilesFromDataTransfer(dt).then(({ files, hasDirectory }) => {
+          pipeline.extractFilesFromDataTransfer(dt).then(({ files, hasDirectory }) => {
             if (files.length === 0) return;
-            return handleFolderOrDropImport(files, { fromFolder: hasDirectory || files.length > 1 });
+            return pipeline.handleFolderOrDropImport(files, {
+              fromDrop: true,
+              fromFolder: hasDirectory || files.length > 1
+            });
           }).catch((err) => safeLogError("[Reading Sync] Drop import failed:", err));
         });
       }
@@ -17619,14 +20467,12 @@ ${mdProcessedName}:: false` : parentText;
       remoteTestButtons.forEach((btn) => {
         btn.addEventListener("click", () => {
           const adapterId = btn.getAttribute("data-remote-test-id") || void 0;
-          testRemoteConnection({ adapterId, fromPanel: true }).catch(
-            (e) => safeLogError("[Reading Sync]", e)
-          );
+          remoteSync.testRemoteConnection({ adapterId, fromPanel: true }).catch((e) => safeLogError("[Reading Sync]", e));
         });
       });
       if (testBtn) {
         testBtn.addEventListener("click", () => {
-          testRemoteConnection({ fromPanel: true }).catch((e) => safeLogError("[Reading Sync]", e));
+          remoteSync.testRemoteConnection({ fromPanel: true }).catch((e) => safeLogError("[Reading Sync]", e));
         });
       }
       const bookButtons = document.querySelectorAll(".lrs-book-item[data-page-name]");
@@ -17645,6 +20491,46 @@ ${mdProcessedName}:: false` : parentText;
             api.showSettingsUI();
           }
         });
+      }
+    }
+    function onKeyDown(e) {
+      if (!e) return;
+      if (e.key === "Escape") {
+        if (uiState.showQuickSetup) {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          uiState.showQuickSetup = false;
+          uiState.quickSetupError = "";
+          renderPanel();
+          focusElementById("lrs-open-setup-btn");
+          return;
+        }
+        closePanel();
+        return;
+      }
+      if (e.key === "Tab" && typeof document !== "undefined") {
+        const panel = document.getElementById("lrs-panel");
+        if (!panel) return;
+        const focusables = getFocusableElements(panel);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        const inside = active && typeof panel.contains === "function" ? panel.contains(active) : focusables.includes(active);
+        if (e.shiftKey) {
+          if (!inside || active === first) {
+            if (typeof e.preventDefault === "function") e.preventDefault();
+            if (typeof last.focus === "function") last.focus();
+          }
+        } else if (!inside || active === last) {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          if (typeof first.focus === "function") first.focus();
+        }
+      }
+    }
+    function unbindKeyDown() {
+      if (keydownBound && typeof document !== "undefined") {
+        document.removeEventListener("keydown", onKeyDown);
+        keydownBound = false;
       }
     }
     function renderPanel() {
@@ -17719,2026 +20605,244 @@ ${mdProcessedName}:: false` : parentText;
         focusPrimaryPanelControl();
       }
     }
-    function onKeyDown(e) {
-      if (!e) return;
-      if (e.key === "Escape") {
-        if (uiState.showQuickSetup) {
-          if (typeof e.preventDefault === "function") e.preventDefault();
-          uiState.showQuickSetup = false;
-          uiState.quickSetupError = "";
-          renderPanel();
-          focusElementById("lrs-open-setup-btn");
-          return;
-        }
-        closePanel();
-        return;
-      }
-      if (e.key === "Tab" && typeof document !== "undefined") {
-        const panel = document.getElementById("lrs-panel");
-        if (!panel) return;
-        const focusables = getFocusableElements(panel);
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement;
-        const inside = active && typeof panel.contains === "function" ? panel.contains(active) : focusables.includes(active);
-        if (e.shiftKey) {
-          if (!inside || active === first) {
-            if (typeof e.preventDefault === "function") e.preventDefault();
-            if (typeof last.focus === "function") last.focus();
-          }
-        } else if (!inside || active === last) {
-          if (typeof e.preventDefault === "function") e.preventDefault();
-          if (typeof first.focus === "function") first.focus();
-        }
-      }
-    }
-    async function navigateToBookPage(pageName) {
-      closePanel();
-      if (api && api.App && typeof api.App.pushState === "function") {
+    return {
+      isPanelOpen,
+      setPanelOpen,
+      setActiveTab,
+      renderPanel,
+      bindPanelEvents,
+      openPanel,
+      closePanel,
+      togglePanel,
+      onKeyDown,
+      unbindKeyDown,
+      getFocusableElements,
+      focusPrimaryPanelControl,
+      recomputePreviewTotals,
+      formatPreviewTotalsText,
+      updateConfirmButtonInPlace,
+      buildPreviewState,
+      readQuickSetupFormValues,
+      captureQuickSetupInputs,
+      triggerUnifiedFilePicker,
+      triggerFilePicker,
+      ensureLiveRegion,
+      announceStatus,
+      updateStatusInPlace,
+      createProgressHandler,
+      refreshAdapterDescriptors,
+      applyTheme,
+      syncThemeFromHost,
+      navigateToBookPage
+    };
+  }
+
+  // index.js
+  function createRuntime(deps = {}) {
+    const api = deps.logseq;
+    const registry = deps.registry;
+    const engine = deps.engine;
+    const ui = deps.ui;
+    const fetchFn = deps.fetchFn;
+    const authStore = Object.prototype.hasOwnProperty.call(deps, "authStore") ? deps.authStore : auth_store_default;
+    const auth = {
+      getSession(adapterId) {
+        if (!authStore || typeof authStore.getSession !== "function" || !adapterId) return null;
         try {
-          await api.App.pushState("page", { name: pageName });
-        } catch (err) {
-          safeLogError("[Reading Sync] Could not navigate to page:", err);
+          return authStore.getSession(adapterId) || null;
+        } catch (_) {
+          return null;
         }
-      }
-    }
-    function cancelActiveSync() {
-      if (activeAbortController) {
-        uiState.statusText = "Cancelling\u2026";
-        uiState.statusLevel = "info";
-        renderPanel();
+      },
+      setSession(adapterId, session, opts) {
+        if (!authStore || typeof authStore.setSession !== "function" || !adapterId) return null;
         try {
-          activeAbortController.abort();
+          return authStore.setSession(adapterId, session, opts);
+        } catch (_) {
+          return null;
+        }
+      },
+      updateSessionTokens(adapterId, next) {
+        if (!authStore || typeof authStore.updateSessionTokens !== "function" || !adapterId) {
+          return null;
+        }
+        try {
+          return authStore.updateSessionTokens(adapterId, next);
+        } catch (_) {
+          return null;
+        }
+      },
+      clearSession(adapterId) {
+        if (!authStore || typeof authStore.clearSession !== "function" || !adapterId) return;
+        try {
+          authStore.clearSession(adapterId);
+        } catch (_) {
+        }
+      },
+      clearAllMemory() {
+        if (!authStore || typeof authStore.clearAllMemory !== "function") return;
+        try {
+          authStore.clearAllMemory();
         } catch (_) {
         }
       }
+    };
+    const runtimeState = {
+      syncInProgress: false,
+      graphEpoch: 0,
+      activeAbortController: null,
+      selfSettingsUpdateUntil: 0,
+      pendingSettingsPatch: null,
+      pendingFilePayloads: null,
+      pendingPreviewCache: null,
+      selectedBookIds: /* @__PURE__ */ new Set(),
+      sessionExpiredMap: {},
+      currentGraphName: "",
+      activeTabInitialized: false
+    };
+    const disposers = [];
+    const uiState = {
+      busy: false,
+      activeTab: "files",
+      selectedServerId: "",
+      statusText: "Ready to sync.",
+      statusLevel: "info",
+      lastSummary: "",
+      lastSyncedAt: "",
+      recentBooks: [],
+      warnings: [],
+      errors: [],
+      preview: null,
+      previewFilterQuery: "",
+      hasCompletedManualSync: false,
+      selectedFileSource: "auto",
+      ignoredBooks: [],
+      hasCursor: false,
+      skipDeletedEntries: true,
+      tombstoneCount: 0,
+      syncHistory: [],
+      autoSyncNotice: "",
+      showQuickSetup: false,
+      quickSetupAdapterId: "",
+      quickSetupValues: { url: "", username: "" },
+      quickSetupKeepSignedIn: true,
+      keepSignedIn: true,
+      quickSetupError: "",
+      quickSetupTargetName: "",
+      quickSetup: null,
+      hasSavedPassword: false,
+      remoteAdapters: [],
+      fileAdapters: []
+    };
+    function getSettings() {
+      const base = api && api.settings || {};
+      return runtimeState.pendingSettingsPatch ? { ...base, ...runtimeState.pendingSettingsPatch } : base;
     }
-    function ignoreBook(id, title) {
-      const cleanId = normalizeBookId(id);
-      if (!cleanId) return;
-      if (!ignoredBooks.some((b) => normalizeBookId(b && b.id) === cleanId)) {
-        ignoredBooks.push({ id: cleanId, title: String(title || cleanId).trim() });
-        uiState.ignoredBooks = ignoredBooks.slice();
-        savePersistedState();
-      }
+    function clearPendingPreviewCache() {
+      runtimeState.pendingPreviewCache = null;
     }
-    function clearIgnoredBooks() {
-      ignoredBooks = [];
-      uiState.ignoredBooks = [];
-      savePersistedState();
-      uiState.statusText = "Cleared ignored books list.";
-      uiState.statusLevel = "info";
-      renderPanel();
-    }
-    function resetTombstones() {
-      tombstoneSyncIds = [];
-      tombstoneSet = /* @__PURE__ */ new Set();
-      uiState.tombstoneCount = 0;
-      storageWarnings = storageWarnings.filter(
-        (w) => !/deleted-note memory/i.test(w)
-      );
-      uiState.warnings = mergeStorageWarnings(
-        (uiState.warnings || []).filter((w) => !/deleted-note memory/i.test(w))
-      );
-      saveTombstones();
-      uiState.statusText = "Deleted-note memory cleared. Notes deleted in Logseq can be re-imported on the next sync.";
-      uiState.statusLevel = "info";
-      renderPanel();
-    }
-    function triggerUnifiedFilePicker() {
-      if (typeof document === "undefined") return;
-      const input = document.getElementById("lrs-file-input-unified");
-      if (!input) return;
-      input.value = "";
-      input.onchange = async () => {
-        const files = Array.from(input.files || []);
-        if (files.length === 0) return;
-        const selected = String(uiState.selectedFileSource || "auto").trim() || "auto";
+    async function refreshCurrentGraphName() {
+      if (api && api.App && typeof api.App.getCurrentGraph === "function") {
         try {
-          if (selected !== "auto") {
-            await importFilesWithAdapter(selected, files, { dryRun: true, fromPanel: true });
-          } else {
-            await autoDetectAndImportFiles(files, { dryRun: true, fromPanel: true });
-          }
-        } catch (err) {
-          safeLogError("[Reading Sync] File import failed:", err);
+          const g = await api.App.getCurrentGraph();
+          runtimeState.currentGraphName = g && g.name ? String(g.name) : "";
+        } catch (_) {
+          runtimeState.currentGraphName = "";
         }
-      };
-      input.click();
+      }
+      return runtimeState.currentGraphName;
     }
-    function triggerFilePicker(adapterId) {
-      if (typeof document === "undefined") return;
-      const input = document.getElementById("lrs-file-input-unified");
-      if (!input) return;
-      const requested = String(adapterId || "").trim();
-      const filesList = getOrderedFileAdapters2(registry);
-      const matchedAdapter = requested && requested !== "auto" ? filesList.find((a) => a && a.id === requested) : null;
-      const effectiveSource = matchedAdapter ? matchedAdapter.id : "auto";
-      uiState.selectedFileSource = effectiveSource;
-      const sourceSelect = document.getElementById("lrs-file-source-select");
-      if (sourceSelect) {
-        sourceSelect.value = effectiveSource;
-      }
-      const guideEl = document.getElementById("lrs-import-guide");
-      if (guideEl) {
-        guideEl.textContent = getImportGuideForSource(effectiveSource);
-      }
-      const nextAccept = getUnifiedAcceptString(effectiveSource);
-      if (typeof input.setAttribute === "function") {
-        input.setAttribute("accept", nextAccept);
-      } else {
-        input.accept = nextAccept;
-      }
-      input.value = "";
-      input.onchange = async () => {
-        const files = Array.from(input.files || []);
-        if (files.length === 0) return;
-        const selected = effectiveSource || String(uiState.selectedFileSource || "auto").trim() || "auto";
-        try {
-          if (selected !== "auto") {
-            await importFilesWithAdapter(selected, files, { dryRun: true, fromPanel: true });
-          } else {
-            await autoDetectAndImportFiles(files, { dryRun: true, fromPanel: true });
-          }
-        } catch (err) {
-          safeLogError(`[Reading Sync] ${selected} import failed:`, err);
-        }
-      };
-      input.click();
+    function getRemoteAdapterById(id) {
+      const target = String(id || "").trim();
+      if (!target || !registry || typeof registry.getRemoteAdapters !== "function") return null;
+      return registry.getRemoteAdapters().find((a) => a && a.id === target) || null;
     }
+    function getPreferredRemoteAdapter2() {
+      const remotes = registry && typeof registry.getRemoteAdapters === "function" ? registry.getRemoteAdapters() : [];
+      return getRemoteAdapterById(uiState.quickSetupAdapterId) || remotes.find((a) => a && a.id === "grimmory") || remotes.find((a) => a && a.quickSetup) || remotes[0] || null;
+    }
+    let panelController = null;
+    let importPipeline = null;
+    let remoteSync = null;
     async function notify(message, type, opts = {}) {
       const fromPanel = Boolean(opts && opts.fromPanel);
       const forceToast = Boolean(opts && opts.forceToast);
-      if (panelOpen && fromPanel && !forceToast) {
-        announceStatus(message);
+      if (panelController && panelController.isPanelOpen() && fromPanel && !forceToast) {
+        panelController.announceStatus(message);
         return;
       }
       if (api && api.UI && typeof api.UI.showMsg === "function") {
         await api.UI.showMsg(message, type || "info");
       }
     }
-    async function checkTargetGraphGuard(isAutoSync) {
-      if (!isAutoSync) return true;
-      const target = String(getSettings().targetGraph || "").trim();
-      if (!target) return true;
-      if (!api || !api.App || typeof api.App.getCurrentGraph !== "function") return true;
-      try {
-        const current = await api.App.getCurrentGraph();
-        const name = current && current.name ? String(current.name).trim() : "";
-        if (!name) return false;
-        return name.toLowerCase() === target.toLowerCase();
-      } catch (_) {
-        return false;
-      }
-    }
-    function recordSyncedBooks(books) {
-      if (!Array.isArray(books) || books.length === 0) return;
-      const merged = [];
-      const seen = /* @__PURE__ */ new Set();
-      const sorted = books.slice().sort((a, b) => {
-        const scoreA = (Number(a.added) || 0) + (Number(a.updated) || 0);
-        const scoreB = (Number(b.added) || 0) + (Number(b.updated) || 0);
-        return scoreB - scoreA;
-      });
-      for (const item of [...sorted, ...uiState.recentBooks]) {
-        const key = String(item && (item.pageName || item.title) || "").toLowerCase();
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        merged.push({
-          title: item.title || item.pageName,
-          pageName: item.pageName || item.title,
-          added: Number(item.added) || 0,
-          updated: Number(item.updated) || 0,
-          unchanged: Number(item.unchanged) || 0,
-          skippedLocalEdit: Number(item.skippedLocalEdit) || 0
-        });
-        if (merged.length >= 12) break;
-      }
-      uiState.recentBooks = merged;
-    }
-    async function safeCheckIsDbGraph2() {
-      if (!api || !api.App || typeof api.App.checkCurrentIsDbGraph !== "function") {
-        return null;
-      }
-      try {
-        return Boolean(await api.App.checkCurrentIsDbGraph());
-      } catch (_) {
-        return null;
-      }
-    }
-    async function resolveEmptySchemaReport(settings) {
-      const isDbGraph = await safeCheckIsDbGraph2();
-      if (isDbGraph === null) return null;
-      if (isDbGraph === false) {
-        return {
-          isDbGraph: false,
-          bookTag: String(settings.bookTag || "Book").trim(),
-          matchedBookTag: false,
-          matchedProperties: [],
-          missingProperties: []
-        };
-      }
-      if (engine && typeof engine.resolveSchema === "function") {
-        try {
-          const schema = await engine.resolveSchema(api, settings, true, { dryRun: true });
-          return {
-            isDbGraph: Boolean(schema && schema.isDbGraph),
-            bookTag: String(settings.bookTag || "Book").trim(),
-            matchedBookTag: Boolean(schema && schema.matchedBookTag),
-            matchedProperties: Array.isArray(schema && schema.matchedMetadataProps) ? [...schema.matchedMetadataProps] : [],
-            missingProperties: Array.isArray(schema && schema.missingMetadataProps) ? [...schema.missingMetadataProps] : []
-          };
-        } catch (_) {
-          return null;
-        }
-      }
-      return null;
-    }
-    function getSessionExpiredFallbackMsg(adapter15) {
-      const name = adapter15 && adapter15.name || "your server";
-      return `Your ${name} session expired. Sign in again from the Library Server tab.`;
-    }
-    function needsLegacyGrimmoryMigration() {
-      const settings = getSettings();
-      const legacyPassword = settings && typeof settings.grimmoryPassword === "string" ? settings.grimmoryPassword : "";
-      const url = settings && settings.grimmoryUrl ? String(settings.grimmoryUrl).trim() : "";
-      const username = settings && settings.grimmoryUsername ? String(settings.grimmoryUsername).trim() : "";
-      if (!legacyPassword || !url || !username) return false;
-      const grimmory = registry && typeof registry.getAdapter === "function" ? registry.getAdapter("grimmory") : null;
-      if (!grimmory || typeof grimmory.signIn !== "function") return false;
-      if (getAuthSession("grimmory")) return false;
-      return true;
-    }
-    async function maybeMigrateLegacyGrimmoryPassword() {
-      if (legacyMigrationPromise) {
-        return legacyMigrationPromise;
-      }
-      if (!needsLegacyGrimmoryMigration()) {
-        return { migrated: false };
-      }
-      const settings = getSettings();
-      const legacyPassword = String(settings.grimmoryPassword);
-      const url = String(settings.grimmoryUrl).trim();
-      const username = String(settings.grimmoryUsername).trim();
-      const grimmory = registry.getAdapter("grimmory");
-      legacyMigrationPromise = (async () => {
-        try {
-          const res = await grimmory.signIn({
-            url,
-            username,
-            password: legacyPassword,
-            settings,
-            fetchFn
-          });
-          if (!res || res.ok === false || !res.session) {
-            return { migrated: false };
-          }
-          setAuthSession("grimmory", res.session, {
-            persist: true,
-            allowBasicSecret: false
-          });
-          delete sessionExpiredMap.grimmory;
-          const scrubPatch = { grimmoryPassword: "" };
-          pendingSettingsPatch = { ...pendingSettingsPatch || {}, ...scrubPatch };
-          selfSettingsUpdateUntil = Date.now() + 2e3;
-          if (api && typeof api.updateSettings === "function") {
-            await api.updateSettings(scrubPatch);
-          } else if (api) {
-            api.settings = { ...api.settings || {}, ...scrubPatch };
-          }
-          return { migrated: true };
-        } catch (err) {
-          safeLogWarn("[Reading Sync] Legacy Grimmory password migration deferred:", err);
-          return { migrated: false };
-        } finally {
-          legacyMigrationPromise = null;
-        }
-      })();
-      return legacyMigrationPromise;
-    }
-    async function signOutAdapter(adapterId) {
-      const id = String(adapterId || "").trim();
-      if (!id) return false;
-      const adapter15 = registry && typeof registry.getAdapter === "function" ? registry.getAdapter(id) : null;
-      const adapterName = adapter15 && adapter15.name || id;
-      if (adapter15 && typeof adapter15.signOut === "function") {
-        try {
-          await adapter15.signOut({
-            settings: getSettings(),
-            session: getAuthSession(id),
-            fetchFn
-          });
-        } catch (_) {
-        }
-      }
-      clearAuthSession(id);
-      delete sessionExpiredMap[id];
-      if (uiState.showQuickSetup && uiState.quickSetupAdapterId === id) {
-        uiState.showQuickSetup = false;
-        uiState.quickSetupError = "";
-      }
-      uiState.statusText = `Signed out of ${adapterName}.`;
-      uiState.statusLevel = "info";
-      renderPanel();
-      return true;
-    }
-    async function saveQuickSetup(adapterIdOrValues, maybeValues, keepSignedInArg) {
-      let adapterId = "";
-      let rawValues = {};
-      let keepSignedInOverride;
-      if (typeof adapterIdOrValues === "string") {
-        adapterId = adapterIdOrValues.trim();
-        rawValues = maybeValues && typeof maybeValues === "object" ? { ...maybeValues } : {};
-        if (typeof keepSignedInArg === "boolean") {
-          keepSignedInOverride = keepSignedInArg;
-        } else if (typeof rawValues.keepSignedIn === "boolean") {
-          keepSignedInOverride = rawValues.keepSignedIn;
-        }
-      } else if (adapterIdOrValues && typeof adapterIdOrValues === "object") {
-        rawValues = { ...adapterIdOrValues };
-        adapterId = String(rawValues.adapterId || "").trim();
-        if (typeof rawValues.keepSignedIn === "boolean") {
-          keepSignedInOverride = rawValues.keepSignedIn;
-        } else if (typeof maybeValues === "boolean") {
-          keepSignedInOverride = maybeValues;
-        }
-      }
-      if (!adapterId) {
-        adapterId = uiState.quickSetupAdapterId || (registry && typeof registry.getAdapter === "function" && registry.getAdapter("grimmory") ? "grimmory" : getPreferredRemoteAdapter2() && getPreferredRemoteAdapter2().id || "grimmory");
-      }
-      const adapter15 = registry && typeof registry.getAdapter === "function" ? registry.getAdapter(adapterId) : null;
-      const adapterName = adapter15 && adapter15.name || adapterId;
-      const authType = adapter15 && adapter15.authType || "";
-      const defaultKeepSignedIn = adapter15 && adapter15.quickSetup && typeof adapter15.quickSetup.defaultKeepSignedIn === "boolean" ? adapter15.quickSetup.defaultKeepSignedIn : true;
-      const keepSignedIn = typeof keepSignedInOverride === "boolean" ? keepSignedInOverride : defaultKeepSignedIn;
-      uiState.quickSetupAdapterId = adapterId;
-      if (syncInProgress) {
-        uiState.showQuickSetup = true;
-        uiState.quickSetupError = "A sync or connection test is already running. Please wait a moment and try again.";
-        renderPanel();
-        return null;
-      }
-      const settings = getSettings();
-      const values = { ...rawValues };
-      delete values.adapterId;
-      delete values.keepSignedIn;
-      const schemaFields = adapter15 && adapter15.quickSetup && Array.isArray(adapter15.quickSetup.fields) ? adapter15.quickSetup.fields : null;
-      if (values.url != null) {
-        values.url = String(values.url).trim();
-      }
-      if (values.username != null) {
-        values.username = String(values.username).trim();
-      }
-      if (schemaFields) {
-        for (const field of schemaFields) {
-          if (!field || !field.id || !field.required) continue;
-          const val = values[field.id] != null ? String(values[field.id]).trim() : "";
-          if (!val) {
-            uiState.showQuickSetup = true;
-            uiState.quickSetupError = adapterId === "grimmory" ? "Please enter your server URL, web username, and password." : `Please fill in ${field.label || field.id}.`;
-            renderPanel();
-            return null;
-          }
-        }
-      } else if (adapterId === "grimmory") {
-        if (!values.url || !values.username || !values.password) {
-          uiState.showQuickSetup = true;
-          uiState.quickSetupError = "Please enter your server URL, web username, and password.";
-          renderPanel();
-          return null;
-        }
-      }
-      if (values.url) {
-        const modelHelper = getModelHelper();
-        let normalizedUrl = values.url.replace(/\/+$/, "");
-        if (modelHelper && typeof modelHelper.normalizeBaseUrl === "function") {
-          try {
-            normalizedUrl = modelHelper.normalizeBaseUrl(values.url);
-          } catch (err) {
-            uiState.showQuickSetup = true;
-            uiState.quickSetupError = err && err.message ? err.message : String(err);
-            renderPanel();
-            return null;
-          }
-        }
-        if (!normalizedUrl) {
-          uiState.showQuickSetup = true;
-          uiState.quickSetupError = "Please enter a valid server URL.";
-          renderPanel();
-          return null;
-        }
-        values.url = normalizedUrl;
-      }
-      const nonSecretPatch = buildNonSecretSettingsPatch(adapterId, values);
-      const candidateSettings = { ...settings, ...nonSecretPatch };
-      if (values.url && checkInsecureHttp(values.url) && !candidateSettings.allowInsecureHttp) {
-        uiState.showQuickSetup = true;
-        uiState.quickSetupError = 'Unencrypted http:// URLs are blocked for security. Use https://, or enable "Allow insecure HTTP connections" under Automatic Sync & Safety (Library Servers Only) in Settings.';
-        renderPanel();
-        return null;
-      }
-      uiState.quickSetupError = "";
-      if (!adapter15) {
-        uiState.showQuickSetup = true;
-        uiState.quickSetupError = `Could not find the ${adapterId === "grimmory" ? "Grimmory" : adapterName} connection module. Try reloading the plugin.`;
-        renderPanel();
-        return null;
-      }
-      if (typeof adapter15.onSettingsChanged === "function") {
-        try {
-          adapter15.onSettingsChanged();
-        } catch (_) {
-        }
-      }
-      const allowBasicSecret = authType === "webdav";
-      let sessionToPersist = null;
-      let returnResults = null;
-      if (typeof adapter15.signIn === "function") {
-        const myEpoch = graphEpoch;
-        const controller = createAbortControllerSafe();
-        activeAbortController = controller;
-        syncInProgress = true;
-        uiState.busy = true;
-        renderPanel();
-        try {
-          const signInCtx = {
-            ...values,
-            credentials: values,
-            fields: values,
-            settings: candidateSettings,
-            fetchFn,
-            logger: console,
-            signal: controller ? controller.signal : void 0,
-            onSessionUpdated: (next) => updateAuthSessionTokens(adapterId, next)
-          };
-          const res = await adapter15.signIn(signInCtx);
-          if (graphEpoch !== myEpoch) {
-            uiState.showQuickSetup = true;
-            uiState.quickSetupError = "Graph changed during sign-in.";
-            return { ok: false, aborted: true, error: "Graph changed during sign-in." };
-          }
-          if (!res || res.ok === false || !res.session) {
-            const errMsg = res && res.error || "Check your server address, username, and password.";
-            uiState.showQuickSetup = true;
-            uiState.quickSetupError = errMsg;
-            return [{ adapter: adapterName, id: adapterId, ok: false, error: errMsg }];
-          }
-          sessionToPersist = res.session;
-          returnResults = [
-            {
-              adapter: adapterName,
-              id: adapterId,
-              ok: true,
-              ...res.info && typeof res.info === "object" ? res.info : {}
-            }
-          ];
-        } catch (err) {
-          if (isAbortError3(err)) {
-            uiState.showQuickSetup = true;
-            uiState.quickSetupError = "Sign-in cancelled.";
-            return { ok: false, aborted: true, error: "Sign-in cancelled." };
-          }
-          const errMsg = formatErrorWithCorsHint(err, values.url || "");
-          uiState.showQuickSetup = true;
-          uiState.quickSetupError = errMsg;
-          return [{ adapter: adapterName, id: adapterId, ok: false, error: errMsg }];
-        } finally {
-          if (!allowBasicSecret) {
-            values.password = "";
-            values.clientSecret = "";
-          }
-          syncInProgress = false;
-          activeAbortController = null;
-          uiState.busy = false;
-        }
-      } else {
-        const candidateSession = {};
-        for (const [k, v] of Object.entries(values)) {
-          if (v !== void 0 && v !== null && v !== "") candidateSession[k] = v;
-        }
-        const results = await testRemoteConnection({
-          settingsOverride: candidateSettings,
-          sessionOverride: { [adapterId]: candidateSession },
-          adapterId,
-          suppressFeedback: true
-        });
-        if (results === null) {
-          uiState.showQuickSetup = true;
-          uiState.quickSetupError = "A sync or connection test is already running. Please wait a moment and try again.";
-          renderPanel();
-          return null;
-        }
-        if (results && results.aborted) {
-          uiState.showQuickSetup = true;
-          uiState.quickSetupError = results.error || "Connection test cancelled.";
-          renderPanel();
-          return results;
-        }
-        const adapterResult = Array.isArray(results) ? results.find((r) => r && r.id === adapterId) : null;
-        if (!adapterResult || !adapterResult.ok) {
-          uiState.showQuickSetup = true;
-          uiState.quickSetupError = adapterResult && adapterResult.error || results && results.error || "Check your server address, username, and password.";
-          renderPanel();
-          return results;
-        }
-        sessionToPersist = candidateSession;
-        returnResults = results;
-      }
-      setAuthSession(adapterId, sessionToPersist, {
-        persist: keepSignedIn,
-        allowBasicSecret
-      });
-      if (!allowBasicSecret) {
-        values.password = "";
-        values.clientSecret = "";
-      }
-      delete sessionExpiredMap[adapterId];
-      if (adapterId === "grimmory" && settings && settings.grimmoryPassword) {
-        nonSecretPatch.grimmoryPassword = "";
-      }
-      const prevPending = pendingSettingsPatch;
-      pendingSettingsPatch = { ...pendingSettingsPatch || {}, ...nonSecretPatch };
-      selfSettingsUpdateUntil = Date.now() + 2e3;
-      try {
-        if (api && typeof api.updateSettings === "function") {
-          await api.updateSettings(nonSecretPatch);
-        } else if (api) {
-          api.settings = { ...api.settings || {}, ...nonSecretPatch };
-        }
-      } catch (err) {
-        pendingSettingsPatch = prevPending;
-        selfSettingsUpdateUntil = 0;
-        uiState.showQuickSetup = true;
-        uiState.quickSetupError = err && err.message ? err.message : "Could not save plugin settings.";
-        renderPanel();
-        return null;
-      }
-      uiState.selectedServerId = adapterId;
-      uiState.showQuickSetup = false;
-      uiState.quickSetupError = "";
-      uiState.statusText = `Connected to ${adapterName}.`;
-      uiState.statusLevel = "success";
-      renderPanel();
-      return returnResults;
-    }
-    async function testRemoteConnection(opts = {}) {
-      const settingsOverride = opts && opts.settingsOverride ? opts.settingsOverride : null;
-      const sessionOverride = opts && opts.sessionOverride ? opts.sessionOverride : null;
-      const targetAdapterId = opts && opts.adapterId ? String(opts.adapterId) : "";
-      const suppressFeedback = Boolean(opts && opts.suppressFeedback);
-      const notifyOpts = { fromPanel: Boolean(opts && opts.fromPanel), forceToast: Boolean(opts && opts.forceToast) };
-      if (syncInProgress) {
-        if (!suppressFeedback) {
-          await notify("Reading Sync is already running.", "info", notifyOpts);
-        }
-        return null;
-      }
-      const settings = settingsOverride || getSettings();
-      const resolveSession = (id) => {
-        if (sessionOverride && Object.prototype.hasOwnProperty.call(sessionOverride, id)) {
-          return sessionOverride[id];
-        }
-        return getAuthSession(id);
-      };
-      let remotes = registry.getRemoteAdapters().filter((a) => Boolean(a.isConfigured(settings, resolveSession(a.id))));
-      if (targetAdapterId) {
-        remotes = remotes.filter((a) => a.id === targetAdapterId);
-      }
-      if (remotes.length === 0) {
-        if (!suppressFeedback) {
-          uiState.statusText = "Connect a library server on the Library Server tab first.";
-          uiState.statusLevel = "warning";
-          uiState.warnings = [];
-          uiState.errors = [];
-          renderPanel();
-          await notify("Reading Sync: please configure a remote source first.", "warning", notifyOpts);
-        }
-        return null;
-      }
-      const myEpoch = graphEpoch;
-      const controller = createAbortControllerSafe();
-      activeAbortController = controller;
-      syncInProgress = true;
-      uiState.busy = true;
-      if (!suppressFeedback) {
-        uiState.statusText = "Testing connection to " + remotes.map((r) => r.name).join(", ") + "\u2026";
+    function cancelActiveSync() {
+      if (runtimeState.activeAbortController) {
+        uiState.statusText = "Cancelling\u2026";
         uiState.statusLevel = "info";
-        uiState.warnings = mergeStorageWarnings(collectInsecureHttpWarnings(settings, remotes));
-        uiState.errors = [];
-      }
-      renderPanel();
-      const collectedWarnings = suppressFeedback ? [] : uiState.warnings;
-      try {
-        const results = [];
-        for (const adapter15 of remotes) {
-          if (graphEpoch !== myEpoch || controller && controller.signal.aborted) {
-            break;
-          }
-          const adapterSession = resolveSession(adapter15.id);
-          const adapterUrl = adapterSession && adapterSession.baseUrl || settings && settings[`${adapter15.id}Url`] || "";
-          try {
-            const onSessionUpdated = (next) => updateAuthSessionTokens(adapter15.id, next);
-            let info;
-            if (typeof adapter15.testConnection === "function") {
-              info = await adapter15.testConnection({
-                settings,
-                session: adapterSession,
-                onSessionUpdated,
-                fetchFn,
-                logger: console,
-                signal: controller ? controller.signal : void 0
-              });
-            } else {
-              const payloads = await adapter15.fetch({
-                settings,
-                session: adapterSession,
-                onSessionUpdated,
-                fetchFn,
-                logger: console,
-                signal: controller ? controller.signal : void 0
-              });
-              const entryCount = (payloads || []).reduce(
-                (sum, p) => sum + (Array.isArray(p && p.entries) ? p.entries.length : 0),
-                0
-              );
-              info = { ok: true, bookCount: (payloads || []).length, entryCount };
-            }
-            if (info && info.ok !== false) {
-              delete sessionExpiredMap[adapter15.id];
-            } else if (info && isSessionExpiredError(info)) {
-              sessionExpiredMap[adapter15.id] = true;
-            }
-            if (info && info.insecureHttp) {
-              const warn = `${adapter15.name}: Connected over unencrypted http://. Use https:// for security.`;
-              if (!collectedWarnings.includes(warn)) {
-                collectedWarnings.push(warn);
-              }
-            }
-            results.push({
-              adapter: adapter15.name,
-              id: adapter15.id,
-              emptyHint: adapter15.emptyHint || "",
-              ...info
-            });
-          } catch (err) {
-            if (isAbortError3(err)) {
-              if (!suppressFeedback) {
-                uiState.statusText = "Connection test cancelled.";
-                uiState.statusLevel = "warning";
-              }
-              return { ok: false, aborted: true, error: "Connection test cancelled." };
-            }
-            if (isSessionExpiredError(err)) {
-              sessionExpiredMap[adapter15.id] = true;
-            }
-            const msg2 = err && err.message ? formatErrorWithCorsHint(err, adapterUrl) : isSessionExpiredError(err) ? getSessionExpiredFallbackMsg(adapter15) : formatErrorWithCorsHint(err, adapterUrl);
-            results.push({
-              adapter: adapter15.name,
-              id: adapter15.id,
-              ok: false,
-              code: err && err.code ? err.code : void 0,
-              error: msg2
-            });
-          }
-        }
-        if (graphEpoch !== myEpoch) {
-          return { ok: false, aborted: true, error: "Graph changed during connection test." };
-        }
-        const succeeded = results.filter((r) => r.ok);
-        const failed = results.filter((r) => !r.ok);
-        const totalEntries = succeeded.reduce((sum, r) => sum + (Number(r.entryCount) || 0), 0);
-        const perAdapterSummary = results.map((r) => {
-          if (!r.ok) return `${r.adapter}: failed (${r.error})`;
-          return `${r.adapter}: ${r.entryCount} highlight${r.entryCount === 1 ? "" : "s"}/note${r.entryCount === 1 ? "" : "s"} across ${r.bookCount} book${r.bookCount === 1 ? "" : "s"}`;
-        });
-        if (succeeded.length === 0) {
-          if (!suppressFeedback) {
-            const msg2 = failed[0] ? failed[0].error : "Connection failed.";
-            uiState.errors = failed.map((r) => `${r.adapter}: ${r.error}`);
-            uiState.statusText = "Connection failed.";
-            uiState.statusLevel = "error";
-            uiState.lastSummary = perAdapterSummary.join(" \xB7 ");
-            await notify(`Reading Sync connection failed: ${msg2}`, "error", notifyOpts);
-          }
-          return results;
-        }
-        if (suppressFeedback && failed.length > 0) {
-          return results;
-        }
-        uiState.errors = failed.map((r) => `${r.adapter}: ${r.error}`);
-        if (suppressFeedback) {
-          uiState.warnings = collectedWarnings;
-        }
-        const hasWarnings = failed.length > 0 || uiState.warnings.length > 0;
-        const connectedNames = succeeded.map((r) => r.adapter).join(", ");
-        const msg = succeeded.length === 1 && failed.length === 0 ? `Connected to ${succeeded[0].adapter} \u2014 found ${succeeded[0].entryCount} highlight${succeeded[0].entryCount === 1 ? "" : "s"}/note${succeeded[0].entryCount === 1 ? "" : "s"} across ${succeeded[0].bookCount} book${succeeded[0].bookCount === 1 ? "" : "s"}.` : `Connected to ${connectedNames} (${succeeded.length}/${results.length} succeeded).`;
-        uiState.statusText = msg;
-        uiState.statusLevel = hasWarnings ? "warning" : totalEntries === 0 ? "info" : "success";
-        uiState.lastSummary = totalEntries === 0 && failed.length === 0 ? getRemoteEmptyHint(succeeded) : `${perAdapterSummary.join(" \xB7 ")} \xB7 Checked at ${(/* @__PURE__ */ new Date()).toLocaleTimeString()}`;
-        if (!suppressFeedback) {
-          await notify(
-            `Reading Sync: ${msg}${hasWarnings && failed.length > 0 ? " " + failed[0].error : ""}`,
-            hasWarnings ? "warning" : totalEntries === 0 ? "info" : "success",
-            notifyOpts
-          );
-        }
-        return results;
-      } catch (err) {
-        const msg = err && err.message ? err.message : String(err);
-        if (!suppressFeedback) {
-          uiState.statusText = isAbortError3(err) ? "Connection test cancelled." : "Connection failed.";
-          uiState.statusLevel = isAbortError3(err) ? "warning" : "error";
-          uiState.lastSummary = msg;
-          uiState.errors = isAbortError3(err) ? [] : [msg];
-          await notify(`Reading Sync connection failed: ${msg}`, isAbortError3(err) ? "warning" : "error", notifyOpts);
-        }
-        return { ok: false, error: msg };
-      } finally {
-        syncInProgress = false;
-        activeAbortController = null;
-        uiState.busy = false;
-        renderPanel();
-      }
-    }
-    async function runRemoteSync(opts = {}) {
-      const isSilent = Boolean(opts && opts.silent);
-      const isDryRun = Boolean(opts && opts.dryRun);
-      const isFullResync = Boolean(opts && opts.fullResync);
-      const providedPrefetchedState = opts && opts.prefetchedState && typeof opts.prefetchedState === "object" ? opts.prefetchedState : null;
-      const hasExplicitSelectedIds = Boolean(opts && Array.isArray(opts.selectedBookIds));
-      const explicitSelectedIds = hasExplicitSelectedIds ? opts.selectedBookIds : null;
-      const targetAdapterId = opts && opts.adapterId ? String(opts.adapterId) : "";
-      const notifyOpts = { fromPanel: Boolean(opts && opts.fromPanel), forceToast: Boolean(opts && opts.forceToast) };
-      if (isSilent) {
-        const allowed = await checkTargetGraphGuard(true);
-        if (!allowed) return null;
-      }
-      if (syncInProgress) {
-        if (!isSilent) await notify("Reading Sync is already running.", "info", notifyOpts);
-        return null;
-      }
-      if (needsLegacyGrimmoryMigration()) {
-        syncInProgress = true;
+        if (panelController) panelController.renderPanel();
         try {
-          await maybeMigrateLegacyGrimmoryPassword();
-        } finally {
-          syncInProgress = false;
-        }
-      }
-      const settings = getSettings();
-      let remotes = registry.getRemoteAdapters().filter((a) => Boolean(a.isConfigured(settings, getAuthSession(a.id))));
-      if (targetAdapterId) {
-        remotes = remotes.filter((a) => a.id === targetAdapterId);
-      }
-      if (remotes.length === 0) {
-        uiState.statusText = "Connect a library server on the Library Server tab first.";
-        uiState.statusLevel = "warning";
-        renderPanel();
-        if (!isSilent) {
-          await notify("Reading Sync: please configure a remote source first.", "warning", notifyOpts);
-        }
-        return null;
-      }
-      const myEpoch = graphEpoch;
-      const controller = createAbortControllerSafe();
-      activeAbortController = controller;
-      const shouldAbort = () => graphEpoch !== myEpoch || Boolean(controller && controller.signal.aborted);
-      if (isDryRun || !providedPrefetchedState) {
-        clearPendingPreviewCache();
-      }
-      syncInProgress = true;
-      uiState.busy = true;
-      uiState.warnings = mergeStorageWarnings(collectInsecureHttpWarnings(settings, remotes));
-      uiState.errors = [];
-      uiState.statusLevel = "info";
-      uiState.statusText = (isDryRun ? "Previewing sync from " : isFullResync ? "Running full resync from " : "Syncing from ") + remotes.map((r) => r.name).join(", ") + "\u2026";
-      renderPanel();
-      const combined = {
-        dryRun: isDryRun,
-        booksProcessed: 0,
-        added: 0,
-        updated: 0,
-        unchanged: 0,
-        skippedLocalEdit: 0,
-        skippedDeleted: 0,
-        syncedEntryIds: [],
-        createdBlocks: [],
-        createdBlocksTotal: 0,
-        fetchedEntries: 0,
-        aborted: false,
-        syncedBooks: [],
-        sampleNotes: [],
-        schemaReport: null,
-        warnings: [...uiState.warnings],
-        errors: []
-      };
-      const pendingCursors = {};
-      const onProgress = createProgressHandler(isDryRun ? "Previewing" : "Syncing");
-      let succeededAdapters = 0;
-      let cachedDryRunPrefetch = null;
-      const ignoredBookIds = Array.from(getIgnoredBookIdSet());
-      const tombstoneIds = getTombstoneSetForSettings(settings);
-      try {
-        for (const adapter15 of remotes) {
-          if (shouldAbort()) {
-            combined.aborted = true;
-            break;
-          }
-          const adapterSession = getAuthSession(adapter15.id);
-          const adapterUrl = adapterSession && adapterSession.baseUrl || settings && settings[`${adapter15.id}Url`] || "";
-          try {
-            updateStatusInPlace(
-              `${isDryRun ? "Fetching preview from" : "Fetching from"} ${adapter15.name}\u2026`,
-              "info"
-            );
-            const existingCursor = !isFullResync && adapterCursors[adapter15.id] ? adapterCursors[adapter15.id] : void 0;
-            const fetchResult = await adapter15.fetch({
-              settings,
-              session: adapterSession,
-              onSessionUpdated: (next) => updateAuthSessionTokens(adapter15.id, next),
-              fetchFn,
-              logger: console,
-              signal: controller ? controller.signal : void 0,
-              cursor: existingCursor,
-              since: existingCursor,
-              returnEnvelope: true,
-              fullResync: isFullResync
-            });
-            if (shouldAbort()) {
-              combined.aborted = true;
-              break;
-            }
-            delete sessionExpiredMap[adapter15.id];
-            let payloads;
-            let nextCursor = null;
-            let envelopeWarnings = [];
-            if (Array.isArray(fetchResult)) {
-              payloads = fetchResult;
-            } else if (fetchResult && typeof fetchResult === "object") {
-              payloads = Array.isArray(fetchResult.payloads) ? fetchResult.payloads : [];
-              if (typeof fetchResult.nextCursor === "string" && fetchResult.nextCursor.trim()) {
-                nextCursor = fetchResult.nextCursor.trim();
-              }
-              if (Array.isArray(fetchResult.warnings)) {
-                envelopeWarnings = fetchResult.warnings;
-              }
-            } else {
-              payloads = [];
-            }
-            for (let i = 0; i < envelopeWarnings.length; i++) {
-              const w = String(envelopeWarnings[i] || "").trim();
-              if (w && !combined.warnings.includes(w)) {
-                combined.warnings.push(w);
-              }
-            }
-            for (let i = 0; i < payloads.length; i++) {
-              const p = payloads[i];
-              combined.fetchedEntries += Array.isArray(p && p.entries) ? p.entries.length : 0;
-            }
-            const stats = await engine.syncPayloads(api, payloads, settings, {
-              dryRun: isDryRun,
-              shouldAbort,
-              onProgress,
-              selectedBookIds: !isDryRun && hasExplicitSelectedIds ? explicitSelectedIds : void 0,
-              ignoredBookIds: ignoredBookIds.length > 0 ? ignoredBookIds : void 0,
-              tombstoneSyncIds: tombstoneIds || void 0,
-              prefetchedState: !isDryRun && remotes.length === 1 && providedPrefetchedState ? providedPrefetchedState : void 0
-            });
-            succeededAdapters++;
-            if (isDryRun && remotes.length === 1 && stats && stats.prefetchedState) {
-              cachedDryRunPrefetch = stats.prefetchedState;
-            }
-            combined.booksProcessed += stats.booksProcessed || 0;
-            combined.added += stats.added || 0;
-            combined.updated += stats.updated || 0;
-            combined.unchanged += stats.unchanged || 0;
-            combined.skippedLocalEdit += stats.skippedLocalEdit || 0;
-            combined.skippedDeleted += stats.skippedDeleted || 0;
-            if (Array.isArray(stats.syncedEntryIds) && stats.syncedEntryIds.length > 0) {
-              appendAll(combined.syncedEntryIds, stats.syncedEntryIds);
-            }
-            if (Array.isArray(stats.createdBlocks) && stats.createdBlocks.length > 0) {
-              const remaining = MAX_CREATED_BLOCKS2 - combined.createdBlocks.length;
-              if (remaining > 0) {
-                const limit = Math.min(remaining, stats.createdBlocks.length);
-                for (let i = 0; i < limit; i++) {
-                  combined.createdBlocks.push(stats.createdBlocks[i]);
-                }
-              }
-            }
-            if (Number.isFinite(Number(stats.createdBlocksTotal)) && Number(stats.createdBlocksTotal) > 0) {
-              combined.createdBlocksTotal += Number(stats.createdBlocksTotal);
-            } else if (Array.isArray(stats.createdBlocks)) {
-              combined.createdBlocksTotal += stats.createdBlocks.length;
-            }
-            if (stats.aborted) combined.aborted = true;
-            if (stats.schemaReport && !combined.schemaReport) {
-              combined.schemaReport = stats.schemaReport;
-            }
-            if (Array.isArray(stats.syncedBooks) && stats.syncedBooks.length > 0) {
-              appendAll(combined.syncedBooks, stats.syncedBooks);
-            }
-            if (Array.isArray(stats.sampleNotes) && stats.sampleNotes.length > 0 && combined.sampleNotes.length < 3) {
-              appendAll(combined.sampleNotes, stats.sampleNotes.slice(0, 3 - combined.sampleNotes.length));
-            }
-            if (Array.isArray(stats.warnings)) {
-              for (const w of stats.warnings) {
-                if (!combined.warnings.includes(w)) combined.warnings.push(w);
-              }
-            }
-            const adapterHadErrors = Array.isArray(stats.errors) && stats.errors.length > 0;
-            if (adapterHadErrors) {
-              appendAll(combined.errors, stats.errors);
-            } else if (!isDryRun && !stats.aborted && nextCursor) {
-              let allNonIgnoredSelected = true;
-              if (hasExplicitSelectedIds) {
-                const selectedSet = new Set(
-                  explicitSelectedIds.map((id) => normalizeBookId(id)).filter(Boolean)
-                );
-                const ignoredSet = new Set(ignoredBookIds);
-                for (const p of payloads || []) {
-                  const extId = normalizeBookId(p && p.book && p.book.externalBookId);
-                  if (!extId || ignoredSet.has(extId)) continue;
-                  if (!selectedSet.has(extId)) {
-                    allNonIgnoredSelected = false;
-                    break;
-                  }
-                }
-              }
-              if (allNonIgnoredSelected) {
-                pendingCursors[adapter15.id] = nextCursor;
-              }
-            }
-          } catch (err) {
-            if (isAbortError3(err) || shouldAbort()) {
-              combined.aborted = true;
-              break;
-            }
-            if (isSessionExpiredError(err)) {
-              sessionExpiredMap[adapter15.id] = true;
-            }
-            combined.errors.push(
-              `${adapter15.name}: ${err && err.message ? formatErrorWithCorsHint(err, adapterUrl) : isSessionExpiredError(err) ? getSessionExpiredFallbackMsg(adapter15) : formatErrorWithCorsHint(err, adapterUrl)}`
-            );
-          }
-        }
-        if (graphEpoch !== myEpoch) {
-          combined.aborted = true;
-          clearPendingPreviewCache();
-          uiState.statusText = "Sync cancelled because the graph changed.";
-          uiState.statusLevel = "warning";
-          return combined;
-        }
-        uiState.warnings = mergeStorageWarnings(combined.warnings);
-        uiState.errors = combined.errors;
-        if (combined.aborted) {
-          clearPendingPreviewCache();
-          uiState.statusText = "Sync cancelled.";
-          uiState.statusLevel = "warning";
-          if (!isSilent) await notify("Reading Sync cancelled.", "warning", notifyOpts);
-          return combined;
-        }
-        if (isDryRun) {
-          pendingFilePayloads = null;
-          if (succeededAdapters === 0 && combined.errors.length > 0) {
-            clearPendingPreviewCache();
-            uiState.preview = null;
-            selectedBookIds = /* @__PURE__ */ new Set();
-            uiState.statusText = "Preview failed.";
-            uiState.statusLevel = "error";
-            uiState.lastSummary = combined.errors[0];
-            if (!isSilent) {
-              await notify(`Reading Sync preview failed: ${combined.errors[0]}`, "error", notifyOpts);
-            }
-            return combined;
-          }
-          if (cachedDryRunPrefetch) {
-            pendingPreviewCache = {
-              prefetchedState: cachedDryRunPrefetch,
-              graphEpoch: myEpoch,
-              settingsHash: computeSettingsHash(settings),
-              sourceType: "remote",
-              adapterId: targetAdapterId || remotes[0] && remotes[0].id || ""
-            };
-          }
-          if (combined.fetchedEntries === 0) {
-            const hint = getRemoteEmptyHint(remotes);
-            if (combined.booksProcessed === 0) {
-              combined.schemaReport = await resolveEmptySchemaReport(settings);
-            }
-            const remoteSourceLabel2 = remotes.map((r) => `${r.name} Server`).join(", ");
-            uiState.lastSummary = hint;
-            uiState.preview = buildPreviewState(combined, {
-              sourceType: "remote",
-              sourceLabel: remoteSourceLabel2,
-              adapterId: targetAdapterId || void 0,
-              emptyHint: hint
-            });
-            uiState.statusText = "Preview ready \u2014 0 highlights/notes found on server.";
-            uiState.statusLevel = combined.errors.length > 0 || combined.warnings.length > 0 ? "warning" : "info";
-            if (!isSilent) {
-              await notify(`Reading Sync: ${uiState.statusText} ${hint}`, uiState.statusLevel, notifyOpts);
-            }
-            return combined;
-          }
-          const remoteSourceLabel = remotes.map((r) => `${r.name} Server`).join(", ");
-          uiState.preview = buildPreviewState(combined, {
-            sourceType: "remote",
-            sourceLabel: remoteSourceLabel,
-            adapterId: targetAdapterId || void 0
-          });
-          uiState.statusText = `Preview ready \u2014 ${combined.added} new, ${combined.updated} updated across ${combined.booksProcessed} book${combined.booksProcessed === 1 ? "" : "s"}.`;
-          uiState.statusLevel = combined.errors.length > 0 || combined.warnings.length > 0 ? "warning" : "info";
-          if (!isSilent) {
-            await notify(`Reading Sync: ${uiState.statusText}`, uiState.statusLevel, notifyOpts);
-          }
-          return combined;
-        }
-        uiState.preview = null;
-        pendingFilePayloads = null;
-        clearPendingPreviewCache();
-        selectedBookIds = /* @__PURE__ */ new Set();
-        if (succeededAdapters === 0 && combined.errors.length > 0) {
-          if (isSilent) {
-            autoSyncConsecutiveFailures++;
-            autoSyncSkipTicksRemaining = Math.min(
-              MAX_BACKOFF_MULTIPLIER,
-              Math.pow(2, autoSyncConsecutiveFailures - 1)
-            );
-          }
-        } else if (succeededAdapters > 0 && combined.errors.length === 0) {
-          autoSyncConsecutiveFailures = 0;
-          autoSyncSkipTicksRemaining = 0;
-        }
-        const cursorKeys = Object.keys(pendingCursors);
-        if (cursorKeys.length > 0) {
-          for (const key of cursorKeys) {
-            adapterCursors[key] = pendingCursors[key];
-          }
-          uiState.hasCursor = hasAnyCursor();
-        }
-        if (recordTombstones(combined.syncedEntryIds)) {
-          saveTombstones();
-        }
-        const manifest = buildHistoryManifest(combined);
-        const sourceLabel = remotes.map((r) => r.name).join(", ");
-        recordSyncHistory({
-          source: sourceLabel,
-          added: combined.added,
-          updated: combined.updated,
-          unchanged: combined.unchanged,
-          skippedLocalEdit: combined.skippedLocalEdit,
-          skippedDeleted: combined.skippedDeleted,
-          bookCount: combined.booksProcessed,
-          ok: combined.errors.length === 0,
-          error: combined.errors.length > 0 ? combined.errors[0] : void 0,
-          ...manifest || {}
-        });
-        if (combined.errors.length === 0 && combined.fetchedEntries === 0) {
-          const hint = getRemoteEmptyHint(remotes);
-          uiState.statusText = "Connected \u2014 0 highlights/notes found on server.";
-          uiState.statusLevel = combined.warnings.length > 0 ? "warning" : "info";
-          uiState.lastSummary = hint;
-          if (!isSilent && succeededAdapters > 0) {
-            hasCompletedManualSync = true;
-          }
-          savePersistedState();
-          combined.warnings = mergeStorageWarnings(combined.warnings);
-          uiState.warnings = combined.warnings;
-          if (!isSilent) {
-            await notify(
-              `Reading Sync: Connected to ${sourceLabel}, but found 0 highlights/notes on the server. ${hint}`,
-              uiState.statusLevel,
-              notifyOpts
-            );
-          }
-          return combined;
-        }
-        const timeStr = (/* @__PURE__ */ new Date()).toLocaleTimeString();
-        const summary = formatStats("Synced", combined);
-        const bookTitlesHint = formatBookTitlesHint(combined.syncedBooks, 3);
-        const toastDetails = combined.added > 0 || combined.updated > 0 ? `${combined.added > 0 ? `${combined.added} new` : ""}${combined.added > 0 && combined.updated > 0 ? ", " : ""}${combined.updated > 0 ? `${combined.updated} updated` : ""}${bookTitlesHint ? ` in ${bookTitlesHint}` : ""}` : summary;
-        uiState.lastSyncedAt = timeStr;
-        uiState.lastSummary = combined.errors.length > 0 ? `${summary} \u2014 ${combined.errors[0]}` : `${summary} \xB7 ${timeStr}`;
-        if (!isSilent && succeededAdapters > 0 && combined.errors.length === 0) {
-          hasCompletedManualSync = true;
-        }
-        recordSyncedBooks(combined.syncedBooks);
-        savePersistedState();
-        combined.warnings = mergeStorageWarnings(combined.warnings);
-        uiState.warnings = combined.warnings;
-        if (combined.errors.length > 0) {
-          uiState.statusText = "Completed with warnings.";
-          uiState.statusLevel = "warning";
-          await notify(`Reading Sync: ${summary}. ${combined.errors[0]}`, "warning", notifyOpts);
-        } else {
-          uiState.statusText = "Sync complete.";
-          uiState.statusLevel = uiState.warnings.length > 0 ? "warning" : "success";
-          if (!isSilent || combined.added > 0 || combined.updated > 0) {
-            await notify(`Reading Sync \u2014 ${toastDetails}`, uiState.statusLevel, notifyOpts);
-          }
-        }
-        return combined;
-      } finally {
-        syncInProgress = false;
-        activeAbortController = null;
-        uiState.busy = false;
-        renderPanel();
-      }
-    }
-    async function commitFilePayloads(pending, opts = {}) {
-      const notifyOpts = { fromPanel: Boolean(opts && opts.fromPanel), forceToast: Boolean(opts && opts.forceToast) };
-      const hasExplicitSelectedIds = Boolean(opts && Array.isArray(opts.selectedBookIds));
-      const explicitSelectedIds = hasExplicitSelectedIds ? opts.selectedBookIds : null;
-      const providedPrefetchedState = opts && opts.prefetchedState && typeof opts.prefetchedState === "object" ? opts.prefetchedState : null;
-      if (syncInProgress) {
-        await notify("Reading Sync is already running.", "info", notifyOpts);
-        return null;
-      }
-      const myEpoch = graphEpoch;
-      const controller = createAbortControllerSafe();
-      activeAbortController = controller;
-      const shouldAbort = () => graphEpoch !== myEpoch || Boolean(controller && controller.signal.aborted);
-      syncInProgress = true;
-      uiState.busy = true;
-      uiState.warnings = mergeStorageWarnings([]);
-      uiState.errors = [];
-      uiState.statusLevel = "info";
-      uiState.statusText = `Importing ${pending.adapterName}\u2026`;
-      renderPanel();
-      const settings = getSettings();
-      const ignoredBookIds = Array.from(getIgnoredBookIdSet());
-      const tombstoneIds = getTombstoneSetForSettings(settings);
-      const onProgress = createProgressHandler("Importing");
-      try {
-        const stats = await engine.syncPayloads(api, pending.payloads, settings, {
-          dryRun: false,
-          shouldAbort,
-          onProgress,
-          selectedBookIds: hasExplicitSelectedIds ? explicitSelectedIds : void 0,
-          ignoredBookIds: ignoredBookIds.length > 0 ? ignoredBookIds : void 0,
-          tombstoneSyncIds: tombstoneIds || void 0,
-          prefetchedState: providedPrefetchedState || void 0
-        });
-        const allErrors = [...pending.fileErrors || [], ...stats.errors || []];
-        stats.errors = allErrors;
-        uiState.warnings = mergeStorageWarnings(stats.warnings || []);
-        uiState.errors = allErrors;
-        if (stats.aborted || graphEpoch !== myEpoch) {
-          uiState.preview = null;
-          uiState.previewFilterQuery = "";
-          pendingFilePayloads = null;
-          clearPendingPreviewCache();
-          selectedBookIds = /* @__PURE__ */ new Set();
-          uiState.statusText = "Import cancelled.";
-          uiState.statusLevel = "warning";
-          return stats;
-        }
-        uiState.preview = null;
-        pendingFilePayloads = null;
-        clearPendingPreviewCache();
-        selectedBookIds = /* @__PURE__ */ new Set();
-        if (recordTombstones(stats.syncedEntryIds)) {
-          saveTombstones();
-        }
-        const manifest = buildHistoryManifest(stats);
-        recordSyncHistory({
-          source: pending.adapterName,
-          added: stats.added,
-          updated: stats.updated,
-          unchanged: stats.unchanged,
-          skippedLocalEdit: stats.skippedLocalEdit,
-          skippedDeleted: stats.skippedDeleted,
-          bookCount: stats.booksProcessed,
-          ok: allErrors.length === 0,
-          error: allErrors.length > 0 ? allErrors[0] : void 0,
-          ...manifest || {}
-        });
-        const timeStr = (/* @__PURE__ */ new Date()).toLocaleTimeString();
-        const summary = formatStats(`Imported ${pending.adapterName}`, stats);
-        const bookTitlesHint = formatBookTitlesHint(stats.syncedBooks, 3);
-        uiState.lastSyncedAt = timeStr;
-        uiState.lastSummary = `${summary} \xB7 ${timeStr}`;
-        uiState.statusText = allErrors.length > 0 ? "Import finished with warnings." : "Import complete.";
-        uiState.statusLevel = allErrors.length > 0 ? "warning" : "success";
-        if (allErrors.length === 0) {
-          hasCompletedManualSync = true;
-        }
-        recordSyncedBooks(stats.syncedBooks);
-        savePersistedState();
-        stats.warnings = mergeStorageWarnings(stats.warnings || []);
-        uiState.warnings = stats.warnings;
-        const toastMsg = stats.added > 0 && bookTitlesHint ? `Reading Sync \u2014 Imported ${stats.added} new note${stats.added === 1 ? "" : "s"} in ${bookTitlesHint}` : `Reading Sync \u2014 ${summary}`;
-        await notify(toastMsg, allErrors.length > 0 ? "warning" : "success", notifyOpts);
-        return stats;
-      } catch (err) {
-        const msg = err && err.message ? err.message : String(err);
-        recordSyncHistory({
-          source: pending.adapterName,
-          added: 0,
-          updated: 0,
-          unchanged: 0,
-          skippedLocalEdit: 0,
-          skippedDeleted: 0,
-          bookCount: 0,
-          ok: false,
-          error: msg
-        });
-        savePersistedState();
-        uiState.statusText = "Import failed.";
-        uiState.statusLevel = "error";
-        uiState.lastSummary = msg;
-        uiState.errors = [msg];
-        await notify(`Reading Sync import failed: ${msg}`, "error", notifyOpts);
-        throw err;
-      } finally {
-        syncInProgress = false;
-        activeAbortController = null;
-        uiState.busy = false;
-        renderPanel();
-      }
-    }
-    async function confirmPendingPreview(opts = {}) {
-      const hasPreviewBooks = Boolean(
-        uiState.preview && Array.isArray(uiState.preview.syncedBooks) && uiState.preview.syncedBooks.length > 0
-      );
-      const chosenIds = hasPreviewBooks ? Array.from(selectedBookIds) : void 0;
-      if (hasPreviewBooks && chosenIds.length === 0) {
-        uiState.statusText = "No books selected to sync.";
-        uiState.statusLevel = "warning";
-        renderPanel();
-        return null;
-      }
-      const sourceType = uiState.preview && uiState.preview.sourceType === "file" ? "file" : "remote";
-      const currentSettingsHash = computeSettingsHash(getSettings());
-      let reusablePrefetch = null;
-      if (pendingPreviewCache && pendingPreviewCache.graphEpoch === graphEpoch && pendingPreviewCache.settingsHash === currentSettingsHash && pendingPreviewCache.sourceType === sourceType) {
-        reusablePrefetch = pendingPreviewCache.prefetchedState;
-      }
-      clearPendingPreviewCache();
-      if (sourceType === "file" && pendingFilePayloads) {
-        return commitFilePayloads(pendingFilePayloads, {
-          ...opts,
-          selectedBookIds: chosenIds,
-          prefetchedState: reusablePrefetch || void 0
-        });
-      }
-      const previewAdapterId = uiState.preview && uiState.preview.adapterId ? String(uiState.preview.adapterId) : void 0;
-      pendingFilePayloads = null;
-      return runRemoteSync({
-        silent: false,
-        dryRun: false,
-        adapterId: previewAdapterId,
-        selectedBookIds: chosenIds,
-        prefetchedState: reusablePrefetch || void 0,
-        fromPanel: Boolean(opts && opts.fromPanel),
-        forceToast: Boolean(opts && opts.forceToast)
-      });
-    }
-    async function autoDetectAndImportFiles(files, opts = {}) {
-      const isDryRun = Boolean(opts && opts.dryRun === true);
-      const notifyOpts = { fromPanel: Boolean(opts && opts.fromPanel), forceToast: Boolean(opts && opts.forceToast) };
-      if (syncInProgress) {
-        await notify("Reading Sync is already running.", "info", notifyOpts);
-        return null;
-      }
-      const fileList = Array.from(files || []).filter(Boolean);
-      if (fileList.length === 0) return null;
-      pendingFilePayloads = null;
-      clearPendingPreviewCache();
-      uiState.preview = null;
-      selectedBookIds = /* @__PURE__ */ new Set();
-      const declaredBatchBytes = fileList.reduce(
-        (sum, f) => sum + (f && typeof f.size === "number" && f.size > 0 ? f.size : 0),
-        0
-      );
-      if (declaredBatchBytes > MAX_IMPORT_BATCH_BYTES) {
-        const msg = `Selected files total ${(declaredBatchBytes / (1024 * 1024)).toFixed(1)} MB, which exceeds the 50 MB per-batch import limit. Please import them in smaller batches.`;
-        uiState.errors = [msg];
-        uiState.statusText = "Import failed.";
-        uiState.statusLevel = "error";
-        uiState.lastSummary = msg;
-        renderPanel();
-        await notify(`Reading Sync import failed: ${msg}`, "error", notifyOpts);
-        return {
-          booksProcessed: 0,
-          added: 0,
-          updated: 0,
-          unchanged: 0,
-          skippedLocalEdit: 0,
-          skippedDeleted: 0,
-          errors: [msg]
-        };
-      }
-      const myEpoch = graphEpoch;
-      const controller = createAbortControllerSafe();
-      activeAbortController = controller;
-      const shouldAbort = () => graphEpoch !== myEpoch || Boolean(controller && controller.signal.aborted);
-      syncInProgress = true;
-      uiState.busy = true;
-      uiState.warnings = mergeStorageWarnings([]);
-      uiState.errors = [];
-      uiState.statusLevel = "info";
-      uiState.statusText = fileList.length === 1 ? `${isDryRun ? "Detecting format of" : "Importing"} ${fileList[0].name || "file"}\u2026` : `${isDryRun ? "Detecting formats of" : "Importing"} ${fileList.length} files\u2026`;
-      renderPanel();
-      const settings = getSettings();
-      const ignoredBookIds = Array.from(getIgnoredBookIdSet());
-      const tombstoneIds = getTombstoneSetForSettings(settings);
-      const orderedAdapters = getOrderedFileAdapters2(registry);
-      const grouped = /* @__PURE__ */ new Map();
-      const combinedPayloads = [];
-      const errors = [];
-      let totalReadBytes = 0;
-      const onProgress = createProgressHandler(isDryRun ? "Previewing" : "Importing");
-      try {
-        for (let i = 0; i < fileList.length; i++) {
-          const file = fileList[i];
-          if (shouldAbort()) break;
-          const fileName = String(file && file.name || "import.txt");
-          updateStatusInPlace(
-            `Checking ${fileName} (${i + 1}/${fileList.length})\u2026`,
-            "info"
-          );
-          try {
-            const size = file && typeof file.size === "number" ? file.size : 0;
-            if (size > MAX_IMPORT_FILE_BYTES) {
-              throw new Error(
-                `File is too large (${(size / (1024 * 1024)).toFixed(1)} MB). Maximum allowed size is 25 MB.`
-              );
-            }
-            if (!file || typeof file.text !== "function") {
-              throw new Error("Could not read file contents.");
-            }
-            const fileText = await file.text();
-            const fileBytesCount = getUtf8ByteLength(fileText);
-            if (fileBytesCount > MAX_IMPORT_FILE_BYTES) {
-              throw new Error("File contents exceed the 25 MB safety limit.");
-            }
-            totalReadBytes += fileBytesCount;
-            if (totalReadBytes > MAX_IMPORT_BATCH_BYTES) {
-              throw new Error(
-                "Selected files exceed the 50 MB per-batch import limit. Please import them in smaller batches."
-              );
-            }
-            const matchedAdapter = orderedAdapters.find(
-              (a) => a && typeof a.canHandleFile === "function" && a.canHandleFile(fileName, fileText)
-            );
-            if (!matchedAdapter) {
-              throw new Error(
-                `Could not recognize this file format. Supported apps: ${formatSupportedAppsList()}. You can also choose the app manually from the dropdown.`
-              );
-            }
-            let fileBytes;
-            if (matchedAdapter.readAsBinary === true && typeof file.arrayBuffer === "function") {
-              const buf = await file.arrayBuffer();
-              if (buf && buf.byteLength > MAX_IMPORT_FILE_BYTES) {
-                throw new Error("Binary file contents exceed the 25 MB safety limit.");
-              }
-              fileBytes = new Uint8Array(buf);
-            }
-            if (!grouped.has(matchedAdapter.id)) {
-              grouped.set(matchedAdapter.id, { adapter: matchedAdapter, items: [] });
-            }
-            grouped.get(matchedAdapter.id).items.push({ fileName, fileText, fileBytes });
-          } catch (fileErr) {
-            errors.push(`${fileName}: ${fileErr && fileErr.message ? fileErr.message : String(fileErr)}`);
-          }
-        }
-        const matchedAdapterNames = [];
-        for (const { adapter: adapter15, items } of grouped.values()) {
-          if (shouldAbort()) break;
-          matchedAdapterNames.push(adapter15.name || adapter15.id);
-          for (const item of items) {
-            if (shouldAbort()) break;
-            try {
-              const payloads = await adapter15.fetch({
-                settings,
-                fileName: item.fileName,
-                fileText: item.fileText,
-                fileBytes: item.fileBytes,
-                logger: console
-              });
-              if (Array.isArray(payloads)) {
-                appendAll(combinedPayloads, payloads);
-              }
-            } catch (parseErr) {
-              errors.push(
-                `${item.fileName}: ${parseErr && parseErr.message ? parseErr.message : String(parseErr)}`
-              );
-            }
-          }
-        }
-        if (shouldAbort()) {
-          pendingFilePayloads = null;
-          clearPendingPreviewCache();
-          uiState.preview = null;
-          selectedBookIds = /* @__PURE__ */ new Set();
-          uiState.statusText = "Import cancelled.";
-          uiState.statusLevel = "warning";
-          return {
-            booksProcessed: 0,
-            added: 0,
-            updated: 0,
-            unchanged: 0,
-            skippedLocalEdit: 0,
-            skippedDeleted: 0,
-            aborted: true,
-            errors
-          };
-        }
-        if (combinedPayloads.length === 0) {
-          pendingFilePayloads = null;
-          clearPendingPreviewCache();
-          uiState.preview = null;
-          selectedBookIds = /* @__PURE__ */ new Set();
-          uiState.errors = errors;
-          if (errors.length > 0) {
-            uiState.statusText = "Import failed.";
-            uiState.statusLevel = "error";
-            uiState.lastSummary = errors[0];
-            await notify(`Reading Sync import failed: ${errors[0]}`, "error", notifyOpts);
-          } else {
-            uiState.statusText = "No highlights or notes found in selected file(s).";
-            uiState.statusLevel = "info";
-            uiState.lastSummary = fileList.map((f) => f.name).filter(Boolean).join(", ");
-            await notify(`Reading Sync: no highlights or notes found in selected file(s).`, "info", notifyOpts);
-          }
-          return {
-            booksProcessed: 0,
-            added: 0,
-            updated: 0,
-            unchanged: 0,
-            skippedLocalEdit: 0,
-            skippedDeleted: 0,
-            errors
-          };
-        }
-        const adapterLabel = matchedAdapterNames.length > 0 ? matchedAdapterNames.join(", ") : "Auto-Detect Import";
-        const stats = await engine.syncPayloads(api, combinedPayloads, settings, {
-          dryRun: isDryRun,
-          shouldAbort,
-          onProgress,
-          ignoredBookIds: ignoredBookIds.length > 0 ? ignoredBookIds : void 0,
-          tombstoneSyncIds: tombstoneIds || void 0
-        });
-        const allErrors = [...errors, ...stats.errors || []];
-        stats.errors = allErrors;
-        uiState.warnings = mergeStorageWarnings(stats.warnings || []);
-        uiState.errors = allErrors;
-        if (stats.aborted) {
-          pendingFilePayloads = null;
-          clearPendingPreviewCache();
-          uiState.preview = null;
-          selectedBookIds = /* @__PURE__ */ new Set();
-          uiState.statusText = "Import cancelled.";
-          uiState.statusLevel = "warning";
-          return stats;
-        }
-        if (isDryRun) {
-          const firstFileName = fileList[0] && fileList[0].name ? String(fileList[0].name) : "";
-          const sourceLabel = fileList.length === 1 && firstFileName ? `${adapterLabel} (${firstFileName})` : `${adapterLabel} (${fileList.length} files)`;
-          const preview = buildPreviewState(stats, {
-            sourceType: "file",
-            sourceLabel,
-            adapterId: matchedAdapterNames.length === 1 ? Array.from(grouped.keys())[0] : "auto",
-            detectedAdapters: matchedAdapterNames,
-            errors: allErrors
-          });
-          pendingFilePayloads = preview.totalAdded + preview.totalUpdated > 0 ? {
-            adapterId: preview.adapterId,
-            adapterName: adapterLabel,
-            payloads: combinedPayloads,
-            fileErrors: errors
-          } : null;
-          if (pendingFilePayloads && stats && stats.prefetchedState) {
-            pendingPreviewCache = {
-              prefetchedState: stats.prefetchedState,
-              graphEpoch: myEpoch,
-              settingsHash: computeSettingsHash(settings),
-              sourceType: "file",
-              adapterId: preview.adapterId
-            };
-          }
-          uiState.preview = preview;
-          uiState.statusText = `Preview ready (${adapterLabel}) \u2014 ${stats.added} new, ${stats.updated} updated across ${stats.booksProcessed} book${stats.booksProcessed === 1 ? "" : "s"}.`;
-          uiState.statusLevel = allErrors.length > 0 || stats.warnings && stats.warnings.length > 0 ? "warning" : "info";
-          await notify(`Reading Sync: ${uiState.statusText}`, uiState.statusLevel, notifyOpts);
-          return preview;
-        }
-        pendingFilePayloads = null;
-        clearPendingPreviewCache();
-        uiState.preview = null;
-        selectedBookIds = /* @__PURE__ */ new Set();
-        if (recordTombstones(stats.syncedEntryIds)) {
-          saveTombstones();
-        }
-        const manifest = buildHistoryManifest(stats);
-        recordSyncHistory({
-          source: adapterLabel,
-          added: stats.added,
-          updated: stats.updated,
-          unchanged: stats.unchanged,
-          skippedLocalEdit: stats.skippedLocalEdit,
-          skippedDeleted: stats.skippedDeleted,
-          bookCount: stats.booksProcessed,
-          ok: allErrors.length === 0,
-          error: allErrors.length > 0 ? allErrors[0] : void 0,
-          ...manifest || {}
-        });
-        const timeStr = (/* @__PURE__ */ new Date()).toLocaleTimeString();
-        const summary = formatStats(`Imported ${adapterLabel}`, stats);
-        const bookTitlesHint = formatBookTitlesHint(stats.syncedBooks, 3);
-        uiState.lastSyncedAt = timeStr;
-        uiState.lastSummary = `${summary} \xB7 ${timeStr}`;
-        uiState.statusText = allErrors.length > 0 ? "Import finished with warnings." : "Import complete.";
-        uiState.statusLevel = allErrors.length > 0 ? "warning" : "success";
-        if (allErrors.length === 0) {
-          hasCompletedManualSync = true;
-        }
-        recordSyncedBooks(stats.syncedBooks);
-        savePersistedState();
-        stats.warnings = mergeStorageWarnings(stats.warnings || []);
-        uiState.warnings = stats.warnings;
-        const toastMsg = stats.added > 0 && bookTitlesHint ? `Reading Sync \u2014 Imported ${stats.added} new note${stats.added === 1 ? "" : "s"} in ${bookTitlesHint}` : `Reading Sync \u2014 ${summary}`;
-        await notify(toastMsg, allErrors.length > 0 ? "warning" : "success", notifyOpts);
-        return stats;
-      } catch (err) {
-        const msg = err && err.message ? err.message : String(err);
-        uiState.statusText = "Import failed.";
-        uiState.statusLevel = "error";
-        uiState.lastSummary = msg;
-        uiState.errors = [msg];
-        await notify(`Reading Sync import failed: ${msg}`, "error", notifyOpts);
-        throw err;
-      } finally {
-        syncInProgress = false;
-        activeAbortController = null;
-        uiState.busy = false;
-        renderPanel();
-      }
-    }
-    async function importFilesWithAdapter(adapterId, files, opts = {}) {
-      const isDryRun = Boolean(opts && opts.dryRun === true);
-      const notifyOpts = { fromPanel: Boolean(opts && opts.fromPanel), forceToast: Boolean(opts && opts.forceToast) };
-      if (syncInProgress) {
-        await notify("Reading Sync is already running.", "info", notifyOpts);
-        return null;
-      }
-      const adapter15 = registry.getAdapter(adapterId);
-      if (!adapter15) {
-        throw new Error(`Adapter not found: ${adapterId}`);
-      }
-      const fileList = Array.from(files || []).filter(Boolean);
-      if (fileList.length === 0) return null;
-      pendingFilePayloads = null;
-      clearPendingPreviewCache();
-      uiState.preview = null;
-      selectedBookIds = /* @__PURE__ */ new Set();
-      const declaredBatchBytes = fileList.reduce(
-        (sum, f) => sum + (f && typeof f.size === "number" && f.size > 0 ? f.size : 0),
-        0
-      );
-      if (declaredBatchBytes > MAX_IMPORT_BATCH_BYTES) {
-        const msg = `Selected files total ${(declaredBatchBytes / (1024 * 1024)).toFixed(1)} MB, which exceeds the 50 MB per-batch import limit. Please import them in smaller batches.`;
-        uiState.errors = [msg];
-        uiState.statusText = "Import failed.";
-        uiState.statusLevel = "error";
-        uiState.lastSummary = msg;
-        renderPanel();
-        await notify(`Reading Sync import failed: ${msg}`, "error", notifyOpts);
-        return {
-          booksProcessed: 0,
-          added: 0,
-          updated: 0,
-          unchanged: 0,
-          skippedLocalEdit: 0,
-          skippedDeleted: 0,
-          errors: [msg]
-        };
-      }
-      const myEpoch = graphEpoch;
-      const controller = createAbortControllerSafe();
-      activeAbortController = controller;
-      const shouldAbort = () => graphEpoch !== myEpoch || Boolean(controller && controller.signal.aborted);
-      syncInProgress = true;
-      uiState.busy = true;
-      uiState.warnings = mergeStorageWarnings([]);
-      uiState.errors = [];
-      uiState.statusLevel = "info";
-      uiState.statusText = fileList.length === 1 ? `${isDryRun ? "Previewing" : "Importing"} ${fileList[0].name || "file"}\u2026` : `${isDryRun ? "Previewing" : "Importing"} ${fileList.length} files\u2026`;
-      renderPanel();
-      const settings = getSettings();
-      const ignoredBookIds = Array.from(getIgnoredBookIdSet());
-      const tombstoneIds = getTombstoneSetForSettings(settings);
-      const combinedPayloads = [];
-      const errors = [];
-      let totalReadBytes = 0;
-      const onProgress = createProgressHandler(isDryRun ? "Previewing" : "Importing");
-      try {
-        for (let i = 0; i < fileList.length; i++) {
-          const file = fileList[i];
-          if (shouldAbort()) break;
-          const fileName = String(file && file.name || "import.json");
-          updateStatusInPlace(
-            `${isDryRun ? "Reading" : "Importing"} ${fileName} (${i + 1}/${fileList.length})\u2026`,
-            "info"
-          );
-          try {
-            const size = file && typeof file.size === "number" ? file.size : 0;
-            if (size > MAX_IMPORT_FILE_BYTES) {
-              throw new Error(
-                `File is too large (${(size / (1024 * 1024)).toFixed(1)} MB). Maximum allowed size is 25 MB.`
-              );
-            }
-            if (!file || typeof file.text !== "function") {
-              throw new Error("Could not read file contents.");
-            }
-            const fileText = await file.text();
-            const fileBytes = getUtf8ByteLength(fileText);
-            if (fileBytes > MAX_IMPORT_FILE_BYTES) {
-              throw new Error("File contents exceed the 25 MB safety limit.");
-            }
-            totalReadBytes += fileBytes;
-            if (totalReadBytes > MAX_IMPORT_BATCH_BYTES) {
-              throw new Error(
-                "Selected files exceed the 50 MB per-batch import limit. Please import them in smaller batches."
-              );
-            }
-            let binaryBytes;
-            if (adapter15.readAsBinary === true && typeof file.arrayBuffer === "function") {
-              const buf = await file.arrayBuffer();
-              if (buf && buf.byteLength > MAX_IMPORT_FILE_BYTES) {
-                throw new Error("Binary file contents exceed the 25 MB safety limit.");
-              }
-              binaryBytes = new Uint8Array(buf);
-            }
-            const payloads = await adapter15.fetch({
-              settings,
-              fileName,
-              fileText,
-              fileBytes: binaryBytes,
-              logger: console
-            });
-            if (Array.isArray(payloads)) {
-              appendAll(combinedPayloads, payloads);
-            }
-          } catch (fileErr) {
-            errors.push(`${fileName}: ${fileErr && fileErr.message ? fileErr.message : String(fileErr)}`);
-          }
-        }
-        if (shouldAbort()) {
-          pendingFilePayloads = null;
-          clearPendingPreviewCache();
-          uiState.preview = null;
-          selectedBookIds = /* @__PURE__ */ new Set();
-          uiState.statusText = "Import cancelled.";
-          uiState.statusLevel = "warning";
-          return {
-            booksProcessed: 0,
-            added: 0,
-            updated: 0,
-            unchanged: 0,
-            skippedLocalEdit: 0,
-            skippedDeleted: 0,
-            aborted: true,
-            errors
-          };
-        }
-        if (combinedPayloads.length === 0) {
-          pendingFilePayloads = null;
-          clearPendingPreviewCache();
-          uiState.preview = null;
-          selectedBookIds = /* @__PURE__ */ new Set();
-          uiState.errors = errors;
-          if (errors.length > 0) {
-            uiState.statusText = "Import failed.";
-            uiState.statusLevel = "error";
-            uiState.lastSummary = errors[0];
-            await notify(`Reading Sync import failed: ${errors[0]}`, "error", notifyOpts);
-          } else {
-            uiState.statusText = "No highlights or notes found in selected file(s).";
-            uiState.statusLevel = "info";
-            uiState.lastSummary = fileList.map((f) => f.name).filter(Boolean).join(", ");
-            await notify(`Reading Sync: no highlights or notes found in selected file(s).`, "info", notifyOpts);
-          }
-          return {
-            booksProcessed: 0,
-            added: 0,
-            updated: 0,
-            unchanged: 0,
-            skippedLocalEdit: 0,
-            skippedDeleted: 0,
-            errors
-          };
-        }
-        const stats = await engine.syncPayloads(api, combinedPayloads, settings, {
-          dryRun: isDryRun,
-          shouldAbort,
-          onProgress,
-          ignoredBookIds: ignoredBookIds.length > 0 ? ignoredBookIds : void 0,
-          tombstoneSyncIds: tombstoneIds || void 0
-        });
-        const allErrors = [...errors, ...stats.errors || []];
-        stats.errors = allErrors;
-        uiState.warnings = mergeStorageWarnings(stats.warnings || []);
-        uiState.errors = allErrors;
-        if (stats.aborted) {
-          pendingFilePayloads = null;
-          clearPendingPreviewCache();
-          uiState.preview = null;
-          selectedBookIds = /* @__PURE__ */ new Set();
-          uiState.statusText = "Import cancelled.";
-          uiState.statusLevel = "warning";
-          return stats;
-        }
-        if (isDryRun) {
-          const firstFileName = fileList[0] && fileList[0].name ? String(fileList[0].name) : "";
-          const sourceLabel = fileList.length === 1 && firstFileName ? `${adapter15.name} (${firstFileName})` : `${adapter15.name} (${fileList.length} files)`;
-          const preview = buildPreviewState(stats, {
-            sourceType: "file",
-            sourceLabel,
-            adapterId,
-            errors: allErrors
-          });
-          pendingFilePayloads = preview.totalAdded + preview.totalUpdated > 0 ? {
-            adapterId,
-            adapterName: adapter15.name,
-            payloads: combinedPayloads,
-            fileErrors: errors
-          } : null;
-          if (pendingFilePayloads && stats && stats.prefetchedState) {
-            pendingPreviewCache = {
-              prefetchedState: stats.prefetchedState,
-              graphEpoch: myEpoch,
-              settingsHash: computeSettingsHash(settings),
-              sourceType: "file",
-              adapterId
-            };
-          }
-          uiState.preview = preview;
-          uiState.statusText = `Preview ready \u2014 ${stats.added} new, ${stats.updated} updated across ${stats.booksProcessed} book${stats.booksProcessed === 1 ? "" : "s"}.`;
-          uiState.statusLevel = allErrors.length > 0 || stats.warnings && stats.warnings.length > 0 ? "warning" : "info";
-          await notify(`Reading Sync: ${uiState.statusText}`, uiState.statusLevel, notifyOpts);
-          return preview;
-        }
-        pendingFilePayloads = null;
-        clearPendingPreviewCache();
-        uiState.preview = null;
-        selectedBookIds = /* @__PURE__ */ new Set();
-        if (recordTombstones(stats.syncedEntryIds)) {
-          saveTombstones();
-        }
-        const manifest = buildHistoryManifest(stats);
-        recordSyncHistory({
-          source: adapter15.name,
-          added: stats.added,
-          updated: stats.updated,
-          unchanged: stats.unchanged,
-          skippedLocalEdit: stats.skippedLocalEdit,
-          skippedDeleted: stats.skippedDeleted,
-          bookCount: stats.booksProcessed,
-          ok: allErrors.length === 0,
-          error: allErrors.length > 0 ? allErrors[0] : void 0,
-          ...manifest || {}
-        });
-        const timeStr = (/* @__PURE__ */ new Date()).toLocaleTimeString();
-        const summary = formatStats(`Imported ${adapter15.name}`, stats);
-        const bookTitlesHint = formatBookTitlesHint(stats.syncedBooks, 3);
-        uiState.lastSyncedAt = timeStr;
-        uiState.lastSummary = `${summary} \xB7 ${timeStr}`;
-        uiState.statusText = allErrors.length > 0 ? "Import finished with warnings." : "Import complete.";
-        uiState.statusLevel = allErrors.length > 0 ? "warning" : "success";
-        if (allErrors.length === 0) {
-          hasCompletedManualSync = true;
-        }
-        recordSyncedBooks(stats.syncedBooks);
-        savePersistedState();
-        stats.warnings = mergeStorageWarnings(stats.warnings || []);
-        uiState.warnings = stats.warnings;
-        const toastMsg = stats.added > 0 && bookTitlesHint ? `Reading Sync \u2014 Imported ${stats.added} new note${stats.added === 1 ? "" : "s"} in ${bookTitlesHint}` : `Reading Sync \u2014 ${summary}`;
-        await notify(toastMsg, allErrors.length > 0 ? "warning" : "success", notifyOpts);
-        return stats;
-      } catch (err) {
-        const msg = err && err.message ? err.message : String(err);
-        uiState.statusText = "Import failed.";
-        uiState.statusLevel = "error";
-        uiState.lastSummary = msg;
-        uiState.errors = [msg];
-        await notify(`Reading Sync import failed: ${msg}`, "error", notifyOpts);
-        throw err;
-      } finally {
-        syncInProgress = false;
-        activeAbortController = null;
-        uiState.busy = false;
-        renderPanel();
-      }
-    }
-    async function syncCurrentBook(opts = {}) {
-      const notifyOpts = { fromPanel: Boolean(opts && opts.fromPanel), forceToast: Boolean(opts && opts.forceToast) };
-      if (syncInProgress) {
-        await notify("Reading Sync is already running.", "info", notifyOpts);
-        return null;
-      }
-      const page = api && api.Editor && typeof api.Editor.getCurrentPage === "function" ? await api.Editor.getCurrentPage() : null;
-      if (!page) {
-        const msg = "Open a book page in Logseq to sync just that book.";
-        uiState.statusText = msg;
-        uiState.statusLevel = "info";
-        renderPanel();
-        await notify(`Reading Sync: ${msg}`, "info", notifyOpts);
-        return null;
-      }
-      const settings = getSettings();
-      const remotes = registry.getRemoteAdapters().filter((a) => Boolean(a.isConfigured(settings, getAuthSession(a.id))));
-      if (remotes.length === 0) {
-        const msg = "Configure a remote source first to sync the current book.";
-        uiState.statusText = msg;
-        uiState.statusLevel = "warning";
-        renderPanel();
-        await notify(`Reading Sync: ${msg}`, "warning", notifyOpts);
-        return null;
-      }
-      let pageProps = page.properties && typeof page.properties === "object" ? { ...page.properties } : {};
-      if (api && api.Editor && typeof api.Editor.getPageProperties === "function") {
-        try {
-          const extraProps = await api.Editor.getPageProperties(page.uuid || page.name);
-          if (extraProps && typeof extraProps === "object") {
-            pageProps = { ...pageProps, ...extraProps };
-          }
+          runtimeState.activeAbortController.abort();
         } catch (_) {
         }
       }
-      const pageTitle = String(page.title || page.originalName || page.name || "").trim();
-      const titleHint = pageTitle.toLowerCase();
-      const syncIdHint = findPagePropValue(pageProps, [
-        engine.PROP_SYNC_ID,
-        "reading-sync-id",
-        "readingSyncId"
-      ]).toLowerCase();
-      const isbnPropName = String(settings.isbnProperty || "ISBN").trim() || "ISBN";
-      const rawIsbn = findPagePropValue(pageProps, [isbnPropName, "ISBN", "isbn"]);
-      const isbnHint = normalizeIsbnValue(rawIsbn);
-      const myEpoch = graphEpoch;
-      const controller = createAbortControllerSafe();
-      activeAbortController = controller;
-      const shouldAbort = () => graphEpoch !== myEpoch || Boolean(controller && controller.signal.aborted);
-      syncInProgress = true;
-      uiState.busy = true;
-      uiState.warnings = mergeStorageWarnings(collectInsecureHttpWarnings(settings, remotes));
-      uiState.errors = [];
-      uiState.statusLevel = "info";
-      uiState.statusText = `Looking for "${pageTitle || "current page"}"\u2026`;
-      renderPanel();
-      try {
-        let matchedPayload = null;
-        let matchedAdapter = null;
-        const errors = [];
-        for (const adapter15 of remotes) {
-          if (shouldAbort()) break;
-          const adapterSession = getAuthSession(adapter15.id);
-          const adapterUrl = adapterSession && adapterSession.baseUrl || settings && settings[`${adapter15.id}Url`] || "";
-          try {
-            const fetchResult = await adapter15.fetch({
-              settings,
-              session: adapterSession,
-              onSessionUpdated: (next) => updateAuthSessionTokens(adapter15.id, next),
-              fetchFn,
-              logger: console,
-              signal: controller ? controller.signal : void 0,
-              fullResync: true,
-              returnEnvelope: true
-            });
-            const payloads = Array.isArray(fetchResult) ? fetchResult : fetchResult && Array.isArray(fetchResult.payloads) ? fetchResult.payloads : [];
-            if (fetchResult && !Array.isArray(fetchResult) && Array.isArray(fetchResult.warnings)) {
-              uiState.warnings = mergeStorageWarnings([...uiState.warnings, ...fetchResult.warnings]);
-            }
-            for (const p of payloads) {
-              if (!p || !p.book) continue;
-              const extId = normalizeBookId(p.book.externalBookId).toLowerCase();
-              const bookIsbn = normalizeIsbnValue(p.book.isbn);
-              const bookTitle = String(p.book.title || "").trim().toLowerCase();
-              const renderedTitle = typeof engine.renderBookPageTitle === "function" ? String(engine.renderBookPageTitle(p.book, settings) || "").trim().toLowerCase() : bookTitle;
-              const matchesId = Boolean(syncIdHint && extId && extId === syncIdHint);
-              const matchesIsbn = Boolean(isbnHint && bookIsbn && bookIsbn === isbnHint);
-              const matchesTitle = Boolean(
-                titleHint && (bookTitle === titleHint || renderedTitle === titleHint)
-              );
-              if (matchesId || matchesIsbn || matchesTitle) {
-                matchedPayload = p;
-                matchedAdapter = adapter15;
-                break;
-              }
-            }
-            if (matchedPayload) break;
-          } catch (err) {
-            if (isAbortError3(err) || shouldAbort()) break;
-            if (isSessionExpiredError(err)) {
-              sessionExpiredMap[adapter15.id] = true;
-            }
-            errors.push(
-              `${adapter15.name}: ${err && err.message ? formatErrorWithCorsHint(err, adapterUrl) : isSessionExpiredError(err) ? getSessionExpiredFallbackMsg(adapter15) : formatErrorWithCorsHint(err, adapterUrl)}`
-            );
-          }
-        }
-        if (shouldAbort()) {
-          uiState.statusText = "Sync cancelled.";
-          uiState.statusLevel = "warning";
-          return { aborted: true, errors };
-        }
-        if (!matchedPayload || !matchedAdapter) {
-          const msg = `Could not find a matching book for "${pageTitle || "current page"}" in your connected sources.`;
-          uiState.errors = errors;
-          uiState.statusText = msg;
-          uiState.statusLevel = errors.length > 0 ? "warning" : "info";
-          await notify(`Reading Sync: ${msg}`, uiState.statusLevel, notifyOpts);
-          return null;
-        }
-        const targetBookId = normalizeBookId(matchedPayload.book.externalBookId);
-        const ignoredBookIds = Array.from(getIgnoredBookIdSet());
-        const tombstoneIds = getTombstoneSetForSettings(settings);
-        const stats = await engine.syncPayloads(api, [matchedPayload], settings, {
-          dryRun: false,
-          shouldAbort,
-          onProgress: createProgressHandler("Syncing"),
-          selectedBookIds: targetBookId ? [targetBookId] : void 0,
-          ignoredBookIds: ignoredBookIds.length > 0 ? ignoredBookIds : void 0,
-          tombstoneSyncIds: tombstoneIds || void 0
-        });
-        stats.errors = [...errors, ...stats.errors || []];
-        uiState.errors = stats.errors;
-        if (stats.ignoredBooksCount > 0 && stats.booksProcessed === 0) {
-          const bookLabel = matchedPayload.book.title || pageTitle;
-          const ignoredMsg = `"${bookLabel}" is on your Ignore list. Click "Clear ignored" in Reading Sync to sync it again.`;
-          uiState.statusText = ignoredMsg;
-          uiState.statusLevel = stats.errors.length > 0 ? "warning" : "info";
-          uiState.lastSummary = ignoredMsg;
-          await notify(`Reading Sync: ${ignoredMsg}`, uiState.statusLevel, notifyOpts);
-          return stats;
-        }
-        if (recordTombstones(stats.syncedEntryIds)) {
-          saveTombstones();
-        }
-        const manifest = buildHistoryManifest(stats);
-        recordSyncHistory({
-          source: `${matchedAdapter.name} (${matchedPayload.book.title || pageTitle})`,
-          added: stats.added,
-          updated: stats.updated,
-          unchanged: stats.unchanged,
-          skippedLocalEdit: stats.skippedLocalEdit,
-          skippedDeleted: stats.skippedDeleted,
-          bookCount: stats.booksProcessed,
-          ok: stats.errors.length === 0,
-          error: stats.errors.length > 0 ? stats.errors[0] : void 0,
-          ...manifest || {}
-        });
-        recordSyncedBooks(stats.syncedBooks);
-        const timeStr = (/* @__PURE__ */ new Date()).toLocaleTimeString();
-        const summary = formatStats(`Synced "${matchedPayload.book.title || pageTitle}"`, stats);
-        uiState.lastSyncedAt = timeStr;
-        uiState.lastSummary = `${summary} \xB7 ${timeStr}`;
-        uiState.statusText = stats.errors.length > 0 ? "Completed with warnings." : "Sync complete.";
-        uiState.statusLevel = stats.errors.length > 0 ? "warning" : "success";
-        savePersistedState();
-        stats.warnings = mergeStorageWarnings([...uiState.warnings, ...stats.warnings || []]);
-        uiState.warnings = stats.warnings;
-        await notify(`Reading Sync \u2014 ${summary}`, uiState.statusLevel, notifyOpts);
-        return stats;
-      } finally {
-        syncInProgress = false;
-        activeAbortController = null;
-        uiState.busy = false;
-        renderPanel();
-      }
     }
-    async function importFileWithAdapter(adapterId, fileName, fileText, opts = {}) {
-      const text = String(fileText == null ? "" : fileText);
-      const pseudoFile = {
-        name: fileName || "import.json",
-        size: getUtf8ByteLength(text),
-        async text() {
-          return text;
-        }
-      };
-      return importFilesWithAdapter(adapterId, [pseudoFile], opts);
-    }
-    function clearIntervalTimer() {
-      if (intervalTimer !== null) {
-        clearInterval(intervalTimer);
-        intervalTimer = null;
+    const stateStore = createStateStore({
+      uiState,
+      getCurrentGraphName: () => runtimeState.currentGraphName,
+      onRender: () => {
+        if (panelController) panelController.renderPanel();
       }
-    }
-    function clearTimers() {
-      if (startupTimer !== null) {
-        clearTimeout(startupTimer);
-        startupTimer = null;
-      }
-      clearIntervalTimer();
-      if (settingsChangeTimer !== null) {
-        clearTimeout(settingsChangeTimer);
-        settingsChangeTimer = null;
-      }
-    }
+    });
+    const scheduler = createScheduler({
+      api,
+      getSettings,
+      runAutoSync: () => remoteSync.runRemoteSync({ silent: true })
+    });
+    panelController = createPanelController({
+      api,
+      registry,
+      ui,
+      uiState,
+      runtimeState,
+      stateStore,
+      auth,
+      getSettings,
+      clearPendingPreviewCache,
+      cancelActiveSync,
+      getImportPipeline: () => importPipeline,
+      getRemoteSync: () => remoteSync,
+      getRemoteAdapterById,
+      getPreferredRemoteAdapter: getPreferredRemoteAdapter2
+    });
+    importPipeline = createImportPipeline({
+      api,
+      registry,
+      engine,
+      uiState,
+      runtimeState,
+      stateStore,
+      getSettings,
+      notify,
+      clearPendingPreviewCache,
+      getPanelController: () => panelController
+    });
+    remoteSync = createRemoteSyncController({
+      api,
+      registry,
+      engine,
+      fetchFn,
+      uiState,
+      runtimeState,
+      stateStore,
+      scheduler,
+      auth,
+      getSettings,
+      notify,
+      clearPendingPreviewCache,
+      getPanelController: () => panelController,
+      getImportPipeline: () => importPipeline,
+      getPreferredRemoteAdapter: getPreferredRemoteAdapter2
+    });
     async function copyStarterQueries() {
       try {
         const clip = typeof navigator !== "undefined" && navigator && navigator.clipboard ? navigator.clipboard : null;
@@ -19761,31 +20865,6 @@ ${mdProcessedName}:: false` : parentText;
       );
       return { ok: false, copied: false, text: STARTER_QUERIES };
     }
-    function configureSchedule() {
-      clearIntervalTimer();
-      const settings = getSettings();
-      const rawMinutes = Number(settings.autoSyncIntervalMinutes);
-      if (Number.isFinite(rawMinutes) && rawMinutes > 0) {
-        const clampedMinutes = Math.min(
-          MAX_AUTO_SYNC_MINUTES,
-          Math.max(MIN_AUTO_SYNC_MINUTES, rawMinutes)
-        );
-        intervalTimer = setInterval(() => {
-          if (autoSyncSkipTicksRemaining > 0) {
-            autoSyncSkipTicksRemaining--;
-            return;
-          }
-          runRemoteSync({ silent: true }).catch((e) => {
-            autoSyncConsecutiveFailures++;
-            autoSyncSkipTicksRemaining = Math.min(
-              MAX_BACKOFF_MULTIPLIER,
-              Math.pow(2, autoSyncConsecutiveFailures - 1)
-            );
-            safeLogError("[Reading Sync]", e);
-          });
-        }, clampedMinutes * 60 * 1e3);
-      }
-    }
     function notifyAdaptersSettingsChanged() {
       const adapters2 = registry && typeof registry.listAdapters === "function" ? registry.listAdapters() : [];
       for (const adapter15 of adapters2) {
@@ -19804,7 +20883,8 @@ ${mdProcessedName}:: false` : parentText;
       }
     }
     function registerModelAndUI() {
-      if (typeof api.provideStyle === "function") {
+      if (!api) return;
+      if (typeof api.provideStyle === "function" && ui) {
         const hostStyles = typeof ui.getHostStyles === "function" ? ui.getHostStyles() : ui.getStyles();
         api.provideStyle(hostStyles);
       }
@@ -19822,28 +20902,26 @@ ${mdProcessedName}:: false` : parentText;
       if (typeof api.provideModel === "function") {
         api.provideModel({
           togglePanel() {
-            togglePanel();
+            panelController.togglePanel();
           },
           closePanel() {
-            closePanel();
+            panelController.closePanel();
           },
           syncRemoteNow() {
-            runRemoteSync({ silent: false, forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
+            remoteSync.runRemoteSync({ silent: false, forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
           },
           previewSync() {
-            runRemoteSync({ silent: false, dryRun: true, forceToast: true }).catch(
-              (e) => safeLogError("[Reading Sync]", e)
-            );
+            remoteSync.runRemoteSync({ silent: false, dryRun: true, forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
           },
           testConnection() {
-            testRemoteConnection({ forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
+            remoteSync.testRemoteConnection({ forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
           },
           openFilePicker(adapterId) {
             const safeId = typeof adapterId === "string" && adapterId.trim() ? adapterId.trim() : "auto";
-            triggerFilePicker(safeId);
+            panelController.triggerFilePicker(safeId);
           },
           openSettings() {
-            closePanel();
+            panelController.closePanel();
             if (typeof api.showSettingsUI === "function") {
               api.showSettingsUI();
             }
@@ -19870,7 +20948,7 @@ ${mdProcessedName}:: false` : parentText;
           api.App.registerCommandPalette(
             { key: "reading-sync-run", label: "Reading Sync: Sync Highlights Now" },
             () => {
-              runRemoteSync({ silent: false, forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
+              remoteSync.runRemoteSync({ silent: false, forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
             }
           )
         );
@@ -19878,10 +20956,8 @@ ${mdProcessedName}:: false` : parentText;
           api.App.registerCommandPalette(
             { key: "reading-sync-preview", label: "Reading Sync: Preview Changes" },
             () => {
-              openPanel();
-              runRemoteSync({ silent: false, dryRun: true, forceToast: true }).catch(
-                (e) => safeLogError("[Reading Sync]", e)
-              );
+              panelController.openPanel();
+              remoteSync.runRemoteSync({ silent: false, dryRun: true, forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
             }
           )
         );
@@ -19889,7 +20965,7 @@ ${mdProcessedName}:: false` : parentText;
           api.App.registerCommandPalette(
             { key: "reading-sync-current-book", label: "Reading Sync: Sync Current Book" },
             () => {
-              syncCurrentBook({ forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
+              remoteSync.syncCurrentBook({ forceToast: true }).catch((e) => safeLogError("[Reading Sync]", e));
             }
           )
         );
@@ -19905,7 +20981,7 @@ ${mdProcessedName}:: false` : parentText;
           api.App.registerCommandPalette(
             { key: "reading-sync-panel", label: "Reading Sync: Open Sync Panel" },
             () => {
-              openPanel();
+              panelController.openPanel();
             }
           )
         );
@@ -19918,8 +20994,8 @@ ${mdProcessedName}:: false` : parentText;
                 label: `Reading Sync: Import ${adapter15.name}`
               },
               () => {
-                openPanel();
-                triggerFilePicker(adapter15.id);
+                panelController.openPanel();
+                panelController.triggerFilePicker(adapter15.id);
               }
             )
           );
@@ -19928,13 +21004,13 @@ ${mdProcessedName}:: false` : parentText;
       if (api.App && typeof api.App.onThemeModeChanged === "function") {
         trackDisposer(
           api.App.onThemeModeChanged((ev) => {
-            if (ev && ev.mode) applyTheme(ev.mode);
+            if (ev && ev.mode) panelController.applyTheme(ev.mode);
           })
         );
       }
       if (typeof api.on === "function") {
         const onVis = (ev) => {
-          panelOpen = Boolean(ev && ev.visible);
+          panelController.setPanelOpen(Boolean(ev && ev.visible));
         };
         api.on("ui:visible:changed", onVis);
         disposers.push(() => {
@@ -19946,107 +21022,91 @@ ${mdProcessedName}:: false` : parentText;
       if (api.App && typeof api.App.onCurrentGraphChanged === "function") {
         trackDisposer(
           api.App.onCurrentGraphChanged(() => {
-            graphEpoch++;
-            if (activeAbortController) {
+            runtimeState.graphEpoch++;
+            if (runtimeState.activeAbortController) {
               try {
-                activeAbortController.abort();
+                runtimeState.activeAbortController.abort();
               } catch (_) {
               }
             }
-            pendingSettingsPatch = null;
-            pendingFilePayloads = null;
+            runtimeState.pendingSettingsPatch = null;
+            runtimeState.pendingFilePayloads = null;
             clearPendingPreviewCache();
-            hasCompletedManualSync = false;
-            selectedBookIds = /* @__PURE__ */ new Set();
-            ignoredBooks = [];
-            adapterCursors = {};
-            tombstoneSyncIds = [];
-            tombstoneSet = /* @__PURE__ */ new Set();
-            storageWarnings = [];
-            autoSyncConsecutiveFailures = 0;
-            autoSyncSkipTicksRemaining = 0;
-            syncHistory = [];
-            uiState.preview = null;
-            uiState.warnings = [];
-            uiState.errors = [];
-            uiState.recentBooks = [];
-            uiState.lastSummary = "";
-            uiState.lastSyncedAt = "";
-            uiState.ignoredBooks = [];
-            uiState.hasCursor = false;
-            uiState.tombstoneCount = 0;
-            uiState.syncHistory = [];
+            runtimeState.selectedBookIds = /* @__PURE__ */ new Set();
+            scheduler.resetBackoff();
+            stateStore.resetForGraphSwitch();
             refreshCurrentGraphName().then((name) => {
-              loadPersistedState(name);
-              renderPanel();
-            }).catch(() => renderPanel());
+              stateStore.loadPersistedState(name);
+              panelController.renderPanel();
+            }).catch(() => panelController.renderPanel());
           })
         );
       }
-      renderPanel();
-      syncThemeFromHost();
+      panelController.renderPanel();
+      panelController.syncThemeFromHost();
     }
     function start() {
-      if (typeof api.useSettingsSchema === "function") {
-        api.useSettingsSchema(buildSettingsSchema(registry));
+      let lastShowAdvanced = Boolean(getSettings().showAdvancedSettings);
+      if (api && typeof api.useSettingsSchema === "function") {
+        api.useSettingsSchema(buildSettingsSchema(registry, { showAdvanced: lastShowAdvanced }));
       }
       refreshCurrentGraphName().then((name) => {
-        loadPersistedState(name);
-        renderPanel();
+        stateStore.loadPersistedState(name);
+        panelController.renderPanel();
       }).catch(() => {
-        loadPersistedState("");
+        stateStore.loadPersistedState("");
       });
       registerModelAndUI();
-      configureSchedule();
-      if (needsLegacyGrimmoryMigration()) {
-        maybeMigrateLegacyGrimmoryPassword().then((res) => {
-          if (res && res.migrated) renderPanel();
+      scheduler.configureSchedule();
+      if (remoteSync.needsLegacyGrimmoryMigration()) {
+        remoteSync.maybeMigrateLegacyGrimmoryPassword().then((res) => {
+          if (res && res.migrated) panelController.renderPanel();
         }).catch(() => {
         });
       }
-      if (typeof api.onSettingsChanged === "function") {
+      if (api && typeof api.onSettingsChanged === "function") {
         trackDisposer(
-          api.onSettingsChanged(() => {
-            pendingSettingsPatch = null;
+          api.onSettingsChanged((nextSettings) => {
+            runtimeState.pendingSettingsPatch = null;
             clearPendingPreviewCache();
-            const isSelfUpdate = Date.now() < selfSettingsUpdateUntil;
-            if (isSelfUpdate) {
-              selfSettingsUpdateUntil = 0;
+            const current = nextSettings && typeof nextSettings === "object" ? nextSettings : getSettings();
+            const nextShowAdvanced = Boolean(current && current.showAdvancedSettings);
+            if (nextShowAdvanced !== lastShowAdvanced) {
+              lastShowAdvanced = nextShowAdvanced;
+              if (typeof api.useSettingsSchema === "function") {
+                api.useSettingsSchema(
+                  buildSettingsSchema(registry, { showAdvanced: nextShowAdvanced })
+                );
+              }
             }
-            if (settingsChangeTimer !== null) {
-              clearTimeout(settingsChangeTimer);
+            const isSelfUpdate = Date.now() < runtimeState.selfSettingsUpdateUntil;
+            if (isSelfUpdate) {
+              runtimeState.selfSettingsUpdateUntil = 0;
             }
             const shouldNotifyAdapters = !isSelfUpdate;
-            settingsChangeTimer = setTimeout(() => {
-              settingsChangeTimer = null;
+            scheduler.scheduleDebouncedSettingsSync(() => {
               if (shouldNotifyAdapters) {
                 notifyAdaptersSettingsChanged();
               }
-              configureSchedule();
-              renderPanel();
+              scheduler.configureSchedule();
+              panelController.renderPanel();
             }, SETTINGS_DEBOUNCE_MS);
           })
         );
       }
-      if (getSettings().autoSyncOnStartup === true) {
-        const jitterMs = STARTUP_JITTER_MIN_MS + Math.floor(Math.random() * (STARTUP_JITTER_MAX_MS - STARTUP_JITTER_MIN_MS + 1));
-        startupTimer = setTimeout(() => {
-          startupTimer = null;
-          runRemoteSync({ silent: true }).catch((e) => safeLogError("[Reading Sync]", e));
-        }, jitterMs);
-      }
-      if (typeof api.beforeunload === "function") {
+      scheduler.scheduleStartupSyncIfEnabled();
+      if (api && typeof api.beforeunload === "function") {
         api.beforeunload(async () => {
-          pendingSettingsPatch = null;
-          pendingFilePayloads = null;
+          runtimeState.pendingSettingsPatch = null;
+          runtimeState.pendingFilePayloads = null;
           clearPendingPreviewCache();
-          clearTimers();
-          if (activeAbortController) {
+          scheduler.clearTimers();
+          if (runtimeState.activeAbortController) {
             try {
-              activeAbortController.abort();
+              runtimeState.activeAbortController.abort();
             } catch (_) {
             }
-            activeAbortController = null;
+            runtimeState.activeAbortController = null;
           }
           while (disposers.length > 0) {
             const dispose = disposers.pop();
@@ -20055,43 +21115,42 @@ ${mdProcessedName}:: false` : parentText;
             } catch (_) {
             }
           }
-          if (keydownBound && typeof document !== "undefined") {
-            document.removeEventListener("keydown", onKeyDown);
-            keydownBound = false;
-          }
+          panelController.unbindKeyDown();
           notifyAdaptersSettingsChanged();
-          clearAllAuthMemory();
-          closePanel();
+          auth.clearAllMemory();
+          panelController.closePanel();
         });
       }
     }
     return {
       start,
-      openPanel,
-      closePanel,
-      togglePanel,
-      setActiveTab,
+      openPanel: panelController.openPanel,
+      closePanel: panelController.closePanel,
+      togglePanel: panelController.togglePanel,
+      setActiveTab: panelController.setActiveTab,
       cancelActiveSync,
-      testRemoteConnection,
-      runRemoteSync,
-      syncCurrentBook,
-      confirmPendingPreview,
-      autoDetectAndImportFiles,
-      importFilesWithAdapter,
-      importFileWithAdapter,
-      handleFolderOrDropImport,
-      ignoreBook,
-      clearIgnoredBooks,
-      resetTombstones,
+      testRemoteConnection: remoteSync.testRemoteConnection,
+      runRemoteSync: remoteSync.runRemoteSync,
+      syncCurrentBook: remoteSync.syncCurrentBook,
+      confirmPendingPreview: remoteSync.confirmPendingPreview,
+      autoDetectAndImportFiles: importPipeline.autoDetectAndImportFiles,
+      importFilesWithAdapter: importPipeline.importFilesWithAdapter,
+      importFileWithAdapter: importPipeline.importFileWithAdapter,
+      handleFolderOrDropImport: importPipeline.handleFolderOrDropImport,
+      ignoreBook: stateStore.ignoreBook,
+      clearIgnoredBooks: stateStore.clearIgnoredBooks,
+      resetTombstones: stateStore.resetTombstones,
       copyStarterQueries,
       getSettings,
-      saveQuickSetup,
-      signOutAdapter,
-      maybeMigrateLegacyGrimmoryPassword,
-      navigateToBookPage,
-      checkTargetGraphGuard,
-      configureSchedule,
-      clearTimers,
+      saveQuickSetup: remoteSync.saveQuickSetup,
+      signOutAdapter: remoteSync.signOutAdapter,
+      toggleServerEnabled: remoteSync.toggleServerEnabled,
+      toggleAdapterAutoSync: remoteSync.toggleAdapterAutoSync,
+      maybeMigrateLegacyGrimmoryPassword: remoteSync.maybeMigrateLegacyGrimmoryPassword,
+      navigateToBookPage: panelController.navigateToBookPage,
+      checkTargetGraphGuard: scheduler.checkTargetGraphGuard,
+      configureSchedule: scheduler.configureSchedule,
+      clearTimers: scheduler.clearTimers,
       formatStats
     };
   }

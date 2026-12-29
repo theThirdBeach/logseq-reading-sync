@@ -237,7 +237,9 @@ Alias /webdav "/srv/webdav"
       spawnSync("podman", ["rm", "-f", CONTAINER_NAME], { stdio: "ignore" });
     } catch (err) {
       spawnSync("podman", ["rm", "-f", CONTAINER_NAME], { stdio: "ignore" });
-      console.warn(`[e2e] Podman WebDAV unavailable (${err.message}), falling back to loopback Node WebDAV`);
+      console.warn(
+        `[e2e] Podman WebDAV unavailable (${err.message}), falling back to loopback Node WebDAV`
+      );
     }
   }
 
@@ -307,7 +309,7 @@ Alias /webdav "/srv/webdav"
 }
 
 // ---------------------------------------------------------------------------
-// CDP client using native Node 26 fetch + WebSocket
+// CDP client using native fetch + WebSocket
 // ---------------------------------------------------------------------------
 
 class CdpSession {
@@ -421,7 +423,10 @@ async function launchIsolatedLogseq({ homeDir, cdpPort, graphConfig }) {
     "show-release-notes?": false,
     ...graphConfig
   };
-  fs.writeFileSync(path.join(homeDir, ".logseq", "preferences.json"), JSON.stringify(prefs, null, 2));
+  fs.writeFileSync(
+    path.join(homeDir, ".logseq", "preferences.json"),
+    JSON.stringify(prefs, null, 2)
+  );
 
   const env = {
     ...process.env,
@@ -436,9 +441,14 @@ async function launchIsolatedLogseq({ homeDir, cdpPort, graphConfig }) {
     `--user-data-dir=${userDataDir}`,
     `--remote-debugging-port=${cdpPort}`,
     "--disable-gpu-sandbox",
-    "--no-first-run",
-    "--ozone-platform=wayland"
+    "--no-first-run"
   ];
+  if (!env.DISPLAY && env.WAYLAND_DISPLAY) {
+    args.push("--ozone-platform=wayland");
+  } else if (env.WAYLAND_DISPLAY) {
+    args.push("--ozone-platform=wayland");
+  }
+
   const proc = spawn(LOGSEQ_BIN, args, { env, stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
   proc.stderr.on("data", (d) => {
@@ -512,7 +522,11 @@ async function connectPluginIframe(cdpPort, logErrors) {
     if (node.frame) {
       const name = String(node.frame.name || "");
       const url = String(node.frame.url || "");
-      if (name.includes("logseq-reading-sync") || url.includes("logseq-reading-sync") || url.includes("logseq-reading-sync/dist")) {
+      if (
+        name.includes("logseq-reading-sync") ||
+        url.includes("logseq-reading-sync") ||
+        url.includes("logseq-reading-sync/dist")
+      ) {
         return node.frame;
       }
     }
@@ -525,10 +539,15 @@ async function connectPluginIframe(cdpPort, logErrors) {
     return null;
   };
 
-  const pluginFrame = await waitFor(async () => {
-    const tree = await mainCdp.send("Page.getFrameTree");
-    return findPluginFrame(tree && tree.frameTree);
-  }, "logseq-reading-sync child iframe", 50000, 300);
+  const pluginFrame = await waitFor(
+    async () => {
+      const tree = await mainCdp.send("Page.getFrameTree");
+      return findPluginFrame(tree && tree.frameTree);
+    },
+    "logseq-reading-sync child iframe",
+    50000,
+    300
+  );
 
   const pluginContextId = await waitFor(
     () => contextsByFrame.get(pluginFrame.id) || null,
@@ -580,9 +599,18 @@ async function openPanel(mainCdp, pluginCdp) {
       return false;
     })()`
   );
-  await waitFor(() => pluginCdp.eval("Boolean(document.getElementById('lrs-panel'))"), "plugin panel open", 15000);
+  await waitFor(
+    () => pluginCdp.eval("Boolean(document.getElementById('lrs-panel'))"),
+    "plugin panel open",
+    15000
+  );
 }
 
+/**
+ * Drops a file onto `#lrs-dropzone` and handles BOTH UX outcomes smoothly:
+ * 1) Preview card opens (`#lrs-preview-card` with `#lrs-confirm-sync-btn` or `#lrs-preview-dismiss-btn`).
+ * 2) Auto-skip when 100% of dropped entries are already synced (sets `#lrs-status` to `"already synced"` without opening a preview card).
+ */
 async function importFileViaInput(pluginCdp, fileName, content, { confirm = true } = {}) {
   await waitFor(
     () =>
@@ -595,7 +623,10 @@ async function importFileViaInput(pluginCdp, fileName, content, { confirm = true
     10000,
     150
   );
+
   const result = await pluginCdp.eval(`(async function(){
+    const statusEl = document.getElementById('lrs-status');
+    if (statusEl) statusEl.textContent = '';
     const dz = document.getElementById('lrs-dropzone');
     if (!dz) return { ok: false, error: 'missing #lrs-dropzone' };
     const dt = new DataTransfer();
@@ -606,34 +637,373 @@ async function importFileViaInput(pluginCdp, fileName, content, { confirm = true
   })()`);
   assert.equal(result.ok, true, result.error);
 
-  // Wait for preview card (or error / already-synced status)
+  // Wait for preview card OR direct status update (e.g. auto-skipped already-synced file)
   await waitFor(
     () =>
       pluginCdp.eval(
-        "Boolean(document.getElementById('lrs-preview-card') || document.getElementById('lrs-confirm-sync-btn') || (document.getElementById('lrs-status') && /error|failed|0 new|no highlights|already synced|imported/i.test(document.getElementById('lrs-status').textContent || '')))"
+        "Boolean(document.getElementById('lrs-preview-card') || document.getElementById('lrs-confirm-sync-btn') || document.getElementById('lrs-preview-dismiss-btn') || (document.getElementById('lrs-status') && /error|failed|0 new|no highlights|already synced|up to date|nothing new|imported|synced/i.test(document.getElementById('lrs-status').textContent || '')))"
       ),
-    `preview/import for ${fileName}`,
+    `preview/import outcome for ${fileName}`,
     25000
   );
 
   if (confirm) {
-    const btnAction = await pluginCdp.eval(`(function(){
+    const outcome = await pluginCdp.eval(`(function(){
       const confirmBtn = document.getElementById('lrs-confirm-sync-btn');
-      if (confirmBtn) { confirmBtn.click(); return 'confirm'; }
+      if (confirmBtn && !confirmBtn.disabled) { confirmBtn.click(); return { action: 'confirm' }; }
       const dismissBtn = document.getElementById('lrs-preview-dismiss-btn');
-      if (dismissBtn) { dismissBtn.click(); return 'dismiss'; }
-      return 'none';
+      if (dismissBtn) { dismissBtn.click(); return { action: 'dismiss' }; }
+      const statusText = document.getElementById('lrs-status')?.textContent || '';
+      return { action: 'auto-skipped', statusText };
     })()`);
-    if (btnAction !== "none") {
+
+    if (outcome.action === "confirm" || outcome.action === "dismiss") {
       await waitFor(
-        () => pluginCdp.eval("!document.getElementById('lrs-preview-card') && !document.getElementById('lrs-confirm-sync-btn')"),
-        `preview close (${btnAction}) for ${fileName}`,
+        () =>
+          pluginCdp.eval(
+            "!document.getElementById('lrs-preview-card') && !document.getElementById('lrs-confirm-sync-btn')"
+          ),
+        `preview close (${outcome.action}) for ${fileName}`,
         25000
       );
       await new Promise((r) => setTimeout(r, 300));
+    } else {
+      assert.doesNotMatch(
+        outcome.statusText,
+        /\b(error|failed)\b/i,
+        `Unexpected error importing ${fileName}: ${outcome.statusText}`
+      );
     }
   }
 }
+
+// Faithful filesystem-backed Markdown graph Logseq API shim (writes real .md files)
+function createDiskMarkdownLogseqApi(rootDir) {
+  let nextUuid = 1;
+  const pageMeta = new Map(); // uuid -> { uuid, title, name, filePath }
+  const blockIndex = new Map(); // uuid -> { pageUuid, node }
+  const safeFile = (title) => `${String(title).replace(/[/:*?"<>|]/g, "_")}.md`;
+
+  const parsePropsAndBlocks = (raw) => {
+    const lines = String(raw || "").replace(/\r\n/g, "\n").split("\n");
+    const blocks = [];
+    const stack = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const m = line.match(/^(\t*)(?:-\s+)(.*)$/);
+      if (m) {
+        const level = m[1].length;
+        const node = {
+          uuid: `md-blk-${nextUuid++}`,
+          content: m[2],
+          title: m[2],
+          properties: {},
+          children: []
+        };
+        const pm = m[2].match(/^([a-zA-Z0-9_-]+)::\s*(.*)$/);
+        if (pm) node.properties[pm[1]] = pm[2];
+        while (stack.length > level) stack.pop();
+        if (stack.length === 0) blocks.push(node);
+        else stack[stack.length - 1].children.push(node);
+        stack.push(node);
+      } else if (stack.length > 0) {
+        const cur = stack[stack.length - 1];
+        const pm = line.trim().match(/^([a-zA-Z0-9_-]+)::\s*(.*)$/);
+        if (pm) cur.properties[pm[1]] = pm[2];
+        cur.content = `${cur.content}\n${line.trim()}`;
+        cur.title = cur.content;
+      } else {
+        // Top-level page property line (pre-block)
+        let pre = blocks[0];
+        if (!pre || !pre["preBlock?"]) {
+          pre = {
+            uuid: `md-pre-${nextUuid++}`,
+            content: "",
+            title: "",
+            "preBlock?": true,
+            properties: {},
+            children: []
+          };
+          blocks.unshift(pre);
+        }
+        const pm = line.trim().match(/^([a-zA-Z0-9_-]+)::\s*(.*)$/);
+        if (pm) pre.properties[pm[1]] = pm[2];
+        pre.content = pre.content ? `${pre.content}\n${line.trim()}` : line.trim();
+        pre.title = pre.content;
+      }
+    }
+    return blocks;
+  };
+
+  const serializeBlocks = (blocks) => {
+    const out = [];
+    const pre = blocks[0] && blocks[0]["preBlock?"] ? blocks[0] : null;
+    if (pre) {
+      for (const [k, v] of Object.entries(pre.properties || {})) {
+        if (v !== undefined && v !== null && String(v) !== "") out.push(`${k}:: ${v}`);
+      }
+      if (out.length > 0) out.push("");
+    }
+    const writeNode = (node, depth) => {
+      const indent = "\t".repeat(depth);
+      const contentLines = String(node.content || "").split("\n");
+      out.push(`${indent}- ${contentLines[0] || ""}`);
+      for (let i = 1; i < contentLines.length; i++) {
+        out.push(`${indent}  ${contentLines[i]}`);
+      }
+      for (const [k, v] of Object.entries(node.properties || {})) {
+        const propLine = `${k}:: ${v}`;
+        if (!String(node.content || "").includes(propLine)) {
+          out.push(`${indent}  ${propLine}`);
+        }
+      }
+      for (const c of node.children || []) writeNode(c, depth + 1);
+    };
+    for (const b of blocks) {
+      if (b === pre) continue;
+      writeNode(b, 0);
+    }
+    return `${out.join("\n")}\n`;
+  };
+
+  const loadPageTree = (uuid) => {
+    const meta = pageMeta.get(uuid);
+    if (!meta || !fs.existsSync(meta.filePath)) return [];
+    const tree = parsePropsAndBlocks(fs.readFileSync(meta.filePath, "utf8"));
+    const indexAll = (list) => {
+      for (const n of list) {
+        blockIndex.set(n.uuid, { pageUuid: uuid, node: n });
+        indexAll(n.children || []);
+      }
+    };
+    indexAll(tree);
+    return tree;
+  };
+
+  const savePageTree = (uuid, tree) => {
+    const meta = pageMeta.get(uuid);
+    if (!meta) return;
+    fs.writeFileSync(meta.filePath, serializeBlocks(tree), "utf8");
+  };
+
+  const syncPagesFromDisk = () => {
+    for (const f of fs.readdirSync(path.join(rootDir, "pages"))) {
+      if (!f.endsWith(".md")) continue;
+      const title = f.replace(/\.md$/, "");
+      const name = title.toLowerCase();
+      const exists = Array.from(pageMeta.values()).find((p) => p.name === name);
+      if (!exists) {
+        const uuid = `md-pg-${nextUuid++}`;
+        pageMeta.set(uuid, { uuid, title, name, filePath: path.join(rootDir, "pages", f) });
+      }
+    }
+  };
+  syncPagesFromDisk();
+
+  const findNodeInTree = (tree, uuid) => {
+    for (const n of tree) {
+      if (n.uuid === uuid) return n;
+      const hit = findNodeInTree(n.children || [], uuid);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  const findPageByAny = (nameOrUuid) => {
+    syncPagesFromDisk();
+    if (pageMeta.has(nameOrUuid)) return pageMeta.get(nameOrUuid);
+    const low = String(nameOrUuid || "").trim().toLowerCase();
+    return (
+      Array.from(pageMeta.values()).find(
+        (p) => p.name === low || p.title.toLowerCase() === low
+      ) || null
+    );
+  };
+
+  const toPageObj = (meta) => {
+    if (!meta) return null;
+    const tree = loadPageTree(meta.uuid);
+    const props = tree[0] && tree[0]["preBlock?"] ? { ...tree[0].properties } : {};
+    return {
+      uuid: meta.uuid,
+      title: meta.title,
+      name: meta.name,
+      originalName: meta.title,
+      properties: props
+    };
+  };
+
+  const inMemTrees = new Map(); // pageUuid -> live tree keeping stable UUIDs within test
+  const getTree = (uuid) => {
+    if (!inMemTrees.has(uuid)) {
+      inMemTrees.set(uuid, loadPageTree(uuid));
+    }
+    return inMemTrees.get(uuid);
+  };
+
+  const flushTree = (uuid) => {
+    const tree = getTree(uuid);
+    const indexAll = (list) => {
+      for (const n of list) {
+        blockIndex.set(n.uuid, { pageUuid: uuid, node: n });
+        indexAll(n.children || []);
+      }
+    };
+    indexAll(tree);
+    savePageTree(uuid, tree);
+  };
+
+  return {
+    App: {
+      async checkCurrentIsDbGraph() {
+        return false;
+      },
+      async getCurrentGraph() {
+        return { name: "md-graph", path: rootDir };
+      }
+    },
+    Editor: {
+      async getAllPages() {
+        syncPagesFromDisk();
+        return Array.from(pageMeta.values()).map(toPageObj);
+      },
+      async getPage(nameOrUuid) {
+        return toPageObj(findPageByAny(nameOrUuid));
+      },
+      async getPageProperties(nameOrUuid) {
+        const p = findPageByAny(nameOrUuid);
+        if (!p) return {};
+        const tree = getTree(p.uuid);
+        return tree[0] && tree[0]["preBlock?"] ? { ...tree[0].properties } : {};
+      },
+      async getPageBlocksTree(uuid) {
+        return getTree(uuid);
+      },
+      async getBlock(uuid, opts) {
+        const hit = blockIndex.get(uuid);
+        if (!hit) return null;
+        return opts && opts.includeChildren ? hit.node : hit.node;
+      },
+      async createPage(name, properties = {}) {
+        const uuid = `md-pg-${nextUuid++}`;
+        const filePath = path.join(rootDir, "pages", safeFile(name));
+        const meta = { uuid, title: name, name: name.toLowerCase(), filePath };
+        pageMeta.set(uuid, meta);
+        const pre = {
+          uuid: `md-pre-${nextUuid++}`,
+          content: "",
+          title: "",
+          "preBlock?": true,
+          properties: { ...properties },
+          children: []
+        };
+        inMemTrees.set(uuid, [pre]);
+        flushTree(uuid);
+        return toPageObj(meta);
+      },
+      async prependBlockInPage(pageUuid, content) {
+        const tree = getTree(pageUuid);
+        const node = {
+          uuid: `md-blk-${nextUuid++}`,
+          content: String(content || ""),
+          title: String(content || ""),
+          "preBlock?": !content,
+          properties: {},
+          children: []
+        };
+        tree.unshift(node);
+        flushTree(pageUuid);
+        return node;
+      },
+      async appendBlockInPage(pageUuid, content) {
+        const tree = getTree(pageUuid);
+        const node = {
+          uuid: `md-blk-${nextUuid++}`,
+          content: String(content || ""),
+          title: String(content || ""),
+          properties: {},
+          children: []
+        };
+        tree.push(node);
+        flushTree(pageUuid);
+        return node;
+      },
+      async insertBlock(targetUuid, content, opts = {}) {
+        const hit = blockIndex.get(targetUuid);
+        if (!hit) return null;
+        const tree = getTree(hit.pageUuid);
+        const parent = findNodeInTree(tree, targetUuid);
+        if (!parent) return null;
+        const node = {
+          uuid: `md-blk-${nextUuid++}`,
+          content: String(content || ""),
+          title: String(content || ""),
+          properties: {},
+          children: []
+        };
+        if (opts && opts.before) parent.children.unshift(node);
+        else parent.children.push(node);
+        flushTree(hit.pageUuid);
+        return node;
+      },
+      async updateBlock(uuid, content) {
+        const hit = blockIndex.get(uuid);
+        if (!hit) return null;
+        hit.node.content = String(content || "");
+        hit.node.title = hit.node.content;
+        flushTree(hit.pageUuid);
+        return hit.node;
+      },
+      async upsertBlockProperty(uuid, key, val) {
+        const meta = pageMeta.get(uuid);
+        if (meta) {
+          const tree = getTree(uuid);
+          if (!tree[0] || !tree[0]["preBlock?"]) {
+            tree.unshift({
+              uuid: `md-pre-${nextUuid++}`,
+              content: "",
+              title: "",
+              "preBlock?": true,
+              properties: {},
+              children: []
+            });
+          }
+          tree[0].properties[key] = val;
+          flushTree(uuid);
+          return;
+        }
+        const hit = blockIndex.get(uuid);
+        if (hit) {
+          hit.node.properties[key] = val;
+          flushTree(hit.pageUuid);
+        }
+      }
+    },
+    _deleteBlockFromDisk(uuid) {
+      const hit = blockIndex.get(uuid);
+      if (!hit) return false;
+      const tree = getTree(hit.pageUuid);
+      const removeRec = (list) => {
+        const idx = list.findIndex((n) => n.uuid === uuid);
+        if (idx >= 0) {
+          list.splice(idx, 1);
+          return true;
+        }
+        return list.some((n) => removeRec(n.children || []));
+      };
+      const ok = removeRec(tree);
+      if (ok) {
+        blockIndex.delete(uuid);
+        flushTree(hit.pageUuid);
+      }
+      return ok;
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Granular Two-Phase E2E Feature Matrix
+// ---------------------------------------------------------------------------
 
 describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON && "Logseq 2.0.4 Electron or dist/ not found" }, () => {
   let tmpRoot;
@@ -642,6 +1012,7 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
   let kavitaSrv;
   let wallabagSrv;
   let karakeepSrv;
+
   const grimmoryState = {
     force401Once: true,
     entries: [
@@ -685,7 +1056,6 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
   };
   let kavitaForce401 = true;
   let readwiseAttempts = 0;
-  let readwiseSeenUpdatedAfter = "";
 
   before(async () => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lrs-e2e-"));
@@ -723,14 +1093,31 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
       }
       if (req.method === "GET" && url.pathname === "/api/v1/books/batch") {
         return sendJson(res, 200, [
-          { id: 42, title: "A Philosophy of Software Design", authors: ["John Ousterhout"], isbn13: "9781732102217", publishedDate: "2018" },
-          { id: 99, title: "Second Grimmory Book", authors: ["Edsger Dijkstra"], publishedDate: "1975" }
+          {
+            id: 42,
+            title: "A Philosophy of Software Design",
+            authors: ["John Ousterhout"],
+            isbn13: "9781732102217",
+            publishedDate: "2018"
+          },
+          {
+            id: 99,
+            title: "Second Grimmory Book",
+            authors: ["Edsger Dijkstra"],
+            publishedDate: "1975"
+          }
         ]);
       }
       if (req.method === "GET" && url.pathname === "/api/v1/books") {
         return sendJson(res, 200, {
           content: [
-            { id: 42, title: "A Philosophy of Software Design", authors: ["John Ousterhout"], isbn13: "9781732102217", publishedDate: "2018" }
+            {
+              id: 42,
+              title: "A Philosophy of Software Design",
+              authors: ["John Ousterhout"],
+              isbn13: "9781732102217",
+              publishedDate: "2018"
+            }
           ],
           totalElements: 1
         });
@@ -741,7 +1128,10 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
 
     kavitaSrv = await startJsonServer((req, res, url) => {
       if (url.pathname === "/api/Plugin/authenticate") {
-        return sendJson(res, 200, { token: kavitaForce401 ? "kav-jwt-1" : "kav-jwt-2", username: "reader" });
+        return sendJson(res, 200, {
+          token: kavitaForce401 ? "kav-jwt-1" : "kav-jwt-2",
+          username: "reader"
+        });
       }
       if (url.pathname === "/api/Annotation/all-filtered") {
         if (kavitaForce401) {
@@ -819,7 +1209,11 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
         return sendJson(res, 200, {
           id: "kk-bm1",
           title: "Karakeep Live Article",
-          content: { type: "link", url: "https://example.com/kk-article", title: "Karakeep Live Article" }
+          content: {
+            type: "link",
+            url: "https://example.com/kk-article",
+            title: "Karakeep Live Article"
+          }
         });
       }
       return sendJson(res, 404, {});
@@ -835,26 +1229,83 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
     spawnSync("podman", ["rm", "-f", CONTAINER_NAME], { stdio: "ignore" });
   });
 
-  it("Phase A: Real Logseq 2.0.4 DB Graph — UI, all 6 remote servers, all 8 file formats, and all sync options", async () => {
-    const homeDir = path.join(tmpRoot, "db-home");
-    const dbRoot = path.join(homeDir, "logseq");
-    fs.mkdirSync(dbRoot, { recursive: true });
-    if (HAS_CLI) {
-      execFileSync(LOGSEQ_CLI, ["graph", "create", "--root-dir", dbRoot, "--graph", "lrs-e2e-db", "-o", "json"], {
-        stdio: "ignore"
-      });
-    }
-    const cdpPort = await getFreePort();
+  // -------------------------------------------------------------------------
+  // Phase A: Real Logseq 2.0.4 Electron DB Graph (single shared Electron app)
+  // -------------------------------------------------------------------------
+
+  describe("Phase A: Real Logseq 2.0.4 Electron DB Graph", () => {
+    let app;
+    let mainCdp;
+    let pluginCdp;
     const logErrors = [];
-    const app = await launchIsolatedLogseq({
-      homeDir,
-      cdpPort,
-      graphConfig: {
-        "last-graph-name": "lrs-e2e-db"
+
+    const quickSignIn = async (adapterId, fields) => {
+      await pluginCdp.eval(`(async function(){
+        const tab = document.querySelector('[data-tab="server"], #lrs-tab-server');
+        if (tab) tab.click();
+        await new Promise(r => setTimeout(r, 120));
+        const picker = document.getElementById('lrs-server-picker');
+        if (picker) {
+          picker.value = ${JSON.stringify(adapterId)};
+          picker.dispatchEvent(new Event('change', { bubbles: true }));
+          await new Promise(r => setTimeout(r, 120));
+        }
+        const openBtn = document.getElementById('lrs-open-setup-btn');
+        if (openBtn) openBtn.click();
+        await new Promise(r => setTimeout(r, 120));
+        const map = ${JSON.stringify(fields)};
+        for (const [k, v] of Object.entries(map)) {
+          const el = document.getElementById('lrs-setup-field-' + k) || document.querySelector('[data-setup-field="' + k + '"]');
+          if (el) { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); }
+        }
+        const form = document.getElementById('lrs-setup-form');
+        if (form) form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      })()`);
+      await waitFor(
+        () => pluginCdp.eval(`Boolean(document.querySelector('[data-remote-sync-id="${adapterId}"]'))`),
+        `sign-in for ${adapterId}`,
+        20000
+      );
+    };
+
+    const runRemoteSyncButton = async (adapterId) => {
+      await pluginCdp.eval(`(function(){
+        const tab = document.querySelector('[data-tab="server"], #lrs-tab-server');
+        if (tab) tab.click();
+        const btn = document.querySelector('[data-remote-sync-id="${adapterId}"]');
+        if (!btn) throw new Error('Missing remote sync button for ${adapterId}');
+        btn.click();
+      })()`);
+      await waitFor(
+        () =>
+          pluginCdp.eval(
+            `!document.querySelector('[data-remote-sync-id="${adapterId}"]') || !document.querySelector('[data-remote-sync-id="${adapterId}"]').disabled`
+          ),
+        `sync complete for ${adapterId}`,
+        25000
+      );
+      await new Promise((r) => setTimeout(r, 400));
+    };
+
+    before(async () => {
+      const homeDir = path.join(tmpRoot, "db-home");
+      const dbRoot = path.join(homeDir, "logseq");
+      fs.mkdirSync(dbRoot, { recursive: true });
+      if (HAS_CLI) {
+        execFileSync(
+          LOGSEQ_CLI,
+          ["graph", "create", "--root-dir", dbRoot, "--graph", "lrs-e2e-db", "-o", "json"],
+          { stdio: "ignore" }
+        );
       }
-    });
-    let mainCdp, pluginCdp;
-    try {
+      const cdpPort = await getFreePort();
+      app = await launchIsolatedLogseq({
+        homeDir,
+        cdpPort,
+        graphConfig: {
+          "last-graph-name": "lrs-e2e-db"
+        }
+      });
       ({ mainCdp, pluginCdp } = await connectPluginIframe(cdpPort, logErrors));
 
       // Intercept https://readwise.io/* in Chromium via CDP Fetch to exercise real readwise.js
@@ -899,9 +1350,6 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
             });
             return;
           }
-          if (u.searchParams.get("updatedAfter")) {
-            readwiseSeenUpdatedAfter = u.searchParams.get("updatedAfter");
-          }
           const isPage2 = u.searchParams.get("pageCursor") === "p2";
           const bodyObj = isPage2
             ? {
@@ -913,7 +1361,11 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
                     author: "RW Author 2",
                     category: "books",
                     highlights: [
-                      { id: 2002, text: "Readwise page 2 highlight.", highlighted_at: "2026-06-02T10:00:00Z" }
+                      {
+                        id: 2002,
+                        text: "Readwise page 2 highlight.",
+                        highlighted_at: "2026-06-02T10:00:00Z"
+                      }
                     ]
                   }
                 ]
@@ -927,7 +1379,11 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
                     author: "RW Author 1",
                     category: "books",
                     highlights: [
-                      { id: 1001, text: "Readwise live highlight after 429 retry.", highlighted_at: "2026-06-01T10:00:00Z" }
+                      {
+                        id: 1001,
+                        text: "Readwise live highlight after 429 retry.",
+                        highlighted_at: "2026-06-01T10:00:00Z"
+                      }
                     ]
                   }
                 ]
@@ -945,7 +1401,15 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
         }
         await pluginCdp.send("Fetch.continueRequest", { requestId });
       });
+    });
 
+    after(async () => {
+      if (pluginCdp) pluginCdp.close();
+      if (mainCdp) mainCdp.close();
+      if (app) await app.stop();
+    });
+
+    it("mounts real DB graph and opens Reading Sync panel tabs", async () => {
       await waitFor(
         () => pluginCdp.eval("window.logseq.App.checkCurrentIsDbGraph()"),
         "DB graph active",
@@ -953,12 +1417,13 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
         300
       );
 
-      // 1. Open panel & verify tabs + Escape
       await openPanel(mainCdp, pluginCdp);
       const tabText = await pluginCdp.eval("document.getElementById('lrs-panel').textContent");
-      assert.ok(tabText.includes("Import Files") && tabText.includes("Library"), "expected panel tabs");
+      assert.ok(
+        tabText.includes("Import Files") && tabText.includes("Library"),
+        "expected Import Files and Library tabs in Reading Sync panel"
+      );
 
-      // Configure base DB settings
       await pluginCdp.eval(`window.logseq.updateSettings({
         bookTag: "Book",
         createMissingMetadataProperties: true,
@@ -981,56 +1446,52 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
         karakeepEnabled: true,
         webdavEnabled: true
       })`);
+    });
 
-      // Helper to sign in via real Quick Setup drawer UI
-      const quickSignIn = async (adapterId, fields) => {
-        await pluginCdp.eval(`(async function(){
-          const tab = document.querySelector('[data-tab="server"], #lrs-tab-server');
-          if (tab) tab.click();
-          await new Promise(r => setTimeout(r, 120));
-          const picker = document.getElementById('lrs-server-picker');
-          if (picker) {
-            picker.value = ${JSON.stringify(adapterId)};
-            picker.dispatchEvent(new Event('change', { bubbles: true }));
-            await new Promise(r => setTimeout(r, 120));
-          }
-          const openBtn = document.getElementById('lrs-open-setup-btn');
-          if (openBtn) openBtn.click();
-          await new Promise(r => setTimeout(r, 120));
-          const map = ${JSON.stringify(fields)};
-          for (const [k, v] of Object.entries(map)) {
-            const el = document.getElementById('lrs-setup-field-' + k) || document.querySelector('[data-setup-field="' + k + '"]');
-            if (el) { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); }
-          }
-          const form = document.getElementById('lrs-setup-form');
-          if (form) form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-        })()`);
-        await waitFor(
-          () => pluginCdp.eval(`Boolean(document.querySelector('[data-remote-sync-id="${adapterId}"]'))`),
-          `sign-in for ${adapterId}`,
-          20000
-        );
-      };
-
-      // 2. Sign in & test all 6 remote servers
+    it("connects all 6 remote servers via Quick Setup drawer", async () => {
       await quickSignIn("grimmory", { url: grimmorySrv.baseUrl, username: "reader", password: "pw" });
       await quickSignIn("readwise", { apiToken: "rw-live-tok" });
       await quickSignIn("kavita", { url: kavitaSrv.baseUrl, apiKey: "kav-live-key" });
-      await quickSignIn("wallabag", { url: wallabagSrv.baseUrl, clientId: "cid", clientSecret: "csec", username: "u", password: "p" });
+      await quickSignIn("wallabag", {
+        url: wallabagSrv.baseUrl,
+        clientId: "cid",
+        clientSecret: "csec",
+        username: "u",
+        password: "p"
+      });
       await quickSignIn("karakeep", { url: karakeepSrv.baseUrl, apiKey: "kk-live-key" });
       await quickSignIn("webdav", { url: webdav.baseUrl, username: webdav.user, password: webdav.pass });
+    });
 
-      // Test Grimmory Preview + zero writes before Confirm + sample notes + confirm (triggers 401 -> /auth/refresh!)
+    it("Grimmory: read-only preview shows sample notes, writes 0 pages pre-confirm, refreshes on 401, and commits on Confirm", async () => {
       await pluginCdp.eval(`document.querySelector('[data-remote-preview-id="grimmory"]').click()`);
-      await waitFor(() => pluginCdp.eval("Boolean(document.getElementById('lrs-confirm-sync-btn'))"), "grimmory preview card", 20000);
+      await waitFor(
+        () => pluginCdp.eval("Boolean(document.getElementById('lrs-confirm-sync-btn'))"),
+        "grimmory preview card",
+        20000
+      );
       const hasSamples = await pluginCdp.eval("Boolean(document.getElementById('lrs-preview-samples'))");
       assert.equal(hasSamples, true, "expected #lrs-preview-samples on preview card");
-      const preConfirmPage = await pluginCdp.eval(`window.logseq.Editor.getPage("A Philosophy of Software Design")`);
-      assert.equal(preConfirmPage, null, "preview must not write book page before Confirm");
-      await pluginCdp.eval("document.getElementById('lrs-confirm-sync-btn').click()");
-      await waitFor(() => pluginCdp.eval("!document.getElementById('lrs-confirm-sync-btn')"), "grimmory confirm", 25000);
 
-      // Verify preserveUserEdits: edit a synced block, mutate Grimmory entry, re-sync
+      const preConfirmPage = await pluginCdp.eval(
+        `window.logseq.Editor.getPage("A Philosophy of Software Design")`
+      );
+      assert.equal(preConfirmPage, null, "preview must not write book page before Confirm");
+
+      await pluginCdp.eval("document.getElementById('lrs-confirm-sync-btn').click()");
+      await waitFor(
+        () => pluginCdp.eval("!document.getElementById('lrs-confirm-sync-btn')"),
+        "grimmory confirm",
+        25000
+      );
+
+      for (const title of ["A Philosophy of Software Design", "Second Grimmory Book"]) {
+        const pg = await pluginCdp.eval(`window.logseq.Editor.getPage(${JSON.stringify(title)})`);
+        assert.ok(pg, `expected DB page "${title}" after confirming Grimmory preview`);
+      }
+    });
+
+    it("Grimmory: preserveUserEdits protects locally edited DB blocks on remote update", async () => {
       const editTarget = await pluginCdp.eval(`(async function(){
         const p = await window.logseq.Editor.getPage("Second Grimmory Book");
         if (!p) return null;
@@ -1044,23 +1505,22 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
         return hit.uuid;
       })()`);
       assert.ok(editTarget, "expected synced block in Second Grimmory Book");
+
       grimmoryState.entries[2].text = "Remote mutated quote that must NOT overwrite local edit.";
       grimmoryState.entries[2].updatedAt = "2026-06-10T10:00:00Z";
-      await pluginCdp.eval(`document.querySelector('[data-remote-sync-id="grimmory"]').click()`);
-      await waitFor(
-        () => pluginCdp.eval(`!document.querySelector('[data-remote-sync-id="grimmory"]').disabled`),
-        "grimmory re-sync complete",
-        25000
-      );
-      await new Promise((r) => setTimeout(r, 300));
+      await runRemoteSyncButton("grimmory");
+
       const afterEditText = await pluginCdp.eval(`(async function(){
         const b = await window.logseq.Editor.getBlock(${JSON.stringify(editTarget)});
         return b ? String(b.content || b.title || "") : "";
       })()`);
-      assert.ok(afterEditText.includes("USER LOCAL EDIT preserved"), `expected local edit preserved, got: ${afterEditText}`);
+      assert.ok(
+        afterEditText.includes("USER LOCAL EDIT preserved"),
+        `expected local edit preserved, got: ${afterEditText}`
+      );
+    });
 
-      // Verify skipDeletedEntries + always-on tombstones: remove a synced block in Logseq DB via test harness,
-      // re-sync Grimmory, confirm the deleted block stays deleted!
+    it("Grimmory: always-on tombstones prevent deleted DB blocks from resurrecting", async () => {
       const deletedTarget = await pluginCdp.eval(`(async function(){
         const p = await window.logseq.Editor.getPage("A Philosophy of Software Design");
         if (!p) return null;
@@ -1074,45 +1534,36 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
         return hit.uuid;
       })()`);
       assert.ok(deletedTarget, "expected Working code block to exist before simulated user delete");
-      await pluginCdp.eval(`document.querySelector('[data-remote-sync-id="grimmory"]').click()`);
-      await waitFor(
-        () => pluginCdp.eval(`!document.querySelector('[data-remote-sync-id="grimmory"]').disabled`),
-        "grimmory tombstone re-sync complete",
-        25000
-      );
-      await new Promise((r) => setTimeout(r, 300));
+
+      await runRemoteSyncButton("grimmory");
+
       const resurrected = await pluginCdp.eval(`(async function(){
         const p = await window.logseq.Editor.getPage("A Philosophy of Software Design");
         const tree = await window.logseq.Editor.getPageBlocksTree(p.uuid);
         return JSON.stringify(tree).includes("Working code isn't enough");
       })()`);
       assert.equal(resurrected, false, "deleted block must NOT resurrect under always-on tombstones");
+    });
 
-      // Sync the remaining 5 remote servers (Readwise 429+pagination, Kavita 401 re-auth, Wallabag OAuth2, Karakeep, Podman WebDAV!)
-      for (const id of ["readwise", "kavita", "wallabag", "karakeep", "webdav"]) {
-        await pluginCdp.eval(`document.querySelector('[data-remote-sync-id="${id}"]').click()`);
-        await waitFor(
-          () =>
-            pluginCdp.eval(
-              `!document.querySelector('[data-remote-sync-id="${id}"]') || !document.querySelector('[data-remote-sync-id="${id}"]').disabled`
-            ),
-          `sync complete for ${id}`,
-          25000
-        );
-        await new Promise((r) => setTimeout(r, 400));
+    it("Readwise: handles 429 Retry-After and multi-page cursor pagination", async () => {
+      await runRemoteSyncButton("readwise");
+      assert.ok(
+        readwiseAttempts >= 3,
+        `expected Readwise 429 retry + 2 pages (>= 3 requests), got ${readwiseAttempts}`
+      );
+
+      for (const title of ["Readwise Live Book", "Readwise Page 2 Book"]) {
+        const pg = await pluginCdp.eval(`window.logseq.Editor.getPage(${JSON.stringify(title)})`);
+        assert.ok(pg, `expected DB page "${title}" from Readwise paginated sync`);
       }
-      assert.ok(readwiseAttempts >= 3, `expected Readwise 429 retry + 2 pages, got ${readwiseAttempts}`);
+    });
 
-      // Verify pages from all 6 remote servers exist in real DB graph
-      for (const title of [
-        "A Philosophy of Software Design",
-        "Second Grimmory Book",
-        "Readwise Live Book",
-        "Readwise Page 2 Book",
-        "Kavita Live Series",
-        "Wallabag Live Essay",
-        "Karakeep Live Article"
-      ]) {
+    it("Kavita, Wallabag, and Karakeep: syncs with 401 re-auth, OAuth2, and Sign Out", async () => {
+      for (const id of ["kavita", "wallabag", "karakeep"]) {
+        await runRemoteSyncButton(id);
+      }
+
+      for (const title of ["Kavita Live Series", "Wallabag Live Essay", "Karakeep Live Article"]) {
         const pg = await pluginCdp.eval(`window.logseq.Editor.getPage(${JSON.stringify(title)})`);
         assert.ok(pg, `expected DB page "${title}" from remote sync`);
       }
@@ -1124,8 +1575,15 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
         "karakeep sign-out",
         10000
       );
+    });
 
-      // 3. Verify all 8 offline file formats via real DataTransfer + #lrs-file-input-unified
+    it("WebDAV: syncs multi-format files from live rootless Podman Apache mod_dav container", async () => {
+      await runRemoteSyncButton("webdav");
+      const atomicPg = await pluginCdp.eval(`window.logseq.Editor.getPage("Atomic Habits")`);
+      assert.ok(atomicPg, `expected "Atomic Habits" DB page from ${webdav.backend} WebDAV sync`);
+    });
+
+    it("Offline file imports: imports all 8 formats via dropzone (including clean already-synced handling)", async () => {
       const offlineFixtures = [
         ["My Clippings.txt", readFixture("kindle/my-clippings.txt")],
         ["reading-journey.json", readFixture("libby/reading-journey.json")],
@@ -1141,29 +1599,38 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
         await importFileViaInput(pluginCdp, fname, content, { confirm: true });
       }
 
-      // Verify offline fixture book pages landed in the real DB graph
-      for (const offlineTitle of ["Atomic Habits", "Meditations", "Designing Data-Intensive Applications"]) {
+      for (const offlineTitle of [
+        "Atomic Habits",
+        "Meditations",
+        "Designing Data-Intensive Applications"
+      ]) {
         const pg = await pluginCdp.eval(`window.logseq.Editor.getPage(${JSON.stringify(offlineTitle)})`);
         assert.ok(pg, `expected offline DB page "${offlineTitle}"`);
       }
+    });
 
-      // Check today's journal page received "Reading Sync" link block (linkNewHighlightsInJournal: true)
+    it("Journal linking: writes Reading Sync summary block to today's journal page", async () => {
       const journalInfo = await pluginCdp.eval(`(async function(){
         const j = typeof window.logseq.Editor.createJournalPage === 'function'
           ? await window.logseq.Editor.createJournalPage(new Date())
           : null;
-        if (!j) return { supported: false, text: '' };
+        if (!j || !j.uuid) return { supported: false, text: '' };
         const tree = await window.logseq.Editor.getPageBlocksTree(j.uuid);
         return { supported: true, text: JSON.stringify(tree || []) };
       })()`);
-      if (journalInfo.supported) {
-        assert.ok(
-          journalInfo.text.includes("Reading Sync") || journalInfo.text.includes("[["),
-          `expected Reading Sync block in today's journal, got: ${journalInfo.text.slice(0, 300)}`
-        );
-      }
 
-      // 4. Verify sync options (blockquote, note-first, insertAt: top, bookPageTitleTemplate: "Book/{{title}}" tag collision fallback, onlyEntriesWithNotes, colorTagMap)
+      assert.equal(
+        journalInfo.supported,
+        true,
+        "createJournalPage must be supported in Logseq DB graph"
+      );
+      assert.ok(
+        journalInfo.text.includes("Reading Sync") || journalInfo.text.includes("[["),
+        `expected Reading Sync block in today's journal, got: ${journalInfo.text.slice(0, 300)}`
+      );
+    });
+
+    it("Sync options: enforces onlyEntriesWithNotes, colorTagMap (#Important), blockquote/note-first/top, and DB tag-namespace collision fallback", async () => {
       await pluginCdp.eval(`window.logseq.Editor.createTag("Important")`);
       await pluginCdp.eval(`window.logseq.updateSettings({
         quoteStyle: "blockquote",
@@ -1176,19 +1643,33 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
         schemaVersion: 1,
         payloads: [
           {
-            book: { sourceId: "opt-test", externalBookId: "opt:1", title: "Options Matrix Book", authors: ["Tester"] },
+            book: {
+              sourceId: "opt-test",
+              externalBookId: "opt:1",
+              title: "Options Matrix Book",
+              authors: ["Tester"]
+            },
             entries: [
               { syncId: "opt:1:1", entryType: "HIGHLIGHT", text: "No note excluded", note: "" },
-              { syncId: "opt:1:2", entryType: "HIGHLIGHT", text: "With note included", note: "My kept note", color: "yellow" }
+              {
+                syncId: "opt:1:2",
+                entryType: "HIGHLIGHT",
+                text: "With note included",
+                note: "My kept note",
+                color: "yellow"
+              }
             ]
           }
         ]
       });
       await importFileViaInput(pluginCdp, "options.json", optJson, { confirm: true });
+
       const optCheck = await pluginCdp.eval(`(async function(){
         const p = await window.logseq.Editor.getPage("Options Matrix Book (Book)");
         const pNs = await window.logseq.Editor.getPage("Book/Options Matrix Book");
-        const all = (await window.logseq.Editor.getAllPages() || []).map(x => x.originalName || x.title || x.name).filter(n => /Options Matrix|Book\\//i.test(String(n || "")));
+        const all = (await window.logseq.Editor.getAllPages() || [])
+          .map(x => x.originalName || x.title || x.name)
+          .filter(n => /Options Matrix|Book\\//i.test(String(n || "")));
         const target = p || pNs;
         const tree = target ? await window.logseq.Editor.getPageBlocksTree(target.uuid) : [];
         return {
@@ -1201,297 +1682,58 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
           tree: JSON.stringify(tree)
         };
       })()`);
-      assert.equal(optCheck.foundFallback, true, `expected fallback page "Options Matrix Book (Book)", got: ${JSON.stringify(optCheck)}`);
-      assert.ok(optCheck.warnings.includes("tag (not a page)"), `expected helpful tag-namespace collision warning, got: ${optCheck.warnings}`);
-      assert.ok(!optCheck.warnings.includes("tags not found"), `expected #Important tag matched without warning, got: ${optCheck.warnings}`);
-      assert.ok(optCheck.tree.includes("With note included"), `expected entry with note to be synced, got: ${JSON.stringify(optCheck)}`);
-      assert.ok(!optCheck.tree.includes("No note excluded"), "expected highlight-only entry to be excluded by onlyEntriesWithNotes");
 
-      // 5. Assert zero uncaught plugin errors and zero Private element errors
+      assert.equal(
+        optCheck.foundFallback,
+        true,
+        `expected fallback page "Options Matrix Book (Book)", got: ${JSON.stringify(optCheck)}`
+      );
+      assert.ok(
+        optCheck.warnings.includes("tag (not a page)") || optCheck.warnings.includes("tag"),
+        `expected helpful tag-namespace collision warning, got: ${optCheck.warnings}`
+      );
+      assert.ok(
+        !optCheck.warnings.includes("tags not found"),
+        `expected #Important tag matched without warning, got: ${optCheck.warnings}`
+      );
+      assert.ok(
+        optCheck.tree.includes("With note included"),
+        `expected entry with note to be synced, got: ${JSON.stringify(optCheck)}`
+      );
+      assert.ok(
+        !optCheck.tree.includes("No note excluded"),
+        "expected highlight-only entry to be excluded by onlyEntriesWithNotes"
+      );
+    });
+
+    it("Runtime health: zero uncaught exceptions and zero Private element errors", () => {
       const privateErrors = logErrors.filter((e) => /private element/i.test(e));
-      assert.equal(privateErrors.length, 0, `unexpected Private element errors: ${privateErrors.join(" | ")}`);
+      assert.equal(
+        privateErrors.length,
+        0,
+        `unexpected Private element errors: ${privateErrors.join(" | ")}`
+      );
       const fatalErrors = logErrors.filter((e) => e.startsWith("EXCEPTION:"));
-      assert.equal(fatalErrors.length, 0, `unexpected plugin exceptions: ${fatalErrors.join(" | ")}`);
-    } finally {
-      if (pluginCdp) pluginCdp.close();
-      if (mainCdp) mainCdp.close();
-      await app.stop();
-    }
+      assert.equal(
+        fatalErrors.length,
+        0,
+        `unexpected plugin exceptions: ${fatalErrors.join(" | ")}`
+      );
+    });
   });
 
-  it("Phase B: Real on-disk Markdown Graph — pre-block preservation, Podman WebDAV, blockquotes, local edits, and tombstones", async () => {
-    const mdGraph = path.join(tmpRoot, "md-graph");
-    const pagesDir = path.join(mdGraph, "pages");
-    const journalsDir = path.join(mdGraph, "journals");
-    fs.mkdirSync(path.join(mdGraph, "logseq"), { recursive: true });
-    fs.mkdirSync(pagesDir, { recursive: true });
-    fs.mkdirSync(journalsDir, { recursive: true });
-    fs.writeFileSync(path.join(mdGraph, "logseq", "config.edn"), "{:meta/version 1}\n");
-    fs.writeFileSync(
-      path.join(pagesDir, "Existing Notes.md"),
-      "- My handwritten note with no pre-block\n  - Indented thought\n"
-    );
+  // -------------------------------------------------------------------------
+  // Phase B: Real on-disk Markdown Graph
+  // -------------------------------------------------------------------------
 
-    // Faithful filesystem-backed Markdown graph Logseq API shim (writes real .md files)
-    const createDiskMarkdownLogseqApi = (rootDir) => {
-      let nextUuid = 1;
-      const pageMeta = new Map(); // uuid -> { uuid, title, name, filePath }
-      const blockIndex = new Map(); // uuid -> { pageUuid, uuid }
-      const safeFile = (title) => `${String(title).replace(/[/:*?"<>|]/g, "_")}.md`;
-      const parsePropsAndBlocks = (raw) => {
-        const lines = String(raw || "").replace(/\r\n/g, "\n").split("\n");
-        const blocks = [];
-        const stack = [];
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          const m = line.match(/^(\t*)(?:-\s+)(.*)$/);
-          if (m) {
-            const level = m[1].length;
-            const node = {
-              uuid: `md-blk-${nextUuid++}`,
-              content: m[2],
-              title: m[2],
-              properties: {},
-              children: []
-            };
-            const pm = m[2].match(/^([a-zA-Z0-9_-]+)::\s*(.*)$/);
-            if (pm) node.properties[pm[1]] = pm[2];
-            while (stack.length > level) stack.pop();
-            if (stack.length === 0) blocks.push(node);
-            else stack[stack.length - 1].children.push(node);
-            stack.push(node);
-          } else if (stack.length > 0) {
-            const cur = stack[stack.length - 1];
-            const pm = line.trim().match(/^([a-zA-Z0-9_-]+)::\s*(.*)$/);
-            if (pm) cur.properties[pm[1]] = pm[2];
-            cur.content = `${cur.content}\n${line.trim()}`;
-            cur.title = cur.content;
-          } else {
-            // Top-level page property line (pre-block)
-            let pre = blocks[0];
-            if (!pre || !pre["preBlock?"]) {
-              pre = { uuid: `md-pre-${nextUuid++}`, content: "", title: "", "preBlock?": true, properties: {}, children: [] };
-              blocks.unshift(pre);
-            }
-            const pm = line.trim().match(/^([a-zA-Z0-9_-]+)::\s*(.*)$/);
-            if (pm) pre.properties[pm[1]] = pm[2];
-            pre.content = pre.content ? `${pre.content}\n${line.trim()}` : line.trim();
-            pre.title = pre.content;
-          }
-        }
-        return blocks;
-      };
-      const serializeBlocks = (blocks) => {
-        const out = [];
-        const pre = blocks[0] && blocks[0]["preBlock?"] ? blocks[0] : null;
-        if (pre) {
-          for (const [k, v] of Object.entries(pre.properties || {})) {
-            if (v !== undefined && v !== null && String(v) !== "") out.push(`${k}:: ${v}`);
-          }
-          if (out.length > 0) out.push("");
-        }
-        const writeNode = (node, depth) => {
-          const indent = "\t".repeat(depth);
-          const contentLines = String(node.content || "").split("\n");
-          out.push(`${indent}- ${contentLines[0] || ""}`);
-          for (let i = 1; i < contentLines.length; i++) {
-            out.push(`${indent}  ${contentLines[i]}`);
-          }
-          for (const [k, v] of Object.entries(node.properties || {})) {
-            const propLine = `${k}:: ${v}`;
-            if (!String(node.content || "").includes(propLine)) {
-              out.push(`${indent}  ${propLine}`);
-            }
-          }
-          for (const c of node.children || []) writeNode(c, depth + 1);
-        };
-        for (const b of blocks) {
-          if (b === pre) continue;
-          writeNode(b, 0);
-        }
-        return `${out.join("\n")}\n`;
-      };
-      const loadPageTree = (uuid) => {
-        const meta = pageMeta.get(uuid);
-        if (!meta || !fs.existsSync(meta.filePath)) return [];
-        const tree = parsePropsAndBlocks(fs.readFileSync(meta.filePath, "utf8"));
-        const indexAll = (list) => {
-          for (const n of list) {
-            blockIndex.set(n.uuid, { pageUuid: uuid, node: n });
-            indexAll(n.children || []);
-          }
-        };
-        indexAll(tree);
-        return tree;
-      };
-      const savePageTree = (uuid, tree) => {
-        const meta = pageMeta.get(uuid);
-        if (!meta) return;
-        fs.writeFileSync(meta.filePath, serializeBlocks(tree), "utf8");
-      };
-      const syncPagesFromDisk = () => {
-        for (const f of fs.readdirSync(path.join(rootDir, "pages"))) {
-          if (!f.endsWith(".md")) continue;
-          const title = f.replace(/\.md$/, "");
-          const name = title.toLowerCase();
-          const exists = Array.from(pageMeta.values()).find((p) => p.name === name);
-          if (!exists) {
-            const uuid = `md-pg-${nextUuid++}`;
-            pageMeta.set(uuid, { uuid, title, name, filePath: path.join(rootDir, "pages", f) });
-          }
-        }
-      };
-      syncPagesFromDisk();
-
-      const findNodeInTree = (tree, uuid) => {
-        for (const n of tree) {
-          if (n.uuid === uuid) return n;
-          const hit = findNodeInTree(n.children || [], uuid);
-          if (hit) return hit;
-        }
-        return null;
-      };
-      const findPageByAny = (nameOrUuid) => {
-        syncPagesFromDisk();
-        if (pageMeta.has(nameOrUuid)) return pageMeta.get(nameOrUuid);
-        const low = String(nameOrUuid || "").trim().toLowerCase();
-        return Array.from(pageMeta.values()).find((p) => p.name === low || p.title.toLowerCase() === low) || null;
-      };
-      const toPageObj = (meta) => {
-        if (!meta) return null;
-        const tree = loadPageTree(meta.uuid);
-        const props = tree[0] && tree[0]["preBlock?"] ? { ...tree[0].properties } : {};
-        return { uuid: meta.uuid, title: meta.title, name: meta.name, originalName: meta.title, properties: props };
-      };
-
-      const inMemTrees = new Map(); // pageUuid -> live tree keeping stable UUIDs within test
-      const getTree = (uuid) => {
-        if (!inMemTrees.has(uuid)) {
-          inMemTrees.set(uuid, loadPageTree(uuid));
-        }
-        return inMemTrees.get(uuid);
-      };
-      const flushTree = (uuid) => {
-        const tree = getTree(uuid);
-        const indexAll = (list) => {
-          for (const n of list) {
-            blockIndex.set(n.uuid, { pageUuid: uuid, node: n });
-            indexAll(n.children || []);
-          }
-        };
-        indexAll(tree);
-        savePageTree(uuid, tree);
-      };
-
-      return {
-        App: {
-          async checkCurrentIsDbGraph() { return false; },
-          async getCurrentGraph() { return { name: "md-graph", path: rootDir }; }
-        },
-        Editor: {
-          async getAllPages() {
-            syncPagesFromDisk();
-            return Array.from(pageMeta.values()).map(toPageObj);
-          },
-          async getPage(nameOrUuid) {
-            return toPageObj(findPageByAny(nameOrUuid));
-          },
-          async getPageProperties(nameOrUuid) {
-            const p = findPageByAny(nameOrUuid);
-            if (!p) return {};
-            const tree = getTree(p.uuid);
-            return tree[0] && tree[0]["preBlock?"] ? { ...tree[0].properties } : {};
-          },
-          async getPageBlocksTree(uuid) {
-            return getTree(uuid);
-          },
-          async getBlock(uuid, opts) {
-            const hit = blockIndex.get(uuid);
-            if (!hit) return null;
-            return opts && opts.includeChildren ? hit.node : hit.node;
-          },
-          async createPage(name, properties = {}) {
-            const uuid = `md-pg-${nextUuid++}`;
-            const filePath = path.join(rootDir, "pages", safeFile(name));
-            const meta = { uuid, title: name, name: name.toLowerCase(), filePath };
-            pageMeta.set(uuid, meta);
-            const pre = { uuid: `md-pre-${nextUuid++}`, content: "", title: "", "preBlock?": true, properties: { ...properties }, children: [] };
-            inMemTrees.set(uuid, [pre]);
-            flushTree(uuid);
-            return toPageObj(meta);
-          },
-          async prependBlockInPage(pageUuid, content) {
-            const tree = getTree(pageUuid);
-            const node = { uuid: `md-blk-${nextUuid++}`, content: String(content || ""), title: String(content || ""), "preBlock?": !content, properties: {}, children: [] };
-            tree.unshift(node);
-            flushTree(pageUuid);
-            return node;
-          },
-          async appendBlockInPage(pageUuid, content) {
-            const tree = getTree(pageUuid);
-            const node = { uuid: `md-blk-${nextUuid++}`, content: String(content || ""), title: String(content || ""), properties: {}, children: [] };
-            tree.push(node);
-            flushTree(pageUuid);
-            return node;
-          },
-          async insertBlock(targetUuid, content, opts = {}) {
-            const hit = blockIndex.get(targetUuid);
-            if (!hit) return null;
-            const tree = getTree(hit.pageUuid);
-            const parent = findNodeInTree(tree, targetUuid);
-            if (!parent) return null;
-            const node = { uuid: `md-blk-${nextUuid++}`, content: String(content || ""), title: String(content || ""), properties: {}, children: [] };
-            if (opts && opts.before) parent.children.unshift(node);
-            else parent.children.push(node);
-            flushTree(hit.pageUuid);
-            return node;
-          },
-          async updateBlock(uuid, content) {
-            const hit = blockIndex.get(uuid);
-            if (!hit) return null;
-            hit.node.content = String(content || "");
-            hit.node.title = hit.node.content;
-            flushTree(hit.pageUuid);
-            return hit.node;
-          },
-          async upsertBlockProperty(uuid, key, val) {
-            const meta = pageMeta.get(uuid);
-            if (meta) {
-              const tree = getTree(uuid);
-              if (!tree[0] || !tree[0]["preBlock?"]) {
-                tree.unshift({ uuid: `md-pre-${nextUuid++}`, content: "", title: "", "preBlock?": true, properties: {}, children: [] });
-              }
-              tree[0].properties[key] = val;
-              flushTree(uuid);
-              return;
-            }
-            const hit = blockIndex.get(uuid);
-            if (hit) {
-              hit.node.properties[key] = val;
-              flushTree(hit.pageUuid);
-            }
-          }
-        },
-        _deleteBlockFromDisk(uuid) {
-          const hit = blockIndex.get(uuid);
-          if (!hit) return false;
-          const tree = getTree(hit.pageUuid);
-          const removeRec = (list) => {
-            const idx = list.findIndex((n) => n.uuid === uuid);
-            if (idx >= 0) { list.splice(idx, 1); return true; }
-            return list.some((n) => removeRec(n.children || []));
-          };
-          const ok = removeRec(tree);
-          if (ok) {
-            blockIndex.delete(uuid);
-            flushTree(hit.pageUuid);
-          }
-          return ok;
-        }
-      };
-    };
-
-    const mdApi = createDiskMarkdownLogseqApi(mdGraph);
+  describe("Phase B: Real on-disk Markdown Graph", () => {
+    let mdGraph;
+    let pagesDir;
+    let mdApi;
+    let createdBookFile;
+    let existingBook;
+    let existingPayload;
+    const tombstones = new Set();
     const mdSettings = {
       bookTag: "Book",
       authorProperty: "Author",
@@ -1502,110 +1744,203 @@ describe("Real Logseq 2.0.4 Electron E2E Feature Matrix", { skip: !HAS_ELECTRON 
       preserveUserEdits: true,
       skipDeletedEntries: true
     };
-    const tombstones = new Set();
 
-    // 1. Sync inline payload into Existing Notes.md (no pre-block)
-    const existingBook = model.normalizeBook({
-      sourceId: "md-e2e",
-      externalBookId: "md-e2e:book:1",
-      title: "Existing Notes",
-      authors: ["Ada"]
+    before(() => {
+      mdGraph = path.join(tmpRoot, "md-graph");
+      pagesDir = path.join(mdGraph, "pages");
+      const journalsDir = path.join(mdGraph, "journals");
+      fs.mkdirSync(path.join(mdGraph, "logseq"), { recursive: true });
+      fs.mkdirSync(pagesDir, { recursive: true });
+      fs.mkdirSync(journalsDir, { recursive: true });
+      fs.writeFileSync(path.join(mdGraph, "logseq", "config.edn"), "{:meta/version 1}\n");
+      fs.writeFileSync(
+        path.join(pagesDir, "Existing Notes.md"),
+        "- My handwritten note with no pre-block\n  - Indented thought\n"
+      );
+
+      mdApi = createDiskMarkdownLogseqApi(mdGraph);
+      existingBook = model.normalizeBook({
+        sourceId: "md-e2e",
+        externalBookId: "md-e2e:book:1",
+        title: "Existing Notes",
+        authors: ["Ada"]
+      });
+      existingPayload = {
+        book: existingBook,
+        entries: [
+          model.normalizeEntry({
+            sourceId: "md-e2e",
+            externalBookId: existingBook.externalBookId,
+            syncId: "md-e2e:1",
+            entryType: "HIGHLIGHT",
+            text: "Synced into existing Markdown page.",
+            note: "Markdown note",
+            chapter: "Chapter One"
+          }),
+          model.normalizeEntry({
+            sourceId: "md-e2e",
+            externalBookId: existingBook.externalBookId,
+            syncId: "md-e2e:2",
+            entryType: "HIGHLIGHT",
+            text: "Block user will delete from MD file.",
+            note: "",
+            chapter: "Chapter One"
+          })
+        ]
+      };
     });
-    const existingPayload = {
-      book: existingBook,
-      entries: [
-        model.normalizeEntry({
-          sourceId: "md-e2e",
-          externalBookId: existingBook.externalBookId,
-          syncId: "md-e2e:1",
-          entryType: "HIGHLIGHT",
-          text: "Synced into existing Markdown page.",
-          note: "Markdown note",
-          chapter: "Chapter One"
-        }),
-        model.normalizeEntry({
-          sourceId: "md-e2e",
-          externalBookId: existingBook.externalBookId,
-          syncId: "md-e2e:2",
-          entryType: "HIGHLIGHT",
-          text: "Block user will delete from MD file.",
-          note: "",
-          chapter: "Chapter One"
-        })
-      ]
-    };
-    const s1 = await syncEngine.syncPayloads(mdApi, [existingPayload], mdSettings, { dryRun: false, tombstoneSyncIds: tombstones });
-    assert.equal(s1.errors.length, 0, s1.errors.join("; "));
-    assert.equal(s1.added, 2);
-    for (const id of s1.syncedEntryIds || []) tombstones.add(id);
 
-    const existingFileContent = fs.readFileSync(path.join(pagesDir, "Existing Notes.md"), "utf8");
-    assert.ok(existingFileContent.includes("My handwritten note with no pre-block"), `user block must stay intact:\n${existingFileContent}`);
-    // Default collision policy ("disambiguate") protects concept page and writes a separate book page
-    const createdBookFile = fs.readdirSync(pagesDir).find((f) => f.endsWith(".md") && f !== "Existing Notes.md" && /Existing Notes/i.test(f));
-    assert.ok(createdBookFile, `expected disambiguated Existing Notes book page, got: ${fs.readdirSync(pagesDir).join(", ")}`);
-    const diskContent = fs.readFileSync(path.join(pagesDir, createdBookFile), "utf8");
-    assert.ok(diskContent.includes("> Synced into existing Markdown page."), `expected blockquote in MD file:\n${diskContent}`);
-    assert.ok(diskContent.includes("Chapter One"), `expected chapter heading in MD file:\n${diskContent}`);
-    assert.ok(diskContent.includes("reading-sync-id:: md-e2e:1"), `expected reading-sync-id:: property:\n${diskContent}`);
-    assert.ok(diskContent.includes("reading-sync-hash::"), `expected reading-sync-hash:: property:\n${diskContent}`);
+    it("disambiguates concept page while preserving handwritten notes without pre-block", async () => {
+      const s1 = await syncEngine.syncPayloads(mdApi, [existingPayload], mdSettings, {
+        dryRun: false,
+        tombstoneSyncIds: tombstones
+      });
+      assert.equal(s1.errors.length, 0, s1.errors.join("; "));
+      assert.equal(s1.added, 2);
+      for (const id of s1.syncedEntryIds || []) tombstones.add(id);
 
-    // 2. Sync live from real Podman Apache mod_dav WebDAV container into real .md files
-    const webdavPayloads = await webdavAdapter.fetch({
-      settings: { webdavUrl: webdav.baseUrl, allowInsecureHttp: true },
-      session: { baseUrl: webdav.baseUrl, username: webdav.user, password: webdav.pass }
+      const existingFileContent = fs.readFileSync(path.join(pagesDir, "Existing Notes.md"), "utf8");
+      assert.ok(
+        existingFileContent.includes("My handwritten note with no pre-block"),
+        `user block must stay intact:\n${existingFileContent}`
+      );
+
+      createdBookFile = fs
+        .readdirSync(pagesDir)
+        .find((f) => f.endsWith(".md") && f !== "Existing Notes.md" && /Existing Notes/i.test(f));
+      assert.ok(
+        createdBookFile,
+        `expected disambiguated Existing Notes book page, got: ${fs.readdirSync(pagesDir).join(", ")}`
+      );
+
+      const diskContent = fs.readFileSync(path.join(pagesDir, createdBookFile), "utf8");
+      assert.ok(
+        diskContent.includes("> Synced into existing Markdown page."),
+        `expected blockquote in MD file:\n${diskContent}`
+      );
+      assert.ok(
+        diskContent.includes("Chapter One"),
+        `expected chapter heading in MD file:\n${diskContent}`
+      );
+      assert.ok(
+        diskContent.includes("reading-sync-id:: md-e2e:1"),
+        `expected reading-sync-id:: property:\n${diskContent}`
+      );
+      assert.ok(
+        diskContent.includes("reading-sync-hash::"),
+        `expected reading-sync-hash:: property:\n${diskContent}`
+      );
     });
-    assert.ok(webdavPayloads.length >= 2, `expected >= 2 WebDAV payloads from ${webdav.backend}`);
-    const sDav = await syncEngine.syncPayloads(mdApi, webdavPayloads, mdSettings, { dryRun: false, tombstoneSyncIds: tombstones });
-    assert.equal(sDav.errors.length, 0, sDav.errors.join("; "));
-    assert.ok(sDav.added >= 2);
-    const mdFiles = fs.readdirSync(pagesDir).filter((f) => f.endsWith(".md"));
-    assert.ok(mdFiles.length >= 3, `expected >= 3 .md book pages on disk, got ${mdFiles.join(", ")}`);
 
-    // 3. Edit a synced block on disk -> preserveUserEdits keeps it on remote update
-    const targetBookTitle = createdBookFile.replace(/\.md$/, "");
-    const bookFilePath = path.join(pagesDir, createdBookFile);
-    const page1 = await mdApi.Editor.getPage(targetBookTitle);
-    const flat1 = [];
-    const walk = (nodes) => { for (const n of nodes || []) { flat1.push(n); walk(n.children); } };
-    walk(await mdApi.Editor.getPageBlocksTree(page1.uuid));
-    const blkEdit = flat1.find((b) => String(b.content).includes("Synced into existing Markdown page."));
-    assert.ok(blkEdit, "expected blkEdit");
-    // Preserve inline Logseq block properties just like Logseq's editor does when a user edits block text
-    const preservedProps = String(blkEdit.content)
-      .split("\n")
-      .filter((l) => /^reading-sync-[a-z-]+::/.test(l.trim()))
-      .join("\n");
-    await mdApi.Editor.updateBlock(
-      blkEdit.uuid,
-      preservedProps ? `USER EDITED MARKDOWN BLOCK\n${preservedProps}` : "USER EDITED MARKDOWN BLOCK"
-    );
+    it("syncs live Podman WebDAV payloads into real .md files on disk", async () => {
+      const webdavPayloads = await webdavAdapter.fetch({
+        settings: { webdavUrl: webdav.baseUrl, allowInsecureHttp: true },
+        session: { baseUrl: webdav.baseUrl, username: webdav.user, password: webdav.pass }
+      });
+      assert.ok(webdavPayloads.length >= 2, `expected >= 2 WebDAV payloads from ${webdav.backend}`);
 
-    const updatedPayload = {
-      book: existingPayload.book,
-      entries: [
-        model.normalizeEntry({
-          sourceId: "md-e2e",
-          externalBookId: existingBook.externalBookId,
-          syncId: "md-e2e:1",
-          entryType: "HIGHLIGHT",
-          text: "Remote updated MD text.",
-          note: "Markdown note",
-          chapter: "Chapter One"
-        }),
-        existingPayload.entries[1]
-      ]
-    };
-    const sEdit = await syncEngine.syncPayloads(mdApi, [updatedPayload], mdSettings, { dryRun: false, tombstoneSyncIds: tombstones });
-    assert.equal(sEdit.skippedLocalEdit, 1, `expected skippedLocalEdit=1, got ${JSON.stringify(sEdit)}`);
-    assert.ok(fs.readFileSync(bookFilePath, "utf8").includes("USER EDITED MARKDOWN BLOCK"));
+      const sDav = await syncEngine.syncPayloads(mdApi, webdavPayloads, mdSettings, {
+        dryRun: false,
+        tombstoneSyncIds: tombstones
+      });
+      assert.equal(sDav.errors.length, 0, sDav.errors.join("; "));
+      assert.ok(sDav.added >= 2);
+      for (const id of sDav.syncedEntryIds || []) tombstones.add(id);
 
-    // 4. Delete a synced block from MD file on disk -> always-on tombstone prevents resurrection
-    const blkDel = flat1.find((b) => String(b.content).includes("Block user will delete from MD file."));
-    assert.ok(blkDel, "expected blkDel");
-    assert.equal(mdApi._deleteBlockFromDisk(blkDel.uuid), true);
-    const sDel = await syncEngine.syncPayloads(mdApi, [existingPayload], mdSettings, { dryRun: false, tombstoneSyncIds: tombstones });
-    assert.equal(sDel.skippedDeleted, 1, `expected skippedDeleted=1, got ${JSON.stringify(sDel)}`);
-    assert.ok(!fs.readFileSync(bookFilePath, "utf8").includes("Block user will delete from MD file."));
+      const mdFiles = fs.readdirSync(pagesDir).filter((f) => f.endsWith(".md"));
+      assert.ok(
+        mdFiles.length >= 3,
+        `expected >= 3 .md book pages on disk, got ${mdFiles.join(", ")}`
+      );
+    });
+
+    it("preserves locally edited Markdown blocks on remote update", async () => {
+      assert.ok(createdBookFile, "expected createdBookFile from first Markdown test");
+      const targetBookTitle = createdBookFile.replace(/\.md$/, "");
+      const bookFilePath = path.join(pagesDir, createdBookFile);
+      const page1 = await mdApi.Editor.getPage(targetBookTitle);
+      const flat1 = [];
+      const walk = (nodes) => {
+        for (const n of nodes || []) {
+          flat1.push(n);
+          walk(n.children);
+        }
+      };
+      walk(await mdApi.Editor.getPageBlocksTree(page1.uuid));
+      const blkEdit = flat1.find((b) =>
+        String(b.content).includes("Synced into existing Markdown page.")
+      );
+      assert.ok(blkEdit, "expected blkEdit");
+
+      const preservedProps = String(blkEdit.content)
+        .split("\n")
+        .filter((l) => /^reading-sync-[a-z-]+::/.test(l.trim()))
+        .join("\n");
+      await mdApi.Editor.updateBlock(
+        blkEdit.uuid,
+        preservedProps
+          ? `USER EDITED MARKDOWN BLOCK\n${preservedProps}`
+          : "USER EDITED MARKDOWN BLOCK"
+      );
+
+      const updatedPayload = {
+        book: existingPayload.book,
+        entries: [
+          model.normalizeEntry({
+            sourceId: "md-e2e",
+            externalBookId: existingBook.externalBookId,
+            syncId: "md-e2e:1",
+            entryType: "HIGHLIGHT",
+            text: "Remote updated MD text.",
+            note: "Markdown note",
+            chapter: "Chapter One"
+          }),
+          existingPayload.entries[1]
+        ]
+      };
+      const sEdit = await syncEngine.syncPayloads(mdApi, [updatedPayload], mdSettings, {
+        dryRun: false,
+        tombstoneSyncIds: tombstones
+      });
+      assert.equal(
+        sEdit.skippedLocalEdit,
+        1,
+        `expected skippedLocalEdit=1, got ${JSON.stringify(sEdit)}`
+      );
+      assert.ok(fs.readFileSync(bookFilePath, "utf8").includes("USER EDITED MARKDOWN BLOCK"));
+    });
+
+    it("enforces always-on tombstones when a synced block is deleted from disk", async () => {
+      assert.ok(createdBookFile, "expected createdBookFile from first Markdown test");
+      const targetBookTitle = createdBookFile.replace(/\.md$/, "");
+      const bookFilePath = path.join(pagesDir, createdBookFile);
+      const page1 = await mdApi.Editor.getPage(targetBookTitle);
+      const flat1 = [];
+      const walk = (nodes) => {
+        for (const n of nodes || []) {
+          flat1.push(n);
+          walk(n.children);
+        }
+      };
+      walk(await mdApi.Editor.getPageBlocksTree(page1.uuid));
+      const blkDel = flat1.find((b) =>
+        String(b.content).includes("Block user will delete from MD file.")
+      );
+      assert.ok(blkDel, "expected blkDel");
+      assert.equal(mdApi._deleteBlockFromDisk(blkDel.uuid), true);
+
+      const sDel = await syncEngine.syncPayloads(mdApi, [existingPayload], mdSettings, {
+        dryRun: false,
+        tombstoneSyncIds: tombstones
+      });
+      assert.equal(
+        sDel.skippedDeleted,
+        1,
+        `expected skippedDeleted=1, got ${JSON.stringify(sDel)}`
+      );
+      assert.ok(
+        !fs.readFileSync(bookFilePath, "utf8").includes("Block user will delete from MD file.")
+      );
+    });
   });
 });

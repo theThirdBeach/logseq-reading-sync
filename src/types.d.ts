@@ -174,3 +174,26 @@ export interface ParseJsonSafeOptions {
   maxBytes?: number;
   nonServerError?: string;
 }
+
+export interface TemplateTagCollision {
+  parentSegment: string;
+  template: string;
+  suggestedTemplate: string;
+}
+
+export interface SchemaReport {
+  isDbGraph: boolean;
+  bookTag: string;
+  matchedBookTag: boolean;
+  matchedProperties: string[];
+  missingProperties: string[];
+  quoteTagName: string;
+  quoteTagMatched: boolean;
+  locationPropertyName: string;
+  locationMatched: boolean;
+  sourcePropertyName: string;
+  sourceMatched: boolean;
+  missingColorTags: string[];
+  willCreateColorTags: string[];
+  templateTagCollision: TemplateTagCollision | null;
+}

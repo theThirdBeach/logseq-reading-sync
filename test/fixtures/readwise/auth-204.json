@@ -1,0 +1,14 @@
+{
+  "server": "https://readwise.io",
+  "endpoint": "/api/v2/auth/",
+  "method": "GET",
+  "requestHeaders": {
+    "Authorization": "Token <REDACTED_READWISE_ACCESS_TOKEN>",
+    "Accept": "application/json"
+  },
+  "status": 204,
+  "statusText": "No Content",
+  "body": "",
+  "recordedAt": "2026-12-27T00:00:00Z",
+  "notes": "Readwise token verification returns HTTP 204 No Content with an empty body when the Authorization: Token header is valid, or HTTP 401 Unauthorized when invalid."
+}

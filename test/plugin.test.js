@@ -4513,10 +4513,15 @@ test("#lrs-preview-filter filters preview items by data-book-title without losin
 });
 
 test("STARTER_QUERIES uses valid reading-sync-role filter and nil-safe processed? default", () => {
-  const indexSrc = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
-  assert.equal(indexSrc.includes('(= ?role "entry")'), false);
-  assert.ok(indexSrc.includes('(not= ?role "synced-child")'));
-  assert.ok(indexSrc.includes("(get ?p :processed? false)"));
+  const constantsSrc = fs.readFileSync(
+    path.join(ROOT, "src", "runtime", "constants.js"),
+    "utf8"
+  );
+  for (const text of [STARTER_QUERIES, constantsSrc]) {
+    assert.equal(text.includes('(= ?role "entry")'), false);
+    assert.ok(text.includes('(not= ?role "synced-child")'));
+    assert.ok(text.includes("(get ?p :processed? false)"));
+  }
 });
 
 test("preview filter preserves query across Ignore re-render and Select All toggles only visible books", async () => {

@@ -14,6 +14,10 @@ This guide covers export and connection setup for all **14 supported sources** (
 
 > Found a broken source after an app or server upgrade? Open a **[Reading source broke](../.github/ISSUE_TEMPLATE/source_broke.md)** issue with a redacted snippet.
 
+### Graph Support & Automated Drift Verification
+- **DB-First Support Policy:** Every source below normalizes into the same internal book/entry model. **Logseq DB graphs** are the primary target for new capabilities (typed properties, `#Book`/`#Quote` classes, `createMissingColorTags`), while **Logseq Markdown graphs** remain stable/frozen for compatibility and are tested in CI against classic **Logseq Desktop `0.10.9`** ([`.github/workflows/e2e-markdown.yml`](../.github/workflows/e2e-markdown.yml)).
+- **Scheduled Live Container & Recorded Fixture Checks:** Self-hosted adapters (**WebDAV**, **Kavita**, **Wallabag**, **Karakeep**) are verified on a weekly schedule against real official container images in [`.github/workflows/nightly-containers.yml`](../.github/workflows/nightly-containers.yml) (`test/e2e/live-containers.test.js`), while **Readwise** and **Grimmory** are continuously tested against sanitized multi-page recorded API payloads (`test/fixtures/readwise/`, `test/fixtures/grimmory/`).
+
 ---
 
 ## Offline File Imports (8 Sources · No Login Required)
@@ -100,12 +104,12 @@ Open **Reading Sync → Library Server**, choose a server, and review the trust 
 ### 10. Readwise
 - **Auth:** Personal access token (`api-token`)
 - **Stability:** `stable`
-- **Last verified:** 2026-12-26
+- **Last verified:** 2026-12-27
 - **Setup:**
   1. Copy your token from `https://readwise.io/access_token`.
   2. Paste it into the **Readwise** sign-in drawer.
   3. Optional: Filter synced categories under **Settings → Library Server Sync**.
-- **Note:** Connects to the official Readwise v2 export API (`https://readwise.io/api/v2/export/`).
+- **Note:** Connects to the official Readwise v2 auth (`GET /api/v2/auth/` → `204 No Content`) and paginated export (`GET /api/v2/export/`) endpoints, verified against recorded multi-page fixtures (`test/fixtures/readwise/`) covering `books`, `articles`, `supplementals`, and `podcasts`.
 
 ### 11. Kavita
 - **Auth:** Revocable API key (`api-token`)

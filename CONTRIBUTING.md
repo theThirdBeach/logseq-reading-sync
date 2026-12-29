@@ -1,6 +1,11 @@
 # Contributing to Reading Sync
 
-Thanks for helping improve Reading Sync for Logseq! Fetching, auth storage, HTTP safety, formatting, UI, and graph writing are cleanly separated so new reading sources and fixes stay focused and verifiable.
+Thanks for helping improve Reading Sync for Logseq! Fetching, auth storage, HTTP safety, formatting, UI, runtime state, and graph writing are cleanly separated so new reading sources and fixes stay focused and verifiable.
+
+## DB-First Support Policy
+
+- **Logseq DB graphs are the primary target** for new features (typed metadata properties, `#Book`/`#Quote` classes, `createMissingMetadataProperties`, `createMissingColorTags`, DB tag-namespace collision guards, and Datalog starter queries).
+- **Logseq Markdown graphs are stable and feature-frozen for compatibility:** Do not introduce DB-only assumptions that break Markdown graphs, and do not add complex Markdown-only schema features. Every change touching `index.js`, `src/**`, `scripts/**`, or `test/e2e/**` runs against the real classic **Logseq `0.10.9`** Markdown app in CI ([`.github/workflows/e2e-markdown.yml`](./.github/workflows/e2e-markdown.yml)).
 
 ## Project Architecture & Module Layout
 
@@ -8,16 +13,22 @@ Source files use native **ES modules (`"type": "module"`)** and are bundled by *
 
 ```text
 index.html                 Dev entry point (loads @logseq/libs from node_modules/ + dist/index.js)
-index.js                   Plugin runtime, dynamic settings schema, timers, commands
+index.js                   Plugin runtime facade delegating to src/runtime/*
 src/
   entry.js                 esbuild entrypoint (import order enforces readwise-csv.js strictly last)
   types.d.ts               Shared JSDoc/TypeScript declarations
   auth-store.js            Local session/token store (outside Logseq Settings & graph)
   model.js                 Pure normalization, URL guards, deterministic hashing (// @ts-check)
   formatter.js             Entry layout formatting & Logseq macro/link sanitization (// @ts-check)
-  graph-writer.js          Logseq DB & Markdown graph read/write abstraction
-  sync-engine.js           Non-destructive sync & read-only preview planner
+  graph-writer.js          Logseq DB & Markdown graph read/write abstraction (// @ts-check)
+  sync-engine.js           Public sync/preview facade re-exporting src/engine/*
   ui.js                    Panel HTML renderer + light/dark CSS styles
+  engine/                  Modular sync-engine internals (read-only preview proxy, DB tag/property
+                           provisioning & createMissingColorTags, DB tag-namespace template guard,
+                           page resolution, block diffing, edit/tombstone checks, journal linking)
+  runtime/                 Modular plugin runtime internals (dynamic settings schema & progressive
+                           showAdvancedSettings disclosure, graph state & dedicated tombstone store,
+                           timers/commands, preview/sync & file-drop controllers)
   adapters/
     registry.js            Adapter contract, validation & stability metadata (// @ts-check)
     http.js                Shared fetch, timeout, abort, byte cap, CORS & redaction helper (// @ts-check)
@@ -38,12 +49,18 @@ src/
 scripts/
   build.js                 esbuild IIFE bundle (minify: false) + vendored lsplugin.user.js -> dist/
 test/                      node:test suites (auto-discovered by `npm test`)
-  fixtures/                Sanitized real-world export & response fixtures (no personal data)
-  e2e/                     Real Logseq graph E2E tests (`npm run test:real-graph`)
+  fixtures/                Sanitized real-world export & response fixtures (including grimmory/ & readwise/)
+  e2e/
+    real-logseq-graph.test.js        Headless Logseq CLI DB graph E2E suite
+    electron-feature-matrix.test.js  Granular Phase A (Logseq 2.0.4 Electron DB) + Phase B (on-disk MD) matrix
+    real-markdown-app.test.js        Classic Logseq 0.10.9 Electron Markdown graph E2E suite
+    live-containers.test.js          Live Podman/Docker container drift tests (WebDAV, Kavita, Wallabag, Karakeep)
 .github/
-  workflows/ci.yml         Node 20/22/24 matrix, typecheck, coverage gate, build, invariants, audit
-  workflows/release.yml    Two-job least-privilege release zip build & GitHub Release publish
-  dependabot.yml           Weekly npm & github-actions dependency updates
+  workflows/ci.yml                  Node 20/22/24 matrix, typecheck, coverage gate, build, invariants, audit
+  workflows/e2e-markdown.yml        Classic Logseq 0.10.9 Electron Markdown E2E under Xvfb
+  workflows/nightly-containers.yml  Weekly & manual live self-hosted server container drift suite
+  workflows/release.yml             Two-job least-privilege release zip build & GitHub Release publish
+  dependabot.yml                    Weekly npm & github-actions dependency updates
 ```
 
 *Run `ls src/adapters/` and `ls test/` as the source of truth rather than relying on a hard-coded list.*
@@ -76,10 +93,13 @@ npm run typecheck         # tsc --noEmit (JSDoc + // @ts-check verification)
 npm test                  # All node:test suites under test/*.test.js
 npm run test:coverage     # Coverage report (CI Node 22 gate: >=85% lines, >=70% branches)
 npm run build             # Bundles src/entry.js via esbuild into dist/
-npm run test:real-graph   # Optional E2E test against a real Logseq test graph (never touches ~/logseq)
+npm run test:real-graph   # Optional CLI E2E test against an isolated Logseq DB test graph
+node --test test/e2e/live-containers.test.js              # Fast local WebDAV container test (Podman/Docker)
+LIVE_CONTAINERS=all node --test test/e2e/live-containers.test.js  # All 4 live server containers
+LOGSEQ_MD_BIN=/path/to/Logseq-0.10.9/Logseq node --test test/e2e/real-markdown-app.test.js
 ```
 
-> **Never** point tests or scripts at `~/logseq` or your personal Logseq graphs.
+> **Never** point tests or scripts at `~/logseq`, `~/.logseq`, or your personal Logseq graphs. All E2E suites construct isolated temporary `HOME`, `XDG_CONFIG_HOME`, and `--user-data-dir` directories.
 
 ## Adding a New Reading Source Adapter
 
@@ -99,7 +119,7 @@ Before adding a new self-hosted server adapter directly into the plugin iframe, 
 
 Once per quarter (or when a `[Source]` issue is filed):
 
-1. **Check open `[Source]` issues** tagged `adapter` / `upstream-change`.
+1. **Check open `[Source]` issues** tagged `adapter` / `upstream-change` and review the weekly **[Nightly Live Containers](./.github/workflows/nightly-containers.yml)** workflow runs (`LIVE_CONTAINERS=webdav,kavita,wallabag,karakeep`).
 2. **Inspect upstream API specs / release notes** for remote servers:
    - **Grimmory / Booklore:** Diff OpenAPI / REST endpoints (`/api/v1/auth/*`, `/api/v1/notebook*`, `/api/v1/books*`, `/api/v1/book-notes/*`).
    - **Kavita:** Check `/api/Plugin/authenticate` and `/api/Annotation/*` changes.
