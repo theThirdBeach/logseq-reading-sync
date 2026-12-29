@@ -32,7 +32,7 @@ jobs:
 
       - name: Cache classic Logseq 0.10.9 Linux binary
         id: cache-logseq
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
         with:
           path: /tmp/logseq-0.10.9
           key: logseq-linux-x64-0.10.9-v1
