@@ -119,17 +119,18 @@ On **Markdown graphs**, add this to your `logseq/config.edn` to keep tracking pr
 
 ## Privacy, Network & CORS Summary
 
-Reading Sync is built for local-first reading workflows and follows a strict transparency policy:
+Reading Sync is built for direct, local-first reading workflows — **no developer server, no cloud middleman, no analytics, and no crash reporting.** It only talks to servers you explicitly configure (plus `https://readwise.io` if you enable Readwise), requires `https://` by default (loopback exempt), and rejects redirects (`redirect: "error"`) so tokens can never bounce to another site.
 
-- **Zero telemetry:** No analytics, crash reporting, tracking pixels, or calls to any author-controlled server.
-- **Network destinations:** Reading Sync only contacts URLs you explicitly configure (plus `https://readwise.io` if you enable Readwise). All remote requests require `https://` by default (loopback addresses exempt; plain `http://` requires explicit opt-in) and reject HTTP redirects (`redirect: "error"`) so tokens cannot leak cross-origin.
-- **Where credentials live (honest disclosure):** Logseq plugin settings (`settings.json`) are **never** used for passwords, tokens, API keys, or client secrets. Instead, tokens you choose to persist live as **plaintext JSON in `window.localStorage`** inside Logseq's local Electron profile (outside your synced graph folder). Because Electron plugins share an origin, uncheck **Keep me signed in on this computer** for memory-only sessions whenever you prefer zero disk persistence.
-  - **Wallabag:** Exchanges your password once for tokens and stores `clientId` + `clientSecret` alongside them so automatic token renewal works.
-  - **WebDAV:** Uses HTTP Basic auth over HTTPS and defaults to **session-only** (not persisted). Only persist WebDAV credentials if you use a dedicated read-only App Password.
-- **CORS requirement for self-hosted servers:** Because Logseq runs plugins inside a browser iframe, self-hosted servers (Grimmory / Booklore, Kavita, Wallabag, Karakeep, WebDAV) must send valid **CORS headers** allowing requests from Logseq's plugin origin (or be accessed via a CORS-enabled reverse proxy or the offline WebDAV/Normalized JSON folder workflow).
-- **Content safety:** Imported text is sanitized against Logseq macro/embed injection (`{{...}}`, `((uuid))`) and non-`http(s)` link schemes before writing blocks.
+**Pick the privacy level you're comfortable with:**
+- **Offline File Import (zero network, zero logins):** All 8 file adapters read files strictly in memory on your computer.
+- **Library Server — Session-Only:** Uncheck **Keep me signed in on this computer** so tokens stay in memory only and disappear when Logseq closes.
+- **Library Server — Keep Me Signed In:** Passwords, API keys, and tokens are **never** written to your Logseq graph or `settings.json` (so they cannot leak into Git, iCloud, Dropbox, or Logseq Sync). Because Logseq plugins don't have an OS keychain API, opted-in sessions are saved locally as plaintext JSON in Logseq's `window.localStorage` profile — readable only from your unlocked computer account or another plugin sharing Logseq's plugin origin. Prefer revocable API keys, revocable server sessions, or a read-only App Password for WebDAV (which defaults to session-only).
 
-Read the full disclosure in [docs/privacy.md](./docs/privacy.md).
+**Why this is safer than common alternatives:** Unlike cloud highlight aggregators (which store your library on vendor servers), browser cookie scrapers (which touch retail shopping sessions), or external sync binaries (which run outside Logseq's sandbox), Reading Sync talks directly to your files/server, ships readable unminified code with only `@logseq/libs` at runtime, previews changes read-only, sanitizes untrusted text against Logseq macro/embed/`javascript:` injection, and contains zero Logseq deletion API calls.
+
+Self-hosted servers must send valid **CORS headers** (a standard browser security boundary for plugins inside an iframe) — see [docs/sources.md](./docs/sources.md#cors-configuration-for-self-hosted-servers) for copy-paste snippets.
+
+Read the plain-English guide and full technical disclosure in [docs/privacy.md](./docs/privacy.md).
 
 ---
 
@@ -215,7 +216,7 @@ Paste any of these into a Logseq page or dashboard (adjust tag/property names if
 | Document | Contents |
 | :--- | :--- |
 | [docs/sources.md](./docs/sources.md) | Setup & export guides for all 14 sources, verification dates, stability tiers, & CORS snippets |
-| [docs/privacy.md](./docs/privacy.md) | Full data-handling disclosure, plaintext `localStorage`, endpoints, credential wipe, & sanitizers |
+| [docs/privacy.md](./docs/privacy.md) | Plain-English privacy guide, security paradigm comparison, credential/storage disclosure, endpoints, & safeguards |
 | [docs/architecture.md](./docs/architecture.md) | Mermaid data-flow diagram, ESM/esbuild layout, `graph-writer.js`, identity/hashes, tombstones, & Normalized JSON v1 / W3C Web Annotation schemas |
 | [docs/troubleshooting.md](./docs/troubleshooting.md) | CORS diagnostics, Logseq DB vs. MD quirks, DevTools logs, `MAX_PAGES` truncation, quota warnings, & resetting state |
 | [CHANGELOG.md](./CHANGELOG.md) | Release history & upgrade notes (`0.3.0`, `0.2.0`) |
